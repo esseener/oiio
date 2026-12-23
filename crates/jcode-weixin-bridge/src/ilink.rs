@@ -12,7 +12,6 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
-use std::io::BufRead;
 use std::time::Duration;
 
 pub const FIXED_BASE_URL: &str = "https://ilinkai.weixin.qq.com";
@@ -23,7 +22,8 @@ pub const ILINK_APP_CLIENT_VERSION: u32 = (2 << 16) | (4 << 8) | 6;
 pub const BOT_TYPE: &str = "3";
 pub const BOT_AGENT: &str = "jcode-weixin-bridge/0.8.2";
 pub const LONG_POLL_TIMEOUT_SECS: u64 = 35;
-pub const API_TIMEOUT_SECS: u64 = 15;
+pub const DEFAULT_API_TIMEOUT_SECS: u64 = 30;
+pub const API_TIMEOUT_SECS: u64 = 30;
 pub const CDN_TIMEOUT_SECS: u64 = 120;
 pub const LOGIN_TIMEOUT_SECS: u64 = 480;
 
@@ -43,7 +43,10 @@ pub const MEDIA_TYPE_FILE: u32 = 3;
 pub const TYPING_STATUS_TYPING: u32 = 1;
 pub const TYPING_STATUS_CANCEL: u32 = 2;
 
-pub const SESSION_TIMEOUT_CODE: i64 = -14;
+pub const ERR_RATE_LIMITED: i64 = -2;
+pub const ERR_SESSION_EXPIRED: i64 = -14;
+#[cfg(test)]
+pub const SESSION_TIMEOUT_CODE: i64 = ERR_SESSION_EXPIRED;
 
 /// 每个 POST JSON 请求都携带的客户端基础信息（`get_bot_qrcode` 除外）。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,7 +446,74 @@ pub fn message_identity(message: &WeixinMessage) -> Option<String> {
 }
 
 pub fn is_session_timeout(response: &GetUpdatesResponse) -> bool {
-    response.ret == Some(SESSION_TIMEOUT_CODE) || response.errcode == Some(SESSION_TIMEOUT_CODE)
+    is_session_expired(response.ret, response.errcode)
+}
+
+/// 命中频控错误码 `-2`（`ret` 或 `errcode` 任一命中即为频控）。
+pub fn is_rate_limited(ret: Option<i64>, errcode: Option<i64>) -> bool {
+    ret == Some(ERR_RATE_LIMITED) || errcode == Some(ERR_RATE_LIMITED)
+}
+
+/// 命中会话过期错误码 `-14`（`ret` 或 `errcode` 任一命中），与 [`is_session_timeout`] 一致。
+pub fn is_session_expired(ret: Option<i64>, errcode: Option<i64>) -> bool {
+    ret == Some(ERR_SESSION_EXPIRED) || errcode == Some(ERR_SESSION_EXPIRED)
+}
+
+/// 从错误文案识别会话过期（`-14` / `session expired` / `session timeout`），大小写不敏感。
+pub fn is_session_expired_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("-14")
+        || lower.contains("session expired")
+        || lower.contains("session_expired")
+        || lower.contains("session timeout")
+        || lower.contains("session_timeout")
+}
+
+/// 从发送错误文案识别 `context_token` 异常：仅当文案明确包含令牌缺失/无效或
+/// 会话未就绪特征时才为真。频控码 `ret=-2`/`errcode=-2` 本身不算令牌异常，
+/// 否则会把频控当作令牌失效而误清除有效令牌。
+pub fn is_context_token_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("context_token")
+        || lower.contains("context token")
+        || lower.contains("context-token")
+        || lower.contains("contexttoken")
+        || lower.contains("session not ready")
+        || lower.contains("session_not_ready")
+        || lower.contains("session-not-ready")
+}
+
+/// 长轮询请求级总超时：服务端时长加 15 秒余量，夹紧到 `[50, 120]` 秒。
+///
+/// 无服务端超时时按默认的 [`LONG_POLL_TIMEOUT_SECS`]（35 秒）计算，结果为下限 50 秒，
+/// 保证客户端超时始终高于服务端长轮询时长，避免半开连接先于服务端返回而误判。
+pub fn compute_poll_timeout_secs(longpolling_timeout_ms: Option<u64>) -> u64 {
+    let server_secs = longpolling_timeout_ms
+        .map(|millis| millis.div_ceil(1000))
+        .unwrap_or(LONG_POLL_TIMEOUT_SECS);
+    server_secs.saturating_add(15).clamp(50, 120)
+}
+
+/// 轮询失败退避秒数：0 次失败为 0 不等待；常规失败依次 2、5、10、20 秒后 30 秒封顶；
+/// 频控（[`ERR_RATE_LIMITED`]）时依次 10、20 秒后 30 秒封顶。
+pub fn poll_backoff_secs(consecutive_failures: u32, rate_limited: bool) -> u64 {
+    if consecutive_failures == 0 {
+        return 0;
+    }
+    if rate_limited {
+        return match consecutive_failures {
+            1 => 10,
+            2 => 20,
+            _ => 30,
+        };
+    }
+    match consecutive_failures {
+        1 => 2,
+        2 => 5,
+        3 => 10,
+        4 => 20,
+        _ => 30,
+    }
 }
 
 /// 返回非零业务错误描述；`-14` 由调用方按登录过期单独处理。
@@ -486,6 +556,15 @@ fn ensure_ack(
     Ok(())
 }
 
+fn parse_and_check_ack(path: &str, text: &str) -> Result<()> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    let ack: AckResponse = serde_json::from_str(text)
+        .map_err(|error| anyhow!("解析 {path} 响应失败: {error}（{}）", snippet(text)))?;
+    ensure_ack(path, ack.ret, ack.errcode, ack.errmsg.as_deref())
+}
+
 fn snippet(text: &str) -> String {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -495,8 +574,11 @@ fn snippet(text: &str) -> String {
 }
 
 pub fn http_client() -> Result<Client> {
+    // 不禁用系统/环境代理（本机经 127.0.0.1:7897 联网），仅加固连接与总超时。
+    // 长轮询、扫码与 CDN 上传下载在请求级另行覆盖更长的超时。
     Client::builder()
-        .connect_timeout(Duration::from_secs(API_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(DEFAULT_API_TIMEOUT_SECS))
         .user_agent(BOT_AGENT)
         .build()
         .context("创建 HTTP 客户端失败")
@@ -607,9 +689,7 @@ impl IlinkClient {
         cursor: &str,
         longpoll_timeout_ms: Option<u64>,
     ) -> Result<GetUpdatesResponse> {
-        let timeout_secs = longpoll_timeout_ms
-            .map(|millis| millis.div_ceil(1000).clamp(5, 120))
-            .unwrap_or(LONG_POLL_TIMEOUT_SECS);
+        let timeout_secs = compute_poll_timeout_secs(longpoll_timeout_ms);
         let body = json!({
             "get_updates_buf": cursor,
             "base_info": BaseInfo::current(),
@@ -635,12 +715,7 @@ impl IlinkClient {
         if !status.is_success() {
             bail!("sendmessage 返回 HTTP {status}: {}", snippet(&text));
         }
-        if text.trim().is_empty() {
-            return Ok(());
-        }
-        let ack: AckResponse = serde_json::from_str(&text)
-            .map_err(|error| anyhow!("解析 sendmessage 响应失败: {error}（{}）", snippet(&text)))?;
-        ensure_ack("sendmessage", ack.ret, ack.errcode, ack.errmsg.as_deref())
+        parse_and_check_ack("sendmessage", &text)
     }
 
     pub fn get_config(&self, user_id: &str, context_token: &str) -> Result<Option<String>> {
@@ -685,12 +760,7 @@ impl IlinkClient {
         if !status_code.is_success() {
             bail!("sendtyping 返回 HTTP {status_code}: {}", snippet(&text));
         }
-        if text.trim().is_empty() {
-            return Ok(());
-        }
-        let ack: AckResponse = serde_json::from_str(&text)
-            .map_err(|error| anyhow!("解析 sendtyping 响应失败: {error}（{}）", snippet(&text)))?;
-        ensure_ack("sendtyping", ack.ret, ack.errcode, ack.errmsg.as_deref())
+        parse_and_check_ack("sendtyping", &text)
     }
 
     pub fn get_upload_url(&self, request: &GetUploadUrlRequest) -> Result<GetUploadUrlResponse> {
@@ -866,6 +936,105 @@ mod tests {
         assert!(!is_session_timeout(&normal));
         assert!(api_error(&normal).is_none());
         assert!(api_error(&GetUpdatesResponse { ret: Some(-1), errmsg: Some("bad".into()), ..Default::default() }).is_some());
+    }
+
+    #[test]
+    fn compute_poll_timeout_secs_adds_margin_and_clamps() {
+        assert_eq!(compute_poll_timeout_secs(None), 50);
+        assert_eq!(compute_poll_timeout_secs(Some(0)), 50);
+        assert_eq!(compute_poll_timeout_secs(Some(5_000)), 50);
+        assert_eq!(compute_poll_timeout_secs(Some(35_000)), 50);
+        assert_eq!(compute_poll_timeout_secs(Some(40_000)), 55);
+        assert_eq!(compute_poll_timeout_secs(Some(60_000)), 75);
+        assert_eq!(compute_poll_timeout_secs(Some(100_000)), 115);
+        assert_eq!(compute_poll_timeout_secs(Some(105_000)), 120);
+        assert_eq!(compute_poll_timeout_secs(Some(200_000)), 120);
+        assert_eq!(compute_poll_timeout_secs(Some(u64::MAX)), 120);
+    }
+
+    #[test]
+    fn rate_limited_and_session_expired_match_either_field() {
+        assert_eq!(ERR_RATE_LIMITED, -2);
+        assert_eq!(ERR_SESSION_EXPIRED, -14);
+        assert_eq!(SESSION_TIMEOUT_CODE, ERR_SESSION_EXPIRED);
+        assert!(is_rate_limited(Some(-2), None));
+        assert!(is_rate_limited(None, Some(-2)));
+        assert!(is_rate_limited(Some(-2), Some(0)));
+        assert!(!is_rate_limited(Some(0), Some(0)));
+        assert!(!is_rate_limited(None, None));
+        assert!(!is_rate_limited(Some(-14), None));
+        assert!(is_session_expired(Some(-14), None));
+        assert!(is_session_expired(None, Some(-14)));
+        assert!(!is_session_expired(Some(-2), None));
+        assert!(!is_session_expired(Some(0), Some(0)));
+        assert!(!is_session_expired(None, None));
+    }
+
+    #[test]
+    fn poll_backoff_secs_sequences_and_caps() {
+        assert_eq!(poll_backoff_secs(0, false), 0);
+        assert_eq!(poll_backoff_secs(0, true), 0);
+        assert_eq!(poll_backoff_secs(1, false), 2);
+        assert_eq!(poll_backoff_secs(2, false), 5);
+        assert_eq!(poll_backoff_secs(3, false), 10);
+        assert_eq!(poll_backoff_secs(4, false), 20);
+        assert_eq!(poll_backoff_secs(5, false), 30);
+        assert_eq!(poll_backoff_secs(99, false), 30);
+        assert_eq!(poll_backoff_secs(1, true), 10);
+        assert_eq!(poll_backoff_secs(2, true), 20);
+        assert_eq!(poll_backoff_secs(3, true), 30);
+        assert_eq!(poll_backoff_secs(99, true), 30);
+    }
+
+    #[test]
+    fn session_expired_error_detects_code_and_phrases() {
+        assert!(is_session_expired_error("sendmessage 返回错误 ret=-14 errcode=0"));
+        assert!(is_session_expired_error("errcode=-14 errmsg=session expired"));
+        assert!(is_session_expired_error("Session Expired"));
+        assert!(is_session_expired_error("SESSION TIMEOUT"));
+        assert!(is_session_expired_error("session_timeout"));
+        assert!(!is_session_expired_error("ret=-2 errmsg=rate limited"));
+        assert!(!is_session_expired_error("请求失败: connection refused"));
+        assert!(!is_session_expired_error(""));
+    }
+
+    #[test]
+    fn context_token_error_detects_token_anomalies() {
+        assert!(is_context_token_error("context_token is empty"));
+        assert!(is_context_token_error("invalid context token"));
+        assert!(is_context_token_error("session not ready"));
+        assert!(is_context_token_error("sendmessage 返回错误 ret=-2 errmsg=ContextToken"));
+        // 单纯频控码 ret=-2/errcode=-2 不代表令牌异常，严禁据此清除有效令牌。
+        assert!(!is_context_token_error("ret = -2"));
+        assert!(!is_context_token_error("errcode=-2"));
+        assert!(!is_context_token_error("ret=-2 errmsg=rate limited"));
+        assert!(!is_context_token_error("ret=-1 errmsg=bad"));
+        assert!(!is_context_token_error("ret=-14 errmsg=session expired"));
+        assert!(!is_context_token_error(""));
+    }
+
+    #[test]
+    fn send_ack_rejects_nonzero_ret_or_errcode() {
+        assert!(parse_and_check_ack("sendmessage", "").is_ok());
+        assert!(parse_and_check_ack("sendmessage", r#"{"ret":0,"errcode":0}"#).is_ok());
+        assert!(parse_and_check_ack("sendmessage", r#"{}"#).is_ok());
+        let expired = parse_and_check_ack(
+            "sendmessage",
+            r#"{"ret":-14,"errmsg":"session expired"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(expired.contains("ret=-14"), "{expired}");
+        assert!(expired.contains("session expired"), "{expired}");
+        let limited = parse_and_check_ack(
+            "sendmessage",
+            r#"{"ret":0,"errcode":-2,"errmsg":"too frequent"}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(limited.contains("errcode=-2"), "{limited}");
+        assert!(limited.contains("too frequent"), "{limited}");
+        assert!(parse_and_check_ack("sendmessage", "not-json").is_err());
     }
 
     #[test]

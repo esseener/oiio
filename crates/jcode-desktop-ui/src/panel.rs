@@ -1163,7 +1163,7 @@ impl Panel {
             swarm_total_workers: 0,
             swarm_global_enabled: true,
             swarm_max_concurrent: 3,
-            swarm_root_effort: "xhigh".into(),
+            swarm_root_effort: "high".into(),
             swarm_glow_timer: None,
             pending_save_requests: 0,
             context_tokens: usage_fixture.then_some(100_000),
@@ -2490,19 +2490,19 @@ impl Panel {
                     let request = crate::updates::request_now();
                     let message = match request {
                         crate::updates::UpdateRequest::Checking => {
-                            crate::tr("Checking for Jcode Desktop updates…")
+                            crate::tr("Checking for OiiO updates…")
                         }
                         crate::updates::UpdateRequest::AlreadyChecking => {
-                            crate::tr("Jcode Desktop is already checking for updates.")
+                            crate::tr("OiiO is already checking for updates.")
                         }
                         crate::updates::UpdateRequest::Downloading => {
-                            crate::tr("A Jcode Desktop update is downloading in the background.")
+                            crate::tr("An OiiO update is downloading in the background.")
                         }
                         crate::updates::UpdateRequest::Restarting => {
-                            crate::tr("Installing the update and restarting Jcode Desktop…")
+                            crate::tr("Installing the update and restarting OiiO…")
                         }
                         crate::updates::UpdateRequest::Unavailable => {
-                            crate::tr("Automatic updates are unavailable in this build of Jcode Desktop.")
+                            crate::tr("Automatic updates are unavailable in this build of OiiO.")
                         }
                     };
                     self.items.push(Item::Assistant(message.into()));
@@ -2518,11 +2518,11 @@ impl Panel {
                                     crate::updates::UpdateState::ReadyToRestart { version } => Some(Ok(
                                         if jcode_desktop_i18n::is_zh() {
                                             format!(
-                                                "Jcode Desktop {version} 已安装。再次运行 `/update` 或点击更新标签立即重启，否则将在下次打开 Jcode Desktop 时启动。"
+                                                "OiiO {version} 已安装。再次运行 `/update` 或点击更新标签立即重启，否则将在下次打开 OiiO 时启动。"
                                             )
                                         } else {
                                             format!(
-                                                "Jcode Desktop {version} is installed. Run `/update` again or click the update chip to restart into it now, or it starts the next time you open Jcode Desktop."
+                                                "OiiO {version} is installed. Run `/update` again or click the update chip to restart into it now, or it starts the next time you open OiiO."
                                             )
                                         },
                                     )),
@@ -2589,7 +2589,7 @@ impl Panel {
                                 .into(),
                         ),
                         None => Item::Error(
-                            crate::tr("`/publish` is only available in Jcode Desktop self-development sessions.")
+                            crate::tr("`/publish` is only available in OiiO self-development sessions.")
                                 .into(),
                         ),
                     };
@@ -10700,7 +10700,7 @@ mod tests {
             assert!(matches!(
                 panel.items.last(),
                 Some(Item::Assistant(message))
-                    if message == "Automatic updates are unavailable in this build of Jcode Desktop."
+                    if message == "Automatic updates are unavailable in this build of OiiO."
             ));
         });
         let bounds = vcx
@@ -10714,7 +10714,7 @@ mod tests {
             // path, with a deterministic platform callback rather than network IO.
             extern "C" fn current() {
                 crate::updates::set(crate::updates::UpdateState::Finished {
-                    message: "Jcode Desktop is already current.".into(),
+                    message: "OiiO is already current.".into(),
                 });
             }
             extern "C" fn failed() {
@@ -10729,7 +10729,7 @@ mod tests {
             vcx.run_until_parked();
             panel.read_with(vcx, |panel, _| {
                 assert!(matches!(panel.items.last(), Some(Item::Assistant(message))
-                    if message == "Jcode Desktop is already current."));
+                    if message == "OiiO is already current."));
             });
             // SAFETY: the arguments are valid extern "C" callbacks or a NUL-terminated string (or null) that outlive the call, as the export requires.
             unsafe { crate::updates::jcode_update_register_actions(failed, failed) };

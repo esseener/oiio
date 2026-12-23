@@ -111,7 +111,9 @@ fn editable_swarm_prompt(working_dir: Option<&str>) -> anyhow::Result<std::path:
             .create_new(true)
             .open(&path)
         {
-            Ok(mut file) => file.write_all(jcode_base::prompt::DEFAULT_SWARM_PROMPT.as_bytes())?,
+            Ok(mut file) => file.write_all(
+                include_str!("../../../docs/oiio-swarm-prompt.md").as_bytes(),
+            )?,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }

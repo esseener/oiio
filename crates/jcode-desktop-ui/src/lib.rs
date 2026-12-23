@@ -1,4 +1,4 @@
-//! Jcode Desktop: a spatial, niri-inspired canvas of Jcode sessions.
+//! OiiO: a spatial, niri-inspired canvas of Jcode sessions, powered by the Jcode core.
 
 mod ack;
 mod applet_host;

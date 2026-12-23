@@ -31,7 +31,8 @@ mod portable;
 pub mod release;
 
 pub use release::{
-    RELEASES_MIRRORS_ENV, Target, candidate_releases_base_urls, is_newer, latest, parse_version,
+    OIIO_RELEASES_MIRRORS_ENV, OIIO_RELEASES_URL_ENV, RELEASES_MIRRORS_ENV, RELEASES_URL_ENV,
+    Target, candidate_releases_base_urls, is_newer, latest, parse_version,
 };
 
 /// How this copy of Jcode Desktop was installed, as a telemetry-safe token.
@@ -107,7 +108,10 @@ pub fn is_source_build(executable: &Path) -> bool {
     let Some(binary) = components.last().and_then(|name| name.to_str()) else {
         return false;
     };
-    if binary != "jcode-desktop" && binary != "jcode-desktop.exe" {
+    if !matches!(
+        binary,
+        "jcode-desktop" | "jcode-desktop.exe" | "OiiO.exe" | "oiio.exe" | "OiiO" | "oiio"
+    ) {
         return false;
     }
     for depth in [2, 3] {
@@ -170,8 +174,8 @@ pub fn update(running: &Version, progress: &mut dyn FnMut(Progress)) -> Result<O
     let environment = Environment::current().stage("platform", None)?;
     ensure_not_source(&environment.executable).stage("source_build", None)?;
     let latest = latest().stage("check", None)?;
-    let client = release::client("Jcode-Desktop-Updater", Duration::from_secs(600))
-        .stage("platform", None)?;
+    let client =
+        release::client("OiiO-Updater", release::DOWNLOAD_TIMEOUT).stage("platform", None)?;
     let bases: Vec<String> = release::candidate_releases_base_urls()
         .iter()
         .map(|base| format!("{base}/desktop-v{latest}"))
@@ -252,7 +256,7 @@ pub(crate) fn install_with(
         .context("Creating the update staging directory")
         .stage("stage", kind)?;
     let stage = tempfile::Builder::new()
-        .prefix(".jcode-update-")
+        .prefix(".oiio-update-")
         .tempdir_in(&staging)
         .context("The install directory is not writable")
         .stage("stage", kind)?;
@@ -549,6 +553,18 @@ pub(crate) mod tests {
             &checkout
                 .path()
                 .join("target/x86_64-pc-windows-msvc/debug/jcode-desktop.exe")
+        ));
+        // The packaged OiiO name under a Cargo target layout is also a
+        // source build (case-insensitive on Windows).
+        assert!(is_source_build(
+            &checkout
+                .path()
+                .join("target/x86_64-pc-windows-msvc/release/OiiO.exe")
+        ));
+        assert!(is_source_build(
+            &checkout
+                .path()
+                .join("target/x86_64-pc-windows-msvc/release/oiio.exe")
         ));
         assert!(!is_source_build(
             &checkout.path().join("dist/jcode-desktop")

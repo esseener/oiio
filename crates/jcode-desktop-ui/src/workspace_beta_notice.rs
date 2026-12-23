@@ -114,7 +114,7 @@ impl Workspace {
                             .text_size(crate::ui_scale::px(13.0))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(theme.TEXT)
-                            .child(crate::tr("Jcode Desktop is in beta testing")),
+                            .child(crate::tr("OiiO is in beta testing")),
                     )
                     .child(
                         div()

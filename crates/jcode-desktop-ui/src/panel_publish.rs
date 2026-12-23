@@ -19,7 +19,7 @@ impl Panel {
     /// The checkout this panel can publish, only in Desktop self-development.
     ///
     /// oiio: the upstream publish tracker pushes to origin/main and drives the
-    /// upstream Jcode Desktop release/newsletter pipeline, which does not
+    /// upstream OiiO release/newsletter pipeline, which does not
     /// match OiiO's fork/packaging flow. Keep the action disabled so the
     /// composer button and `/publish` cannot start an accidental release.
     pub(crate) fn publish_checkout(&self) -> Option<std::path::PathBuf> {
@@ -37,7 +37,7 @@ impl Panel {
             "pending",
         ];
         *self.items = vec![
-            Item::User("Commit, push, release, and publish Jcode Desktop.".into()),
+            Item::User("Commit, push, release, and publish OiiO.".into()),
             Item::Todos(TodoCardPayload {
                 todos: STAGES
                     .iter()
@@ -83,14 +83,14 @@ impl Panel {
         };
         let tooltip = if armed {
             if zh {
-                "再次点击以提交、推送、发布 Jcode Desktop"
+                "再次点击以提交、推送、发布 OiiO"
             } else {
-                "Click again to commit, push, release, and publish Jcode Desktop"
+                "Click again to commit, push, release, and publish OiiO"
             }
         } else if zh {
-            "提交、推送、发布 Jcode Desktop，并在新面板中跟踪进度"
+            "提交、推送、发布 OiiO，并在新面板中跟踪进度"
         } else {
-            "Commit, push, release, and publish Jcode Desktop, tracked in a new panel"
+            "Commit, push, release, and publish OiiO, tracked in a new panel"
         };
         let icon_color = if armed { theme.BG } else { theme.TEXT_DIM };
         Some(

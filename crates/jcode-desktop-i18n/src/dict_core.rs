@@ -6,7 +6,7 @@
  */
 
 pub(crate) const ENTRIES: &[(&str, &str)] = &[
-    ("A quick look at what’s changed in Jcode Desktop.", "快速了解 Jcode Desktop 的最新变化。"),
+    ("A quick look at what’s changed in OiiO.", "快速了解 OiiO 的最新变化。"),
     ("About oiio", "关于 oiio"),
     ("Alias for /account", "/account 的别名"),
     ("Alias for /cls", "/cls 的别名"),
@@ -117,6 +117,7 @@ pub(crate) const ENTRIES: &[(&str, &str)] = &[
     ("Panel width", "面板宽度"),
     ("Paste", "粘贴"),
     ("Poke model to resume with incomplete todos", "提醒模型继续处理未完成的待办"),
+    ("Powered by Jcode core · Minimal, lightweight, fast", "由 Jcode 内核驱动 · 极简、轻量、高效"),
     ("Quit", "退出"),
     ("Quit oiio", "退出 oiio"),
     ("Reach this session from another machine", "从另一台机器访问此会话"),

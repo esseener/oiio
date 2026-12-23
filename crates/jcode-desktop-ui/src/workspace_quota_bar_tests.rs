@@ -3,8 +3,8 @@ use super::quota_bar::{
     format_cached_snapshot_label_with, format_pill_numeric_label, freshness_label_at,
     headline_account, hidden_quota_entry_label, localize_quota_notice_with,
     localized_window_name_with, pill_brand_and_limit, quota_account_hide_key,
-    quota_pill_width_tier, quota_relay_report_hide_key, relay_brand_for_report, short_brand,
-    short_window_tag, visible_quota_accounts,
+    quota_pill_width_tier, quota_relay_report_hide_key, relay_brand_for_report,
+    routed_magpie_account_id, short_brand, short_window_tag, visible_quota_accounts,
 };
 use super::*;
 
@@ -550,7 +550,10 @@ fn magpie_relay_surfaces_in_quota_popover_and_stays_isolated_from_accounts(
     assert!(vcx.debug_bounds("quota-filter-magpie").is_some());
     assert!(vcx.debug_bounds("quota-account-magpie").is_some());
     assert!(vcx.debug_bounds("quota-magpie-upstream-0").is_some());
-    assert!(vcx.debug_bounds("quota-magpie-upstream-3").is_some());
+    // The stale esseen Antigravity sibling is pruned at merge time, so the
+    // relay renders three upstreams (live agy-cli, opencode-go, A6).
+    assert!(vcx.debug_bounds("quota-magpie-upstream-2").is_some());
+    assert!(vcx.debug_bounds("quota-magpie-upstream-3").is_none());
 
     let chip = vcx.debug_bounds("quota-filter-magpie").unwrap();
     vcx.simulate_click(chip.center(), gpui::Modifiers::default());
@@ -788,6 +791,53 @@ fn hidden_entries_filter_visible_accounts_and_label_for_restore() {
     );
 }
 
+    #[test]
+    fn balance_only_active_report_keeps_seeded_limits() {
+        let seeded = vec![limit("Seeded window", 10.0, None)];
+        let relay = account(
+            "magpie",
+            "Magpie",
+            "available",
+            seeded.clone(),
+            vec![report(
+                "A6 (sk-R...hAwI) [Magpie] \u{2726}",
+                Vec::new(),
+                vec![
+                    ("Magpie relay", "magpie"),
+                    ("Magpie provider", "a6"),
+                    ("Magpie kind", "balance"),
+                    ("Balance", "$3.84"),
+                ],
+            )],
+        );
+        let visible = visible_quota_accounts(std::slice::from_ref(&relay), &[]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(
+            visible[0].limits.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(),
+            ["Seeded window"],
+            "Balance-only active report must not wipe seeded limits"
+        );
+
+        // An active report WITH limits still resyncs top-level limits.
+        let relay_with_limits = account(
+            "magpie",
+            "Magpie",
+            "available",
+            seeded,
+            vec![report(
+                "OpenCode Go [Magpie] \u{2726}",
+                vec![limit("7 days", 42.0, None)],
+                vec![
+                    ("Magpie relay", "magpie"),
+                    ("Magpie provider", "opencode-go"),
+                    ("Magpie kind", "plan"),
+                ],
+            )],
+        );
+        let visible = visible_quota_accounts(std::slice::from_ref(&relay_with_limits), &[]);
+        assert_eq!(visible[0].limits.len(), 1);
+        assert_eq!(visible[0].limits[0].name, "7 days");
+    }
 #[gpui::test]
 fn hidden_account_leaves_popover_and_restores_from_hidden_section(
     cx: &mut gpui::TestAppContext,
@@ -880,6 +930,131 @@ fn hidden_magpie_upstream_leaves_popover_and_restores_from_hidden_section(
     assert!(vcx.debug_bounds("quota-magpie-upstream-1").is_some());
     assert!(vcx.debug_bounds("quota-restore-all").is_none());
     crate::config::restore_all_hidden_quota_entries().unwrap();
+}
+
+#[test]
+fn routed_magpie_live_upstream_wins_over_stale_local_accounts() {
+    // Relay with live agy-cli + opencode-go upstreams, an unrelated
+    // WorkBuddy at 79%, and a stale esseen Antigravity sibling. Dedicated
+    // local accounts carry stale T3-style percents (98/99).
+    let relay = account(
+        "magpie",
+        "Magpie",
+        "available",
+        Vec::new(),
+        vec![
+            report(
+                "WorkBuddy [Magpie]",
+                vec![limit("Total credits", 79.0, None)],
+                vec![("Magpie relay", "magpie"), ("Magpie provider", "workbuddy")],
+            ),
+            report(
+                "Antigravity (o***n@gmail.com) [Magpie]",
+                vec![limit("Gemini · 7 days", 99.5, None)],
+                vec![
+                    ("Magpie relay", "magpie"),
+                    ("Magpie provider", "agy-cli"),
+                    ("Notice", "agy's sign-in is due to be renewed."),
+                ],
+            ),
+            report(
+                "Antigravity (q***4@gmail.com) [Magpie] ✦",
+                vec![
+                    limit("Gemini · 7 days", 65.0, None),
+                    limit("Gemini · 5 hours", 7.0, None),
+                ],
+                vec![("Magpie relay", "magpie"), ("Magpie provider", "agy-cli")],
+            ),
+            report(
+                "OpenCode Go [Magpie]",
+                vec![limit("5 hours", 13.0, None)],
+                vec![
+                    ("Magpie relay", "magpie"),
+                    ("Magpie provider", "opencode-go"),
+                ],
+            ),
+        ],
+    );
+    let accounts = vec![
+        account(
+            "opencode-go",
+            "OpenCode Go",
+            "available",
+            vec![limit("Go · 5h", 98.0, None)],
+            Vec::new(),
+        ),
+        account(
+            "antigravity",
+            "Antigravity",
+            "available",
+            vec![limit("Gemini · 5h", 99.0, None)],
+            Vec::new(),
+        ),
+        relay.clone(),
+    ];
+
+    // Routed sessions resolve to the relay (live upstream), not the stale
+    // dedicated local accounts.
+    assert_eq!(
+        routed_magpie_account_id(&accounts, Some("magpie"), Some("opencode-go/muse-ember-1.1")),
+        Some("magpie".to_string())
+    );
+    assert_eq!(
+        routed_magpie_account_id(&accounts, None, Some("magpie:opencode-go/muse-ember-1.1")),
+        Some("magpie".to_string())
+    );
+    assert_eq!(
+        routed_magpie_account_id(&accounts, Some("magpie"), Some("agy-cli/gemini-4-neon")),
+        Some("magpie".to_string())
+    );
+    assert_eq!(
+        routed_magpie_account_id(&accounts, None, Some("magpie:agy-cli/gemini-4-neon")),
+        Some("magpie".to_string())
+    );
+    // Direct (non-Magpie) sessions are not routed to the relay.
+    assert_eq!(
+        routed_magpie_account_id(&accounts, Some("opencode-go"), Some("opencode-go/muse-ember-1.1")),
+        None
+    );
+    // Unknown routed upstream: no relay claim (caller falls back locally).
+    assert_eq!(
+        routed_magpie_account_id(&accounts, Some("magpie"), Some("magpie:unknownslug/x")),
+        None
+    );
+
+    let headline = headline_account(&accounts, Some("magpie"));
+    assert_eq!(headline.map(|account| account.id.as_str()), Some("magpie"));
+
+    // Pill shows the exact upstream, never WorkBuddy (79%) or stale T3.
+    let (brand, chosen) = pill_brand_and_limit(&relay, Some("magpie:opencode-go/muse-ember-1.1"), &[]);
+    assert_eq!(brand, "OpenCode Go");
+    assert_eq!(chosen, Some(("5 hours".to_string(), 13.0)));
+    let (brand, chosen) = pill_brand_and_limit(&relay, Some("magpie:agy-cli/gemini-4-neon"), &[]);
+    assert_eq!(brand, "Antigravity");
+    assert_eq!(chosen, Some(("Gemini · 7 days".to_string(), 65.0)));
+    // Missing upstream: no unrelated fallback limit.
+    let (brand, chosen) = pill_brand_and_limit(&relay, Some("magpie:unknownslug/x"), &[]);
+    assert_ne!(brand, "WorkBuddy");
+    assert_eq!(chosen, None);
+
+    // Popover-visible accounts prune the stale esseen sibling card.
+    let visible = visible_quota_accounts(std::slice::from_ref(&relay), &[]);
+    assert_eq!(visible.len(), 1);
+    assert_eq!(visible[0].usage_reports.len(), 3);
+    assert!(
+        !visible[0]
+            .usage_reports
+            .iter()
+            .any(|report| report.provider_name.contains("o***n@gmail.com"))
+    );
+    assert_eq!(
+        visible[0]
+            .report_for_model(Some("magpie:agy-cli/gemini-4-neon"))
+            .unwrap()
+            .limits[0]
+            .usage_percent,
+        65.0
+    );
 }
 
 #[test]

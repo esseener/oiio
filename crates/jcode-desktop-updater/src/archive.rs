@@ -28,11 +28,11 @@ pub const UNIX_FILES: [&str; 5] = [
 ];
 /// Files in a Windows zip. The first three are executables.
 pub const WINDOWS_FILES: [&str; 5] = [
-    "jcode-desktop.exe",
+    "OiiO.exe",
     "jcode.exe",
     "jcode-harness-api-bridge.exe",
-    "jcode-desktop.exe.manifest",
-    "Jcode.png",
+    "OiiO.exe.manifest",
+    "OiiO.png",
 ];
 /// Optional companion executable shipped only in some Windows packages
 /// (the Chinese edition's Weixin bridge). Packages with or without it are
@@ -344,6 +344,25 @@ pub(crate) mod tests {
         file.write_all(&bytes).unwrap();
         file.seek(SeekFrom::Start(0)).unwrap();
         file
+    }
+
+    #[test]
+    fn windows_file_list_matches_oiio_package_exactly() {
+        assert_eq!(
+            WINDOWS_FILES,
+            [
+                "OiiO.exe",
+                "jcode.exe",
+                "jcode-harness-api-bridge.exe",
+                "OiiO.exe.manifest",
+                "OiiO.png",
+            ]
+        );
+        assert_eq!(OPTIONAL_WINDOWS_FILES, ["jcode-weixin-bridge.exe"]);
+        assert!(is_executable("OiiO.exe"));
+        assert!(is_executable("jcode.exe"));
+        assert!(is_executable("jcode-harness-api-bridge.exe"));
+        assert!(!is_executable("OiiO.png"));
     }
 
     #[test]

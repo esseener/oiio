@@ -168,7 +168,7 @@ fn summarize(entries: &[Entry], seen: Seen) -> Summary {
         ),
         Seen::FirstVisit => (
             crate::tr("Latest updates").into(),
-            crate::tr("A quick look at what’s changed in Jcode Desktop."),
+            crate::tr("A quick look at what’s changed in OiiO."),
             entries.len(),
         ),
         Seen::OutsideHistory => (
@@ -225,7 +225,7 @@ fn release_version(raw: &str) -> Option<semver::Version> {
 
 fn overview(raw: &str, current: &str) -> Option<ReleaseOverview> {
     let mut result = ReleaseOverview {
-        title: format!("Jcode Desktop {}", current.trim().trim_start_matches('v')),
+        title: format!("OiiO {}", current.trim().trim_start_matches('v')),
         release: current.trim().trim_start_matches('v').to_owned(),
         headline: None,
         notes_version: String::new(),
@@ -238,7 +238,7 @@ fn overview(raw: &str, current: &str) -> Option<ReleaseOverview> {
     if development {
         target.pre = semver::Prerelease::EMPTY;
         result.notes_version = target.to_string();
-        result.title = format!("Jcode Desktop {target} · {}", crate::tr("Development preview"));
+        result.title = format!("OiiO {target} · {}", crate::tr("Development preview"));
         result.release = format!("{target} · {}", crate::tr("Development preview"));
     }
 
@@ -256,7 +256,12 @@ fn overview(raw: &str, current: &str) -> Option<ReleaseOverview> {
         if fenced {
             continue;
         }
-        if let Some(heading) = line.strip_prefix("### Jcode Desktop ") {
+        // OiiO headings are primary; the legacy upstream heading is still
+        // accepted so bundled historical notes keep matching.
+        let heading = line
+            .strip_prefix("### OiiO ")
+            .or_else(|| line.strip_prefix("### Jcode Desktop "));
+        if let Some(heading) = heading {
             if matched {
                 break;
             }
@@ -388,15 +393,20 @@ mod tests {
         assert_eq!(shot_in(shots, "1.0.0", 2).map(|s| s.height), Some(4));
         assert!(shot_in(shots, "1.0.1", 0).is_none());
         assert!(theme_shot("0.4.0", 0).is_some(), "bundled 0.4.0 screenshot");
-        let notes = overview("### Jcode Desktop 1.0.0\n- A", "1.0.0-dev.3").unwrap();
+        let notes = overview("### OiiO 1.0.0\n- A", "1.0.0-dev.3").unwrap();
         assert_eq!(notes.notes_version, "1.0.0");
     }
 
     #[test]
     fn overview_matches_only_the_requested_desktop_release() {
-        let raw = "## What's new\n### Jcode Desktop 2.0.0\n- Future\n## Previous releases\n### Jcode Desktop 1.0.0\n- Current\nDownloads elsewhere.\n## Previous update\n- Unversioned";
+        let raw = "## What's new\n### OiiO 2.0.0\n- Future\n## Previous releases\n### OiiO 1.0.0\n- Current\nDownloads elsewhere.\n## Previous update\n- Unversioned";
         let notes = overview(raw, "v1.0.0+build.9").unwrap();
-        assert_eq!(notes.title, "Jcode Desktop 1.0.0+build.9");
+        assert_eq!(notes.title, "OiiO 1.0.0+build.9");
+        // Historical bundled notes use the legacy upstream heading.
+        let legacy_heading = ["### Jcode ", "Desktop 1.0.0\n- Legacy"].concat();
+        let legacy = overview(&legacy_heading, "1.0.0").unwrap();
+        assert_eq!(legacy.title, "OiiO 1.0.0");
+        assert_eq!(legacy.sections[0].entries, ["Legacy"]);
         assert_eq!(
             notes.sections,
             vec![ReleaseSection {
@@ -409,35 +419,35 @@ mod tests {
         }
         assert_eq!(overview("### Jcode 1.0.0\n- CLI only", "1.0.0"), None);
         assert_eq!(
-            overview("### Jcode Desktop 1.0.0\nNo bullets", "1.0.0"),
+            overview("### OiiO 1.0.0\nNo bullets", "1.0.0"),
             None
         );
     }
 
     #[test]
     fn editorial_headline_retains_version_and_ignores_footer_prose() {
-        let raw = "### Jcode Desktop 1.0.0\n\nClearer navigation and richer feedback\n\n#### Highlights\n- Native panels\n\nDownloads elsewhere.";
+        let raw = "### OiiO 1.0.0\n\nClearer navigation and richer feedback\n\n#### Highlights\n- Native panels\n\nDownloads elsewhere.";
         assert_eq!(
             overview(raw, "1.0.0").unwrap().title,
-            "Jcode Desktop 1.0.0 · Clearer navigation and richer feedback"
+            "OiiO 1.0.0 · Clearer navigation and richer feedback"
         );
         assert_eq!(
             overview(raw, "1.0.0-dev.1").unwrap().title,
-            "Jcode Desktop 1.0.0 · Development preview · Clearer navigation and richer feedback"
+            "OiiO 1.0.0 · Development preview · Clearer navigation and richer feedback"
         );
         assert_eq!(
-            overview("### Jcode Desktop 1.0.0\n- Notes\nDownloads", "1.0.0")
+            overview("### OiiO 1.0.0\n- Notes\nDownloads", "1.0.0")
                 .unwrap()
                 .title,
-            "Jcode Desktop 1.0.0"
+            "OiiO 1.0.0"
         );
     }
 
     #[test]
     fn development_preview_matches_base_but_other_prereleases_are_exact() {
-        let raw = "### Jcode Desktop 1.0.0\n- Stable\n### Jcode Desktop 1.0.0-beta.2\n- Beta";
+        let raw = "### OiiO 1.0.0\n- Stable\n### OiiO 1.0.0-beta.2\n- Beta";
         let preview = overview(raw, "1.0.0-dev.12+local").unwrap();
-        assert_eq!(preview.title, "Jcode Desktop 1.0.0 · Development preview");
+        assert_eq!(preview.title, "OiiO 1.0.0 · Development preview");
         assert_eq!(preview.sections[0].entries, ["Stable"]);
         let beta = overview(raw, "1.0.0-beta.2").unwrap();
         assert_eq!(beta.sections[0].entries, ["Beta"]);
@@ -447,7 +457,7 @@ mod tests {
 
     #[test]
     fn overview_preserves_editorial_sections_and_wrapped_text() {
-        let raw = "### Jcode Desktop 1.0.0\n#### Themes\n- Navigation\n  and clarity.\n\n#### Highlights\n* Native panels\n#### Improvements\n- Selection\n#### Fixes\n- Scrolling\n#### Downloads\n- Not a feature\n#### Fixes\n- Recovery\n```md\n### Jcode Desktop 9.0.0\n- Example only\n```\n## Previous releases\n- Never included";
+        let raw = "### OiiO 1.0.0\n#### Themes\n- Navigation\n  and clarity.\n\n#### Highlights\n* Native panels\n#### Improvements\n- Selection\n#### Fixes\n- Scrolling\n#### Downloads\n- Not a feature\n#### Fixes\n- Recovery\n```md\n### OiiO 9.0.0\n- Example only\n```\n## Previous releases\n- Never included";
         let notes = overview(raw, "1.0.0").unwrap();
         assert_eq!(
             notes.sections.iter().map(|s| s.label).collect::<Vec<_>>(),

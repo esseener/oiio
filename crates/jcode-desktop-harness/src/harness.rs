@@ -836,6 +836,52 @@ fn daemon_ready_for_revival(
 
 static MISSING_DAEMON: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
+/// Launch options for the local `jcode` companion, consistently resolving
+/// the home through `platform_dirs::jcode_home()`
+/// (`OIIO_HOME` > `JCODE_HOME` > `~/.oiio`).
+///
+/// `ensure_runtime` spawns `jcode serve` detached, inheriting this
+/// process's environment; the desktop host exports `JCODE_HOME=~/.oiio`
+/// early (see `host::oiio_defaults`). Mirroring the resolved home into the
+/// options keeps every other SDK launch path (which does consume
+/// `jcode_home`/`env`) aligned, and never overrides an explicit home.
+fn local_launch_options() -> LaunchOptions {
+    let resolved = jcode_desktop_model::platform_dirs::jcode_home();
+    let mut env = std::collections::HashMap::new();
+    if let Some((key, value)) =
+        jcode_home_env_override(std::env::var_os("OIIO_HOME"), std::env::var_os("JCODE_HOME"), resolved.clone())
+    {
+        env.insert(key, value);
+    }
+    LaunchOptions {
+        binary: Some(crate::platform::companion_executable("jcode")),
+        jcode_home: resolved,
+        env,
+        ..Default::default()
+    }
+}
+
+/// The `JCODE_HOME` entry to merge into launch env: only when neither
+/// explicit home variable is set (non-empty), so explicit values win.
+fn jcode_home_env_override(
+    oiio_home: Option<std::ffi::OsString>,
+    jcode_home: Option<std::ffi::OsString>,
+    resolved: Option<PathBuf>,
+) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
+    let explicit = |v: &Option<std::ffi::OsString>| {
+        v.as_ref().is_some_and(|v| !v.is_empty())
+    };
+    if explicit(&oiio_home) || explicit(&jcode_home) {
+        return None;
+    }
+    resolved.map(|path| {
+        (
+            std::ffi::OsString::from("JCODE_HOME"),
+            path.into_os_string(),
+        )
+    })
+}
+
 fn revive_local_runtime() -> bool {
     let alive = jcode_sdk::socket_accepts(&jcode_sdk::api::legacy_socket_path());
     if !daemon_ready_for_revival(
@@ -855,10 +901,7 @@ fn revive_local_runtime() -> bool {
         }
         *last = Some(std::time::Instant::now());
     }
-    let options = LaunchOptions {
-        binary: Some(crate::platform::companion_executable("jcode")),
-        ..Default::default()
-    };
+    let options = local_launch_options();
     let _starting = RUNTIME_START.lock().unwrap_or_else(|e| e.into_inner());
     match jcode_sdk::ensure_runtime(&options, &|_| {}) {
         Ok(()) => true,
@@ -922,10 +965,7 @@ fn start_local_runtime(updates: UpdateSender, ready: Sender<()>) {
         {
             return;
         }
-        let options = LaunchOptions {
-            binary: Some(crate::platform::companion_executable("jcode")),
-            ..Default::default()
-        };
+        let options = local_launch_options();
         let started = {
             let _starting = RUNTIME_START.lock().unwrap_or_else(|e| e.into_inner());
             jcode_sdk::ensure_runtime(&options, &|status| {
@@ -3487,6 +3527,24 @@ mod tests {
     }
 
     #[test]
+    fn jcode_home_env_override_only_when_no_explicit_home() {
+        let resolved = Some(PathBuf::from("/h/.oiio"));
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        // Unset or empty explicit homes: resolved home is exported.
+        for (oiio, jcode) in [(None, None), (os(""), None), (None, os(""))] {
+            let (key, value) = jcode_home_env_override(oiio, jcode, resolved.clone()).unwrap();
+            assert_eq!(key, "JCODE_HOME");
+            assert_eq!(PathBuf::from(value), resolved.clone().unwrap());
+        }
+        // Explicit homes always win: no override entry.
+        assert!(jcode_home_env_override(os("/x"), None, resolved.clone()).is_none());
+        assert!(jcode_home_env_override(None, os("/y"), resolved.clone()).is_none());
+        assert!(jcode_home_env_override(os("/x"), os("/y"), resolved.clone()).is_none());
+        // Nothing resolved: nothing to export.
+        assert!(jcode_home_env_override(None, None, None).is_none());
+    }
+
+    #[test]
     fn reconnect_logging_thins_out() {
         let logged = (0..1000)
             .filter(|&attempt| should_log_reconnect(attempt))
@@ -4025,6 +4083,9 @@ mod tests {
             save_label: None,
             status: serde_json::json!("Active"),
             last_pid,
+            model: None,
+            provider_key: None,
+            reasoning_effort: None,
         };
         // A pid beyond the kernel's pid_max can never be alive.
         assert_eq!(record(Some(u32::MAX - 1)).lifecycle_status(), "crashed");

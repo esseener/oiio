@@ -4,14 +4,29 @@ use semver::Version;
 use std::{borrow::Cow, io::Read, time::Duration};
 
 /// Chinese edition release channel.
-pub const PUBLIC_RELEASES: &str = "https://github.com/esseener/jcode-desktop/releases/download";
+pub const PUBLIC_RELEASES: &str = "https://github.com/esseener/oiio/releases/download";
 
-/// Optional base URL override for staging or local release tests.
+/// Optional base URL override for staging or local release tests. Highest
+/// priority; falls back to the legacy `JCODE_DESKTOP_RELEASES_URL`.
+pub const OIIO_RELEASES_URL_ENV: &str = "OIIO_RELEASES_URL";
+
+/// Legacy name kept for backwards compatibility.
 pub const RELEASES_URL_ENV: &str = "JCODE_DESKTOP_RELEASES_URL";
 
 /// Optional comma-separated mirror base URLs, tried in order after the
-/// primary channel when a metadata or asset fetch fails.
+/// primary channel when a metadata or asset fetch fails. Highest priority;
+/// falls back to the legacy `JCODE_DESKTOP_RELEASES_MIRRORS`.
+pub const OIIO_RELEASES_MIRRORS_ENV: &str = "OIIO_RELEASES_MIRRORS";
+
+/// Legacy name kept for backwards compatibility.
 pub const RELEASES_MIRRORS_ENV: &str = "JCODE_DESKTOP_RELEASES_MIRRORS";
+
+/// Metadata check budget: fail unreachable channels promptly.
+pub const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(12);
+/// Asset download budget.
+pub const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
 fn allowed_release_base(raw: &str) -> bool {
     let Some((scheme, rest)) = raw.split_once("://") else {
@@ -31,6 +46,7 @@ fn allowed_release_base(raw: &str) -> bool {
     false
 }
 
+#[cfg(test)]
 fn resolve_releases_base_url(configured: Option<&str>) -> Cow<'static, str> {
     let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
         return Cow::Borrowed(PUBLIC_RELEASES);
@@ -45,23 +61,54 @@ fn resolve_releases_base_url(configured: Option<&str>) -> Cow<'static, str> {
     Cow::Owned(base.to_owned())
 }
 
+/// First non-empty of two environment variables (primary wins).
+fn env_first(primary: &str, fallback: &str) -> Option<String> {
+    std::env::var(primary)
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| {
+            std::env::var(fallback)
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+        })
+}
+
 /// Release base URL used for both metadata checks and asset downloads.
-/// `JCODE_DESKTOP_RELEASES_URL` may override it with an HTTPS URL, or plain
-/// HTTP on loopback for local tests; empty or unsafe values fall back to the
-/// public channel.
+/// `OIIO_RELEASES_URL` (then legacy `JCODE_DESKTOP_RELEASES_URL`) may
+/// override it with an HTTPS URL, or plain HTTP on loopback for local
+/// tests; empty or unsafe values fall back to the public channel.
 pub fn releases_base_url() -> Cow<'static, str> {
-    resolve_releases_base_url(std::env::var(RELEASES_URL_ENV).ok().as_deref())
+    resolve_releases_base_url_pair(
+        std::env::var(OIIO_RELEASES_URL_ENV).ok().as_deref(),
+        std::env::var(RELEASES_URL_ENV).ok().as_deref(),
+    )
+}
+
+/// `OIIO_RELEASES_URL` wins; an empty or unsafe value falls through to the
+/// legacy variable, and only then to the public channel.
+fn resolve_releases_base_url_pair(oiio: Option<&str>, legacy: Option<&str>) -> Cow<'static, str> {
+    for configured in [oiio, legacy] {
+        let Some(raw) = configured.map(str::trim).filter(|raw| !raw.is_empty()) else {
+            continue;
+        };
+        let base = raw.trim_end_matches('/');
+        if allowed_release_base(base) {
+            return Cow::Owned(base.to_owned());
+        }
+    }
+    Cow::Borrowed(PUBLIC_RELEASES)
 }
 
 /// Ordered release bases to try: the primary channel first, then each
-/// valid, de-duplicated mirror from `JCODE_DESKTOP_RELEASES_MIRRORS`.
+/// valid, de-duplicated mirror from `OIIO_RELEASES_MIRRORS` (then legacy
+/// `JCODE_DESKTOP_RELEASES_MIRRORS`).
 /// Mirrors must pass the same `allowed_release_base` check as the primary
 /// override (HTTPS, plus loopback HTTP for local tests); anything else is
 /// silently skipped so a hostile or malformed environment cannot downgrade
 /// the channel.
 pub fn candidate_releases_base_urls() -> Vec<String> {
     candidate_releases_base_urls_from(
-        std::env::var(RELEASES_MIRRORS_ENV).ok().as_deref(),
+        env_first(OIIO_RELEASES_MIRRORS_ENV, RELEASES_MIRRORS_ENV).as_deref(),
         releases_base_url().into_owned(),
     )
 }
@@ -120,9 +167,17 @@ fn parse_metadata(bytes: &[u8]) -> Result<Version> {
 }
 
 pub(crate) fn client(user_agent: &str, timeout: Duration) -> Result<reqwest::blocking::Client> {
+    client_with_timeouts(user_agent, DOWNLOAD_CONNECT_TIMEOUT, timeout)
+}
+
+pub(crate) fn client_with_timeouts(
+    user_agent: &str,
+    connect_timeout: Duration,
+    timeout: Duration,
+) -> Result<reqwest::blocking::Client> {
     Ok(reqwest::blocking::Client::builder()
         .user_agent(user_agent)
-        .connect_timeout(Duration::from_secs(15))
+        .connect_timeout(connect_timeout)
         .timeout(timeout)
         // Keep HTTPS mandatory unless a loopback HTTP base (primary test
         // override or loopback mirror) is among the candidates.
@@ -139,7 +194,11 @@ pub(crate) fn client(user_agent: &str, timeout: Duration) -> Result<reqwest::blo
 /// Tries each candidate base in order; the metadata is still fully parsed
 /// and validated by `fetch` before a result is accepted.
 pub fn latest() -> Result<Version> {
-    let client = client("Jcode-Desktop-Release-Check", Duration::from_secs(20))?;
+    let client = client_with_timeouts(
+        "OiiO-Release-Check",
+        METADATA_CONNECT_TIMEOUT,
+        METADATA_TIMEOUT,
+    )?;
     let mut last_error: Option<anyhow::Error> = None;
     for base in candidate_releases_base_urls() {
         match fetch(&client, &format!("{base}/desktop-latest/latest.json")) {
@@ -211,14 +270,24 @@ impl Target {
     }
 
     /// The archive's single top-level directory and the asset file name.
+    /// Windows packages use the OiiO prefix (`oiio-<ver>-windows-<arch>`),
+    /// matching `scripts/package-windows-cn.ps1`; other platforms keep the
+    /// historical `Jcode-` prefix.
     pub fn archive_names(&self, version: &Version) -> (String, String) {
-        let root = format!("Jcode-{version}-{}-{}", self.platform, self.architecture);
+        let prefix = if self.platform == "windows" {
+            "oiio"
+        } else {
+            "Jcode"
+        };
+        let root = format!("{prefix}-{version}-{}-{}", self.platform, self.architecture);
         let asset = format!("{root}.{}", if self.zip { "zip" } else { "tar.gz" });
         (root, asset)
     }
 
     pub fn executable(&self) -> &'static str {
-        if self.zip {
+        if self.platform == "windows" {
+            "OiiO.exe"
+        } else if self.zip {
             "jcode-desktop.exe"
         } else {
             "jcode-desktop"
@@ -324,13 +393,13 @@ mod tests {
             (
                 "windows",
                 "x86_64",
-                "Jcode-0.5.1-windows-x86_64.zip",
+                "oiio-0.5.1-windows-x86_64.zip",
                 "SHA256SUMS-windows",
             ),
             (
                 "windows",
                 "aarch64",
-                "Jcode-0.5.1-windows-aarch64.zip",
+                "oiio-0.5.1-windows-aarch64.zip",
                 "SHA256SUMS-windows-aarch64",
             ),
         ] {
@@ -340,15 +409,56 @@ mod tests {
             assert!(asset.starts_with(&root));
             assert_eq!(target.checksum_manifest, sums);
         }
+        // Windows executable naming follows the OiiO package.
+        assert_eq!(
+            Target::for_platform("windows", "x86_64")
+                .unwrap()
+                .executable(),
+            "OiiO.exe"
+        );
+        assert_eq!(
+            Target::for_platform("windows", "aarch64")
+                .unwrap()
+                .executable(),
+            "OiiO.exe"
+        );
+    }
+
+    #[test]
+    fn cn_prerelease_versions_order_numerically() {
+        let v = |s: &str| parse_version(s).unwrap();
+        assert!(is_newer(&v("0.8.3-cn.25"), &v("0.8.3-cn.24")));
+        assert!(is_newer(&v("0.8.3-cn.100"), &v("0.8.3-cn.25")));
+        assert!(is_newer(&v("0.8.4-cn.1"), &v("0.8.3-cn.100")));
+        assert!(!is_newer(&v("0.8.3-cn.24"), &v("0.8.3-cn.25")));
+        assert!(!is_newer(&v("0.8.3-cn.25"), &v("0.8.3-cn.25")));
+        // Prefixed spellings parse to the same version.
+        assert_eq!(v("desktop-v0.8.3-cn.25"), v("0.8.3-cn.25"));
+        assert_eq!(v("v0.8.3-cn.25"), v("0.8.3-cn.25"));
+        // Canonical CN tags round-trip through metadata parsing.
+        assert_eq!(
+            parse_metadata(br#"{"tag_name":"desktop-v0.8.3-cn.25"}"#).unwrap(),
+            v("0.8.3-cn.25")
+        );
+    }
+
+    #[test]
+    fn oiio_windows_cn_asset_names_match_packaging_script() {
+        let target = Target::for_platform("windows", "x86_64").unwrap();
+        let version = parse_version("0.8.3-cn.25").unwrap();
+        let (root, asset) = target.archive_names(&version);
+        assert_eq!(root, "oiio-0.8.3-cn.25-windows-x86_64");
+        assert_eq!(asset, "oiio-0.8.3-cn.25-windows-x86_64.zip");
+        assert_eq!(target.checksum_manifest, "SHA256SUMS-windows");
     }
 
     #[test]
     fn release_source_defaults_to_esseener_and_honors_safe_overrides() {
         assert_eq!(
             PUBLIC_RELEASES,
-            "https://github.com/esseener/jcode-desktop/releases/download"
+            "https://github.com/esseener/oiio/releases/download"
         );
-        assert!(PUBLIC_RELEASES.contains("/esseener/jcode-desktop/"));
+        assert!(PUBLIC_RELEASES.contains("/esseener/oiio/"));
         for configured in [None, Some(""), Some("   ")] {
             assert_eq!(resolve_releases_base_url(configured), PUBLIC_RELEASES);
         }
@@ -382,7 +492,37 @@ mod tests {
     }
 
     #[test]
+    fn oiio_releases_url_env_wins_then_legacy_then_public() {
+        assert_eq!(OIIO_RELEASES_URL_ENV, "OIIO_RELEASES_URL");
+        assert_eq!(RELEASES_URL_ENV, "JCODE_DESKTOP_RELEASES_URL");
+        assert_eq!(
+            resolve_releases_base_url_pair(
+                Some("https://oiio.example/r/"),
+                Some("https://legacy.example/r"),
+            ),
+            "https://oiio.example/r"
+        );
+        // Empty or unsafe OIIO value falls through to the legacy variable.
+        for oiio in [None, Some(""), Some("http://example.com/r")] {
+            assert_eq!(
+                resolve_releases_base_url_pair(oiio, Some("https://legacy.example/r")),
+                "https://legacy.example/r"
+            );
+        }
+        assert_eq!(
+            resolve_releases_base_url_pair(Some(""), None),
+            PUBLIC_RELEASES
+        );
+        // Tuned timeouts fail unreachable channels promptly.
+        assert_eq!(METADATA_CONNECT_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(METADATA_TIMEOUT, Duration::from_secs(12));
+        assert_eq!(DOWNLOAD_CONNECT_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(600));
+    }
+
+    #[test]
     fn mirror_candidates_keep_primary_first_and_filter_unsafe_values() {
+        assert_eq!(OIIO_RELEASES_MIRRORS_ENV, "OIIO_RELEASES_MIRRORS");
         assert_eq!(RELEASES_MIRRORS_ENV, "JCODE_DESKTOP_RELEASES_MIRRORS");
         let primary = PUBLIC_RELEASES.to_string();
         // No mirrors: just the primary.

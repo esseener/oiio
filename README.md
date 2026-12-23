@@ -1,6 +1,6 @@
 # OiiO
 
-**OiiO** 是基于 [Jcode](https://github.com/1jehuang/jcode) 内核与 Jcode Desktop 打造的中文桌面 AI 编程工作台，面向对话式编程与多角色协作场景。
+**OiiO** 是由 **Jcode** 内核驱动的中文桌面 AI 编程工作台（极简、轻量、高效），面向对话式编程与多角色协作场景。
 
 > **公告**：本仓库 `cn-main` 分支及后续 Releases 已切换为 OiiO 桌面端发布渠道，默认分支同步调整为 `cn-main`。原 Jcode Desktop 历史提交与上游致谢继续保留；后续桌面端按 OiiO 产品节奏维护，内核继续跟随 `esseener/jcode` / 上游 Jcode 更新并按需合并汉化。
 
@@ -17,7 +17,7 @@
 
 ## 下载
 
-最新版本见 **[Releases](https://github.com/esseener/jcode-desktop/releases/latest)**：
+最新版本见 **[Releases](https://github.com/esseener/oiio/releases/latest)**：
 
 - `oiio-<version>-windows-x86_64.zip`：便携版（解压后运行 `OiiO.exe`）
 - `oiio-<version>-windows-x86_64-cn-setup.exe`：安装版（安装到 `%LOCALAPPDATA%\Programs\oiio`）
@@ -25,6 +25,9 @@
 
 ## 架构与更新策略
 
+- **定位**：OiiO 桌面壳由 **Jcode** 内核驱动（极简、轻量、高效）；桌面端按 OiiO 产品节奏维护，内核跟随上游 Jcode 更新并按需合并汉化。
+- **数据目录**：用户状态默认位于 `~/.oiio`（`OIIO_HOME` / `JCODE_HOME` 可覆盖）；首次启动时若目标目录为空，会从旧的 `~/.jcode` 安全复制迁移（不覆盖已有数据）。
+- **在线更新**：设置页「软件更新与关于」提供「检查更新」与「立即更新」胶囊按钮；发布走 `desktop-v<ver>` 版本标签并同步 `desktop-latest` 渠道标签，应用内自动检查、下载、校验 SHA256 并重启生效。
 - **桌面端**：本仓库（OiiO 自定义分支 `cn-main`），按 OiiO 产品节奏维护并选择性吸收上游有用功能与汉化
 - **内核**：独立仓库 [`esseener/jcode`](https://github.com/esseener/jcode) 的 `cn-main`，持续合并上游 Jcode 更新与 OiiO 内核定制（可配置编排角色、bridge 修复等）
 - 运行时结构：`OiiO.exe` ↔ `jcode-harness-api-bridge.exe` ↔ `jcode.exe`，内核与桌面可独立升级

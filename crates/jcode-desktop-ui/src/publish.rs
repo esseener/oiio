@@ -1,5 +1,5 @@
 //! Desktop self-development publishing: one button that commits, pushes,
-//! releases and publishes Jcode Desktop from its own checkout, then tracks the
+//! releases and publishes OiiO from its own checkout, then tracks the
 //! pipeline in a dedicated session panel.
 //!
 //! The release itself stays owned by the repository's documented tooling
@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 pub(crate) const DRAFT_PREFIX: &str = "startup://draft/publish/";
 
 /// Display title used for the tracker session.
-pub(crate) const SESSION_TITLE: &str = "Publish Jcode Desktop";
+pub(crate) const SESSION_TITLE: &str = "Publish OiiO";
 
 /// Ordered pipeline stages. The agent is told to use these exact todo labels,
 /// so the tracker can map live todo updates onto fixed stage rows.
@@ -32,7 +32,7 @@ pub(crate) const STAGES: [(&str, &str); 6] = [
     ),
 ];
 
-/// The Jcode Desktop checkout containing `path`, if any. Identity comes from
+/// The OiiO checkout containing `path`, if any. Identity comes from
 /// the shared runtime's detector, so the button appears exactly when the agent
 /// runs in Desktop self-development mode.
 pub(crate) fn checkout_root(path: &str) -> Option<PathBuf> {
@@ -71,7 +71,7 @@ pub(crate) fn session_prompt(root: &Path) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        r#"Commit, push, release, and publish Jcode Desktop from the checkout at {root}.
+        r#"Commit, push, release, and publish OiiO from the checkout at {root}.
 
 This session is the Desktop publish tracker. Its todo list is rendered as the live progress panel, so before doing anything else write a todo list with exactly these six items, in this order, all pending:
 {stages}
@@ -80,7 +80,7 @@ Keep each item's text unchanged. Mark an item in_progress when its stage starts 
 Stages:
 1. Commit: inspect git state in {root}, make logical commits for the current uncommitted work, preserve unrelated changes, and validate appropriately. Follow AGENTS.md, including the Git identity guard. Never override the configured identity.
 2. Push: push without force. Releases are cut from origin/main, so if the work is on another branch, land it on main using the repository's established convention (fast-forward or merge, never a force push or history rewrite). Stop if that cannot be done safely.
-3. Release: fetch origin, choose the next version by applying the patch/minor/major rules in the "Choosing the version" section of docs/release-orchestration.md to the user-visible changes since the last stable desktop-v* tag (the highest applicable level wins, and never pick a major bump on your own), then follow the rest of that document. Bump only the four package manifests and their own Cargo.lock entries, add a curated `### Jcode Desktop <version>` section to CHANGELOG.md (these notes are what GitHub, Discord and the updates panel show), preview them with `python3 scripts/release_notes.py desktop-v<version> --limit 1850`, confirm the runtime pins, run the release contract tests, commit, and push to main. Run `python3 scripts/release-desktop.py <version>` without --apply first and read its plan. State the chosen bump level and why in your summary.
+3. Release: fetch origin, choose the next version by applying the patch/minor/major rules in the "Choosing the version" section of docs/release-orchestration.md to the user-visible changes since the last stable desktop-v* tag (the highest applicable level wins, and never pick a major bump on your own), then follow the rest of that document. Bump only the four package manifests and their own Cargo.lock entries, add a curated `### OiiO <version>` section to CHANGELOG.md (these notes are what GitHub, Discord and the updates panel show), preview them with `python3 scripts/release_notes.py desktop-v<version> --limit 1850`, confirm the runtime pins, run the release contract tests, commit, and push to main. Run `python3 scripts/release-desktop.py <version>` without --apply first and read its plan. State the chosen bump level and why in your summary.
 4. Tag: run `python3 scripts/release-desktop.py <version> --apply` in the background with progress notifications. It owns tagging and build dispatch. Never move an existing tag.
 5. Build: monitor the orchestrator's JSON gate lines until the macOS and cross-platform build workflows succeed. Report run URLs as they appear.
 6. Publish: keep monitoring until the public-download publisher, macOS installation acceptance, Discord announcement, and website manifest verification all pass. A green build alone is not a published release.

@@ -17,17 +17,29 @@ use crate::{
     release::{Target, parse_version},
 };
 
-/// Infix of a file set aside by an update: `<name>.jcode-old-<token>`.
-pub(crate) const OLD_INFIX: &str = ".jcode-old-";
-const VERSION_FILE: &str = ".jcode-desktop-version";
+/// Infix of a file set aside by an update: `<name>.oiio-old-<token>`.
+pub(crate) const OLD_INFIX: &str = ".oiio-old-";
+/// Pre-OiiO infix; recognized so leftovers from older updates still clean
+/// up and relaunch paths still resolve.
+pub(crate) const LEGACY_OLD_INFIX: &str = ".jcode-old-";
+const VERSION_FILE: &str = ".oiio-version";
+const LEGACY_VERSION_FILE: &str = ".jcode-desktop-version";
 
 pub(crate) struct Portable {
     pub dir: PathBuf,
 }
 
 /// The published name of a file an update set aside, if `name` is one.
+/// Infix matching is case-insensitive (Windows file names are, so
+/// `oiio.exe.oiio-old-1`, `OiiO.exe.OIIO-OLD-1` and legacy
+/// `jcode-desktop.exe.jcode-old-1` all resolve to their original name).
 pub(crate) fn original_name(name: &str) -> Option<&str> {
-    name.split_once(OLD_INFIX).map(|(original, _)| original)
+    let lower = name.to_ascii_lowercase();
+    [OLD_INFIX, LEGACY_OLD_INFIX]
+        .iter()
+        .filter_map(|infix| lower.find(infix).map(|index| (index, infix.len())))
+        .min_by_key(|(index, _)| *index)
+        .map(|(index, _)| &name[..index])
 }
 
 impl Portable {
@@ -37,8 +49,12 @@ impl Portable {
             .and_then(|name| name.to_str())
             .context("Unexpected desktop executable name")?;
         let name = original_name(name).unwrap_or(name);
+        // Case-insensitive on Windows (`OiiO.exe` vs `oiio.exe`); the
+        // historical desktop name is also accepted for set-aside files
+        // from pre-OiiO installs.
         ensure!(
-            name.eq_ignore_ascii_case(target.executable()),
+            name.eq_ignore_ascii_case(target.executable())
+                || (target.platform == "windows" && name.eq_ignore_ascii_case("jcode-desktop.exe")),
             "Not a packaged desktop executable"
         );
         let dir = executable
@@ -55,21 +71,22 @@ impl Portable {
         }
         ensure!(
             writable(&dir),
-            "Jcode Desktop's folder {} is not writable. Move the Jcode folder somewhere you own, then update again",
+            "OiiO's folder {} is not writable. Move the OiiO folder somewhere you own, then update again",
             dir.display()
         );
         Ok(Self { dir })
     }
 
     pub fn lock_path(&self) -> PathBuf {
-        self.dir.join(".jcode-update.lock")
+        self.dir.join(".oiio-update.lock")
     }
 
     /// What is on disk now, which an earlier update may have made newer than
-    /// the running process.
+    /// the running process. Falls back to the pre-OiiO version file.
     pub fn installed_version(&self, running: &Version) -> Result<Version> {
         let recorded = fs::read_to_string(self.dir.join(VERSION_FILE))
             .ok()
+            .or_else(|| fs::read_to_string(self.dir.join(LEGACY_VERSION_FILE)).ok())
             .and_then(|text| parse_version(text.trim()).ok());
         Ok(match recorded {
             Some(recorded) if crate::is_newer(&recorded, running) => recorded,
@@ -130,7 +147,7 @@ impl Portable {
             }
             if !restored {
                 bail!(
-                    "{error:#}. Some files could not be restored. Reinstall Jcode Desktop from https://jcode.sh/desktop"
+                    "{error:#}. Some files could not be restored. Reinstall OiiO from https://github.com/esseener/oiio/releases"
                 );
             }
             return Err(error.context("The previous version was kept"));
@@ -141,6 +158,7 @@ impl Portable {
 
     /// Delete files set aside by earlier updates. A file still in use by a
     /// process from before the update stays until a later launch.
+    /// Both the OiiO and legacy infix/staging spellings are cleaned.
     pub fn cleanup(&self) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
@@ -150,7 +168,7 @@ impl Portable {
             let Some(name) = name.to_str() else { continue };
             if original_name(name).is_some() {
                 let _ = fs::remove_file(entry.path());
-            } else if name.starts_with(".jcode-update-") {
+            } else if name.starts_with(".jcode-update-") || name.starts_with(".oiio-update-") {
                 let _ = fs::remove_dir_all(entry.path());
             }
         }
@@ -166,7 +184,7 @@ fn writable(dir: &Path) -> bool {
 fn writable(dir: &Path) -> bool {
     // Windows ACLs are only reliably answered by trying.
     tempfile::Builder::new()
-        .prefix(".jcode-write-test-")
+        .prefix(".oiio-write-test-")
         .tempfile_in(dir)
         .is_ok()
 }
@@ -396,8 +414,81 @@ mod tests {
         // No aside files or version file leak after a failed activation.
         assert!(fs::read_dir(&dir).unwrap().all(|e| {
             let n = e.unwrap().file_name().to_string_lossy().into_owned();
-            !n.contains(OLD_INFIX) && n != ".jcode-desktop-version"
+            !n.to_ascii_lowercase().contains(OLD_INFIX)
+                && n != ".jcode-desktop-version"
+                && n != VERSION_FILE
         }));
+    }
+
+    #[test]
+    fn original_name_is_case_insensitive_and_keeps_legacy() {
+        assert_eq!(original_name("OiiO.exe.oiio-old-1"), Some("OiiO.exe"));
+        assert_eq!(original_name("oiio.exe.OIIO-OLD-2"), Some("oiio.exe"));
+        assert_eq!(original_name("OiiO.exe.JCODE-OLD-3"), Some("OiiO.exe"));
+        assert_eq!(
+            original_name("jcode-desktop.exe.jcode-old-4"),
+            Some("jcode-desktop.exe")
+        );
+        assert_eq!(original_name("OiiO.exe"), None);
+        assert_eq!(original_name("jcode.exe"), None);
+    }
+
+    #[test]
+    fn installed_version_falls_back_to_legacy_version_file() {
+        let target = Target::for_platform("windows", "x86_64").unwrap();
+        let (_root, executable) = bundle(target, b"old");
+        let dir = executable.parent().unwrap().to_path_buf();
+        let running = Version::parse("0.8.3-cn.24").unwrap();
+        // Legacy file alone is honoured.
+        fs::write(dir.join(LEGACY_VERSION_FILE), "0.8.3-cn.25\n").unwrap();
+        let portable = Portable { dir: dir.clone() };
+        assert_eq!(
+            portable.installed_version(&running).unwrap(),
+            Version::parse("0.8.3-cn.25").unwrap()
+        );
+        // The OiiO file wins when both exist.
+        fs::write(dir.join(VERSION_FILE), "0.8.3-cn.100\n").unwrap();
+        assert_eq!(
+            portable.installed_version(&running).unwrap(),
+            Version::parse("0.8.3-cn.100").unwrap()
+        );
+    }
+
+    #[test]
+    fn cleanup_removes_legacy_and_current_leftovers() {
+        let target = Target::for_platform("windows", "x86_64").unwrap();
+        let (_root, executable) = bundle(target, b"x");
+        let dir = executable.parent().unwrap().to_path_buf();
+        for name in [
+            "OiiO.exe.oiio-old-1",
+            "oiio.exe.OIIO-OLD-2",
+            "jcode-desktop.exe.jcode-old-3",
+        ] {
+            fs::write(dir.join(name), b"aside").unwrap();
+        }
+        for name in [".oiio-update-ab8", ".jcode-update-cd1"] {
+            fs::create_dir(dir.join(name)).unwrap();
+            fs::write(dir.join(name).join("junk"), b"x").unwrap();
+        }
+        Portable { dir: dir.clone() }.cleanup();
+        for name in archive::files(&target) {
+            assert!(dir.join(name).is_file(), "{name} must survive cleanup");
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detection_accepts_lowercase_oiio_exe_name() {
+        let target = Target::for_platform("windows", "x86_64").unwrap();
+        let (_root, executable) = bundle(target, b"x");
+        let dir = executable.parent().unwrap().to_path_buf();
+        assert!(Portable::detect(&target, &executable).is_ok());
+        // Case-insensitive FS: the lowercase spelling is the same file.
+        let lower = dir.join("oiio.exe");
+        assert!(Portable::detect(&target, &lower).is_ok());
+        let aside = dir.join("oiio.exe.OIIO-OLD-123");
+        assert!(Portable::detect(&target, &aside).is_ok());
     }
 
     #[test]

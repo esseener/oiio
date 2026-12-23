@@ -66,6 +66,15 @@ pub struct AppearanceConfig {
     pub text_scale: f32,
     /// Disable non-essential workspace motion.
     pub reduce_motion: bool,
+    /// Input caret motion preset. Missing in legacy configs defaults to
+    /// `SpringLiquid` (fluid spring + liquid trail).
+    pub caret_style: CaretStyle,
+    /// Caret glide/spring smoothness in `0.0..=1.0`.
+    pub caret_smoothness: f32,
+    /// Caret liquid stretch/trail strength in `0.0..=1.0`.
+    pub caret_trail_strength: f32,
+    /// Caret ambient glow strength in `0.0..=1.0`.
+    pub caret_glow_strength: f32,
     /// Semantic color overrides. Keys are documented in README.md.
     pub colors: BTreeMap<String, String>,
 }
@@ -76,6 +85,128 @@ pub enum LayoutMode {
     Normal,
     #[default]
     FolderTabs,
+}
+
+pub const DEFAULT_CARET_SMOOTHNESS: f32 = 0.55;
+pub const DEFAULT_CARET_TRAIL_STRENGTH: f32 = 0.55;
+pub const DEFAULT_CARET_GLOW_STRENGTH: f32 = 0.0;
+
+/// Recommended `(smoothness, trail_strength, glow_strength)` for a preset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaretMotionParams {
+    pub smoothness: f32,
+    pub trail_strength: f32,
+    pub glow_strength: f32,
+}
+
+/// Input caret motion preset.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CaretStyle {
+    /// Original behaviour: edits snap, short moves glide in 55ms.
+    Classic,
+    /// A: lightly damped quartic glide.
+    SoftGlide,
+    /// B: fluid critically damped spring.
+    Spring,
+    /// C: liquid stretch and trailing ghosts.
+    Liquid,
+    /// D: warm breathing glow.
+    Glow,
+    /// B+C: fluid spring plus liquid micro-trail. The default.
+    SpringLiquid,
+    /// B+D: fluid spring plus warm glow.
+    SpringGlow,
+}
+
+impl Default for CaretStyle {
+    fn default() -> Self {
+        Self::SpringLiquid
+    }
+}
+
+impl CaretStyle {
+    pub const ALL: [Self; 7] = [
+        Self::Classic,
+        Self::SoftGlide,
+        Self::Spring,
+        Self::Liquid,
+        Self::Glow,
+        Self::SpringLiquid,
+        Self::SpringGlow,
+    ];
+
+    pub fn default_params(self) -> CaretMotionParams {
+        let (smoothness, trail_strength, glow_strength) = match self {
+            Self::Classic => (0.0, 0.0, 0.0),
+            Self::SoftGlide => (0.50, 0.0, 0.0),
+            Self::Spring => (0.55, 0.0, 0.0),
+            Self::Liquid => (0.50, 0.65, 0.0),
+            Self::Glow => (0.55, 0.0, 0.65),
+            Self::SpringLiquid => (0.55, 0.55, 0.0),
+            Self::SpringGlow => (0.60, 0.0, 0.55),
+        };
+        CaretMotionParams {
+            smoothness,
+            trail_strength,
+            glow_strength,
+        }
+    }
+
+    /// Whether this preset animates through a spring (others glide or snap).
+    pub fn uses_spring(self) -> bool {
+        matches!(self, Self::Spring | Self::Liquid | Self::Glow | Self::SpringLiquid | Self::SpringGlow)
+    }
+}
+
+/// Clamp a caret tuning value to `0.0..=1.0`, rounded to two decimals.
+/// Non-finite input falls back to `fallback` (itself clamped).
+pub fn normalize_caret_param(value: f32, fallback: f32) -> f32 {
+    let fallback = if fallback.is_finite() {
+        fallback.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if !value.is_finite() {
+        return (fallback * 100.0).round() / 100.0;
+    }
+    (value.clamp(0.0, 1.0) * 100.0).round() / 100.0
+}
+
+/// Live caret + reduced-motion settings snapshot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CaretMotionSettings {
+    pub style: CaretStyle,
+    pub smoothness: f32,
+    pub trail_strength: f32,
+    pub glow_strength: f32,
+    pub reduce_motion: bool,
+}
+
+impl CaretMotionSettings {
+    pub fn from_appearance(appearance: &AppearanceConfig) -> Self {
+        Self {
+            style: appearance.caret_style,
+            smoothness: normalize_caret_param(appearance.caret_smoothness, DEFAULT_CARET_SMOOTHNESS),
+            trail_strength: normalize_caret_param(
+                appearance.caret_trail_strength,
+                DEFAULT_CARET_TRAIL_STRENGTH,
+            ),
+            glow_strength: normalize_caret_param(
+                appearance.caret_glow_strength,
+                DEFAULT_CARET_GLOW_STRENGTH,
+            ),
+            reduce_motion: appearance.reduce_motion,
+        }
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.smoothness = normalize_caret_param(self.smoothness, DEFAULT_CARET_SMOOTHNESS);
+        self.trail_strength =
+            normalize_caret_param(self.trail_strength, DEFAULT_CARET_TRAIL_STRENGTH);
+        self.glow_strength = normalize_caret_param(self.glow_strength, DEFAULT_CARET_GLOW_STRENGTH);
+        self
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -141,6 +272,10 @@ impl Default for AppearanceConfig {
             language: None,
             text_scale: 1.0,
             reduce_motion: false,
+            caret_style: CaretStyle::default(),
+            caret_smoothness: DEFAULT_CARET_SMOOTHNESS,
+            caret_trail_strength: DEFAULT_CARET_TRAIL_STRENGTH,
+            caret_glow_strength: DEFAULT_CARET_GLOW_STRENGTH,
             colors: BTreeMap::new(),
         }
     }
@@ -194,6 +329,14 @@ impl DesktopConfig {
         {
             self.appearance.text_scale = DEFAULT_TEXT_SCALE;
         }
+        self.appearance.caret_smoothness =
+            normalize_caret_param(self.appearance.caret_smoothness, DEFAULT_CARET_SMOOTHNESS);
+        self.appearance.caret_trail_strength = normalize_caret_param(
+            self.appearance.caret_trail_strength,
+            DEFAULT_CARET_TRAIL_STRENGTH,
+        );
+        self.appearance.caret_glow_strength =
+            normalize_caret_param(self.appearance.caret_glow_strength, DEFAULT_CARET_GLOW_STRENGTH);
         self.workspace.session_refresh_seconds =
             self.workspace.session_refresh_seconds.clamp(5, 300);
         self.workspace.default_remote_host = self
@@ -1126,6 +1269,185 @@ fn persist_text_scale_at(
     scale: f32,
 ) -> std::io::Result<()> {
     persist_appearance_value_at(path, standalone, "text_scale", &format_text_scale_toml(scale))
+}
+
+// --- Live caret motion (mirrors the text_scale runtime pattern) ---
+
+#[cfg(not(any(test, feature = "test-support")))]
+static CARET_MOTION: OnceLock<std::sync::RwLock<CaretMotionSettings>> = OnceLock::new();
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_CARET_MOTION: std::cell::RefCell<CaretMotionSettings> =
+        std::cell::RefCell::new(CaretMotionSettings::from_appearance(&get().appearance).normalized());
+}
+
+#[allow(dead_code)]
+fn default_caret_motion_settings() -> CaretMotionSettings {
+    CaretMotionSettings::from_appearance(&get().appearance).normalized()
+}
+
+/// Active runtime caret + reduced-motion settings.
+pub fn caret_motion_settings() -> CaretMotionSettings {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        TEST_CARET_MOTION.with(|settings| *settings.borrow())
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let lock = CARET_MOTION.get_or_init(|| {
+            std::sync::RwLock::new(default_caret_motion_settings())
+        });
+        lock.read()
+            .map(|settings| *settings)
+            .unwrap_or_else(|poisoned| *poisoned.into_inner())
+    }
+}
+
+/// Live reduced-motion flag (seeded from `appearance.reduce_motion`).
+pub fn reduce_motion() -> bool {
+    caret_motion_settings().reduce_motion
+}
+
+fn store_caret_motion(settings: CaretMotionSettings) -> CaretMotionSettings {
+    let next = settings.normalized();
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        TEST_CARET_MOTION.with(|current| *current.borrow_mut() = next);
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        let lock = CARET_MOTION
+            .get_or_init(|| std::sync::RwLock::new(default_caret_motion_settings()));
+        match lock.write() {
+            Ok(mut current) => *current = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+    }
+    next
+}
+
+/// Update live caret settings without disk I/O. Returns the stored value.
+pub fn set_caret_motion_memory(settings: CaretMotionSettings) -> CaretMotionSettings {
+    store_caret_motion(settings)
+}
+
+pub fn set_caret_style_memory(style: CaretStyle) -> CaretMotionSettings {
+    let params = style.default_params();
+    let mut next = caret_motion_settings();
+    next.style = style;
+    next.smoothness = params.smoothness;
+    next.trail_strength = params.trail_strength;
+    next.glow_strength = params.glow_strength;
+    store_caret_motion(next)
+}
+
+pub fn set_caret_smoothness_memory(value: f32) -> f32 {
+    let mut next = caret_motion_settings();
+    next.smoothness = normalize_caret_param(value, DEFAULT_CARET_SMOOTHNESS);
+    store_caret_motion(next).smoothness
+}
+
+pub fn set_caret_trail_strength_memory(value: f32) -> f32 {
+    let mut next = caret_motion_settings();
+    next.trail_strength = normalize_caret_param(value, DEFAULT_CARET_TRAIL_STRENGTH);
+    store_caret_motion(next).trail_strength
+}
+
+pub fn set_caret_glow_strength_memory(value: f32) -> f32 {
+    let mut next = caret_motion_settings();
+    next.glow_strength = normalize_caret_param(value, DEFAULT_CARET_GLOW_STRENGTH);
+    store_caret_motion(next).glow_strength
+}
+
+pub fn set_reduce_motion_memory(enabled: bool) -> bool {
+    let mut next = caret_motion_settings();
+    next.reduce_motion = enabled;
+    store_caret_motion(next).reduce_motion
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn persist_caret_motion(settings: CaretMotionSettings) -> std::io::Result<()> {
+    persist_caret_motion_at(
+        &path(),
+        std::env::var_os("JCODE_DESKTOP_CONFIG").is_some(),
+        settings,
+    )
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn persist_caret_motion(_settings: CaretMotionSettings) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn persist_caret_motion_at(
+    path: &std::path::Path,
+    standalone: bool,
+    settings: CaretMotionSettings,
+) -> std::io::Result<()> {
+    let settings = settings.normalized();
+    let style_value = toml::Value::try_from(settings.style)
+        .expect("caret style serializes")
+        .to_string();
+    let float_value = |value: f32| format!("{value:.2}");
+    persist_values_at(
+        path,
+        standalone,
+        "appearance",
+        &[
+            ("caret_style", &style_value),
+            ("caret_smoothness", &float_value(settings.smoothness)),
+            (
+                "caret_trail_strength",
+                &float_value(settings.trail_strength),
+            ),
+            ("caret_glow_strength", &float_value(settings.glow_strength)),
+            (
+                "reduce_motion",
+                if settings.reduce_motion { "true" } else { "false" },
+            ),
+        ],
+    )
+}
+
+fn update_and_persist(settings: CaretMotionSettings) -> std::io::Result<CaretMotionSettings> {
+    let next = store_caret_motion(settings);
+    persist_caret_motion(next)?;
+    Ok(next)
+}
+
+/// Apply a preset (and its recommended params) live and persist it.
+pub fn set_caret_style(style: CaretStyle) -> std::io::Result<CaretMotionSettings> {
+    update_and_persist(set_caret_style_memory(style))
+}
+
+pub fn set_caret_smoothness(value: f32) -> std::io::Result<f32> {
+    let mut next = caret_motion_settings();
+    next.smoothness = normalize_caret_param(value, DEFAULT_CARET_SMOOTHNESS);
+    Ok(update_and_persist(next)?.smoothness)
+}
+
+pub fn set_caret_trail_strength(value: f32) -> std::io::Result<f32> {
+    let mut next = caret_motion_settings();
+    next.trail_strength = normalize_caret_param(value, DEFAULT_CARET_TRAIL_STRENGTH);
+    Ok(update_and_persist(next)?.trail_strength)
+}
+
+pub fn set_caret_glow_strength(value: f32) -> std::io::Result<f32> {
+    let mut next = caret_motion_settings();
+    next.glow_strength = normalize_caret_param(value, DEFAULT_CARET_GLOW_STRENGTH);
+    Ok(update_and_persist(next)?.glow_strength)
+}
+
+pub fn set_reduce_motion(enabled: bool) -> std::io::Result<CaretMotionSettings> {
+    let mut next = caret_motion_settings();
+    next.reduce_motion = enabled;
+    update_and_persist(next)
+}
+
+/// Reset to the default B+C preset (`SpringLiquid`, 0.55 / 0.55 / 0.0).
+pub fn reset_caret_motion() -> std::io::Result<CaretMotionSettings> {
+    set_caret_style(CaretStyle::SpringLiquid)
 }
 
 fn persist_theme_at(path: &std::path::Path, standalone: bool, theme: &str) -> std::io::Result<()> {
@@ -2583,6 +2905,90 @@ mod workspace_preference_tests {
             assert_eq!(text.matches("text_scale =").count(), 1);
             assert!(text.contains("text_scale = 1.0"));
             assert_eq!(parse(&text, standalone).unwrap().appearance.text_scale, 1.0);
+        }
+    }
+
+    #[test]
+    fn caret_defaults_to_spring_liquid_with_preset_params() {
+        assert_eq!(CaretStyle::default(), CaretStyle::SpringLiquid);
+        assert_eq!(AppearanceConfig::default().caret_style, CaretStyle::SpringLiquid);
+        let params = CaretStyle::SpringLiquid.default_params();
+        assert_eq!(
+            (params.smoothness, params.trail_strength, params.glow_strength),
+            (0.55, 0.55, 0.0)
+        );
+        assert_eq!(CaretStyle::Classic.default_params().smoothness, 0.0);
+        assert_eq!(CaretStyle::SoftGlide.default_params().smoothness, 0.50);
+        assert_eq!(CaretStyle::Liquid.default_params().trail_strength, 0.65);
+        assert_eq!(CaretStyle::Glow.default_params().glow_strength, 0.65);
+        assert_eq!(CaretStyle::SpringGlow.default_params().glow_strength, 0.55);
+        assert_eq!(AppearanceConfig::default().caret_smoothness, 0.55);
+        assert_eq!(AppearanceConfig::default().caret_trail_strength, 0.55);
+        assert_eq!(AppearanceConfig::default().caret_glow_strength, 0.0);
+    }
+
+    #[test]
+    fn caret_legacy_toml_without_caret_fields_defaults_and_clamps() {
+        let legacy = "[appearance]\ntext_scale = 1.1\n";
+        let config = parse(legacy, true).unwrap().normalize();
+        assert_eq!(config.appearance.caret_style, CaretStyle::SpringLiquid);
+        assert_eq!(config.appearance.caret_smoothness, 0.55);
+        assert_eq!(config.appearance.caret_trail_strength, 0.55);
+        assert_eq!(config.appearance.caret_glow_strength, 0.0);
+
+        let wild = "[appearance]\ncaret_style = \"glow\"\ncaret_smoothness = 5.0\ncaret_trail_strength = -1.0\ncaret_glow_strength = 2.5\n";
+        let config = parse(wild, true).unwrap().normalize();
+        assert_eq!(config.appearance.caret_style, CaretStyle::Glow);
+        assert_eq!(config.appearance.caret_smoothness, 1.0);
+        assert_eq!(config.appearance.caret_trail_strength, 0.0);
+        assert_eq!(config.appearance.caret_glow_strength, 1.0);
+        assert_eq!(normalize_caret_param(f32::NAN, 0.55), 0.55);
+        assert_eq!(normalize_caret_param(f32::INFINITY, 0.55), 0.55);
+    }
+
+    #[test]
+    fn caret_memory_setters_apply_preset_and_clamp() {
+        let previous = caret_motion_settings();
+        let applied = set_caret_style_memory(CaretStyle::SpringGlow);
+        assert_eq!(applied.style, CaretStyle::SpringGlow);
+        assert_eq!(applied.smoothness, 0.60);
+        assert_eq!(applied.glow_strength, 0.55);
+        assert_eq!(caret_motion_settings().style, CaretStyle::SpringGlow);
+        assert_eq!(set_caret_smoothness_memory(9.0), 1.0);
+        assert_eq!(set_caret_trail_strength_memory(-2.0), 0.0);
+        assert_eq!(set_caret_glow_strength_memory(0.42), 0.42);
+        assert!(set_reduce_motion_memory(true));
+        assert!(reduce_motion());
+        override_caret_restore(previous);
+    }
+
+    fn override_caret_restore(previous: CaretMotionSettings) {
+        set_caret_motion_memory(previous);
+    }
+
+    #[test]
+    fn caret_persists_roundtrip_in_temp_file() {
+        let settings = CaretMotionSettings {
+            style: CaretStyle::SpringLiquid,
+            smoothness: 0.70,
+            trail_strength: 0.40,
+            glow_strength: 0.10,
+            reduce_motion: true,
+        };
+        for standalone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, "# keep\nmodel = \"openai:gpt-5\"\n").unwrap();
+            persist_caret_motion_at(&path, standalone, settings).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("caret_style = \"spring_liquid\""), "{text}");
+            assert_eq!(text.matches("caret_smoothness =").count(), 1);
+            let config = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(config.appearance.caret_style, CaretStyle::SpringLiquid);
+            assert_eq!(config.appearance.caret_smoothness, 0.70);
+            assert_eq!(config.appearance.caret_trail_strength, 0.40);
+            assert_eq!(config.appearance.caret_glow_strength, 0.10);
+            assert!(config.appearance.reduce_motion);
         }
     }
 }

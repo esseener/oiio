@@ -122,11 +122,25 @@ pub fn user_check_visible() -> bool {
     settled.elapsed() < CHECK_FEEDBACK
 }
 
-/// oiio Chinese packages use their own version suffix. Upstream's packaged
-/// updater expects official Jcode asset names and would replace the renamed
-/// app, so those builds stay on the explicit merge + repackage lane.
+/// oiio: `-cn.` builds are regular packaged OiiO releases (`0.8.3-cn.XX`)
+/// published to `esseener/oiio`, so they check, download, verify, swap and
+/// restart through the packaged updater like any other release. Only an
+/// explicit opt-out env var makes a build non-updatable here; source
+/// checkouts are handled separately via `is_source_build`/`source_build`.
+fn updates_disabled_by_env() -> bool {
+    std::env::var_os("OIIO_DISABLE_UPDATES").is_some()
+        || std::env::var_os("JCODE_DESKTOP_DISABLE_UPDATES").is_some()
+}
+
+fn custom_build_for(_version: &str, disabled_by_env: bool) -> bool {
+    disabled_by_env
+}
+
 pub(crate) fn custom_build() -> bool {
-    crate::update_entry::RELEASE_VERSION.contains("-cn.")
+    custom_build_for(
+        crate::update_entry::RELEASE_VERSION,
+        updates_disabled_by_env(),
+    )
 }
 
 /// Whether this process runs from a Cargo checkout rather than an install.
@@ -138,6 +152,19 @@ pub fn is_source_build() -> bool {
 #[cfg(test)]
 pub fn set_release_status(next: ReleaseStatus) {
     store_release_status(next);
+}
+
+/// Binary file names that count as a Cargo-checkout launch when found under
+/// `target/<profile>/`. Packaged installs can also be staged under a
+/// checkout, so this only matches the desktop binary itself, never helper
+/// or test binaries. Windows is case-insensitive and the packaged desktop
+/// may be renamed to `OiiO.exe`, so match both brand names caselessly.
+pub(crate) fn is_source_binary_name(binary: &std::ffi::OsStr) -> bool {
+    let name = binary.to_string_lossy();
+    name.eq_ignore_ascii_case("jcode-desktop")
+        || name.eq_ignore_ascii_case("jcode-desktop.exe")
+        || name.eq_ignore_ascii_case("oiio")
+        || name.eq_ignore_ascii_case("oiio.exe")
 }
 
 fn source_build() -> bool {
@@ -162,7 +189,7 @@ fn source_build() -> bool {
             && match components.as_slice() {
                 [profile, binary] | [_, profile, binary] => {
                     (*profile == "debug" || *profile == "release")
-                        && (*binary == "jcode-desktop" || *binary == "jcode-desktop.exe")
+                        && is_source_binary_name(*binary)
                 }
                 _ => false,
             }
@@ -595,6 +622,16 @@ mod tests {
             ("0.3.0-dev.9", "0.3.0-dev.10", true),
             ("0.3.0-dev.10", "0.3.0", true),
             ("0.3.0-dev.10", "0.2.1", false),
+            // oiio `-cn.` releases order numerically within the prerelease.
+            ("0.8.3-cn.24", "0.8.3-cn.25", true),
+            ("0.8.3-cn.25", "0.8.3-cn.24", false),
+            ("0.8.3-cn.25", "0.8.3-cn.25", false),
+            ("0.8.3-cn.25", "0.8.3-cn.100", true),
+            ("0.8.3-cn.100", "0.8.3-cn.25", false),
+            ("0.8.3-cn.100", "0.8.4-cn.1", true),
+            ("0.8.4-cn.1", "0.8.3-cn.100", false),
+            ("0.8.3-cn.24", "0.8.3", true),
+            ("0.8.3", "0.8.3-cn.24", false),
         ] {
             let status = compare_release(running, semver::Version::parse(latest).unwrap()).unwrap();
             assert_eq!(
@@ -604,6 +641,48 @@ mod tests {
             );
         }
         assert!(compare_release("not a version", semver::Version::new(1, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn cn_builds_are_updatable_unless_updates_are_explicitly_disabled() {
+        // Packaged OiiO `-cn.` releases must not be short-circuited out of
+        // release checks or the packaged self-updater.
+        for version in ["0.8.3-cn.24", "0.8.3-cn.25", "0.8.3-cn.100", "0.8.4-cn.1"] {
+            assert!(
+                !custom_build_for(version, false),
+                "{version} without a disable env var must stay updatable"
+            );
+            assert!(
+                custom_build_for(version, true),
+                "{version} with a disable env var must be non-updatable"
+            );
+        }
+        assert!(!custom_build_for("0.8.3", false));
+        assert!(custom_build_for("0.8.3", true));
+    }
+
+    #[test]
+    fn source_binary_names_cover_oiio_and_jcode_desktop_case_insensitively() {
+        for name in [
+            "jcode-desktop",
+            "jcode-desktop.exe",
+            "JCODE-DESKTOP.EXE",
+            "oiio",
+            "oiio.exe",
+            "OiiO.exe",
+            "OIIO",
+        ] {
+            assert!(
+                is_source_binary_name(std::ffi::OsStr::new(name)),
+                "{name} launched from target/ must read as a source build"
+            );
+        }
+        for name in ["jcode-desktop-ui", "oiio-desktop", "other.exe", "", "oiio.exe.bak"] {
+            assert!(
+                !is_source_binary_name(std::ffi::OsStr::new(name)),
+                "{name} must not read as a source desktop binary"
+            );
+        }
     }
 
     #[test]

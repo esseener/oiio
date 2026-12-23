@@ -70,7 +70,7 @@ fn status_label(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Tone {
+pub(super) enum Tone {
     Busy,
     Good,
     News,
@@ -116,6 +116,101 @@ fn check_feedback(release: &ReleaseStatus, update: &UpdateState) -> Option<(Stri
     })
 }
 
+/// Plain-text update state for the Settings「软件更新与关于」section.
+/// No decorative markers: the caller colors the text subtly by `Tone`.
+pub(super) fn settings_update_status(
+    release: &ReleaseStatus,
+    update: &UpdateState,
+    source: bool,
+) -> (String, Tone) {
+    match update {
+        UpdateState::Checking => (
+            zh_text("Checking for updates…", "正在检查更新…").to_owned(),
+            Tone::Busy,
+        ),
+        UpdateState::Available { version } => (
+            if is_zh() {
+                format!("正在下载 v{version}…")
+            } else {
+                format!("Downloading v{version}…")
+            },
+            Tone::Busy,
+        ),
+        UpdateState::ReadyToRestart { version } => (
+            if is_zh() {
+                format!("v{version} 已下载 · 点击「立即重启生效」完成更新")
+            } else {
+                format!("v{version} downloaded · click Restart to apply update")
+            },
+            Tone::News,
+        ),
+        UpdateState::Failed { message } => (message.clone(), Tone::Bad),
+        UpdateState::Finished { message }
+            if matches!(release, ReleaseStatus::Current { .. }) =>
+        {
+            let _ = message;
+            match release {
+                ReleaseStatus::Current { latest } => (
+                    if is_zh() {
+                        format!("已是最新版本（更新渠道：v{latest}）")
+                    } else {
+                        format!("You're up to date (update channel: v{latest})")
+                    },
+                    Tone::Good,
+                ),
+                _ => unreachable!(),
+            }
+        }
+        UpdateState::Finished { message } => (message.clone(), Tone::Good),
+        UpdateState::Idle => match release {
+            ReleaseStatus::Unknown | ReleaseStatus::Checking => (
+                zh_text("Checking for updates…", "正在检查更新…").to_owned(),
+                Tone::Busy,
+            ),
+            ReleaseStatus::Current { latest } => (
+                if is_zh() {
+                    format!("已是最新版本（更新渠道：v{latest}）")
+                } else {
+                    format!("You're up to date (update channel: v{latest})")
+                },
+                Tone::Good,
+            ),
+            ReleaseStatus::Newer { version } if source => (
+                if is_zh() {
+                    format!("v{version} 已发布 · 此源码构建通过 Git 与 Ctrl+R 更新")
+                } else {
+                    format!("v{version} released · this source build updates through Git and Ctrl+R")
+                },
+                Tone::News,
+            ),
+            ReleaseStatus::Newer { version } => (
+                if is_zh() {
+                    format!("v{version} 已发布 · 点击「立即更新」升级")
+                } else {
+                    format!("v{version} available · click Update now to upgrade")
+                },
+                Tone::News,
+            ),
+            ReleaseStatus::Error { message } => (
+                if is_zh() {
+                    format!("无法检查更新：{message}")
+                } else {
+                    format!("Could not check for updates: {message}")
+                },
+                Tone::Bad,
+            ),
+            ReleaseStatus::Source => (
+                zh_text(
+                    "Development build · release status not checked",
+                    "开发版本 · 尚未检查发布状态",
+                )
+                .to_owned(),
+                Tone::Busy,
+            ),
+        },
+    }
+}
+
 fn visible_feedback() -> Option<(String, Tone)> {
     updates::user_check_visible()
         .then(|| check_feedback(&updates::release_status(), &updates::current()))
@@ -158,8 +253,8 @@ impl Workspace {
         if updates::request_now() == updates::UpdateRequest::Unavailable {
             updates::set(UpdateState::Failed {
                 message: zh_text(
-                    "Automatic updates are unavailable in this build. Install the latest Desktop release manually.",
-                    "此版本不支持自动更新。请手动安装最新的 Desktop 发行版。",
+                    "Automatic updates are unavailable in this build. Install the latest OiiO release manually.",
+                    "此版本暂不支持自动更新。请手动安装最新 OiiO 发行版。",
                 )
                 .into(),
             });
@@ -474,6 +569,93 @@ mod tests {
             "Restart already says it"
         );
     }
+    #[test]
+    fn settings_status_covers_every_update_state_without_brand_leaks() {
+        let current = ReleaseStatus::Current {
+            latest: "0.8.3-cn.24".into(),
+        };
+        let newer = ReleaseStatus::Newer {
+            version: "0.8.3-cn.25".into(),
+        };
+        // English copy (tests run in the default locale).
+        assert_eq!(
+            settings_update_status(&ReleaseStatus::Checking, &UpdateState::Idle, false),
+            ("Checking for updates…".into(), Tone::Busy)
+        );
+        assert_eq!(
+            settings_update_status(
+                &newer,
+                &UpdateState::Available {
+                    version: "0.8.3-cn.25".into()
+                },
+                false,
+            ),
+            ("Downloading v0.8.3-cn.25…".into(), Tone::Busy)
+        );
+        assert_eq!(
+            settings_update_status(
+                &newer,
+                &UpdateState::ReadyToRestart {
+                    version: "0.8.3-cn.25".into()
+                },
+                false,
+            ),
+            (
+                "v0.8.3-cn.25 downloaded · click Restart to apply update".into(),
+                Tone::News
+            )
+        );
+        assert_eq!(
+            settings_update_status(&current, &UpdateState::Idle, false),
+            (
+                "You're up to date (update channel: v0.8.3-cn.24)".into(),
+                Tone::Good
+            )
+        );
+        assert_eq!(
+            settings_update_status(&newer, &UpdateState::Idle, false),
+            (
+                "v0.8.3-cn.25 available · click Update now to upgrade".into(),
+                Tone::News
+            )
+        );
+        assert_eq!(
+            settings_update_status(&newer, &UpdateState::Idle, true).1,
+            Tone::News,
+            "a source build still reports the released version"
+        );
+        assert_eq!(
+            settings_update_status(
+                &ReleaseStatus::Source,
+                &UpdateState::Idle,
+                true,
+            ),
+            (
+                "Development build · release status not checked".into(),
+                Tone::Busy
+            )
+        );
+        assert_eq!(
+            settings_update_status(
+                &ReleaseStatus::Error {
+                    message: "offline".into()
+                },
+                &UpdateState::Idle,
+                false,
+            ),
+            ("Could not check for updates: offline".into(), Tone::Bad)
+        );
+        let (failed, tone) = settings_update_status(
+            &current,
+            &UpdateState::Failed {
+                message: "OiiO update failed: offline. Run /update to retry.".into(),
+            },
+            false,
+        );
+        assert_eq!(tone, Tone::Bad);
+        assert!(!failed.contains("Jcode Desktop"));
+    }
+
     #[gpui::test]
     fn workspace_version_lives_in_header_and_update_button_runs_platform_action(
         cx: &mut gpui::TestAppContext,

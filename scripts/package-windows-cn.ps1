@@ -2,18 +2,23 @@
 # Jcode 桌面端（中文版）Windows 一键构建与双产物封装脚本
 #
 # 产物（全部输出到 -OutDir，默认 dist/windows-cn）：
-#   1. Jcode-<Version>-windows-x86_64.zip                 绿色免安装包（官方 5 文件极简结构）
+#   1. oiio-<Version>-windows-x86_64.zip                  绿色包（OiiO 5 文件结构，与更新器严格对齐）
 #   2. SHA256SUMS-windows                                 内置自动更新器校验清单
 #   3. latest.json                                        自动更新元数据 {"tag_name":"desktop-v<Version>"}
-#   4. Jcode-<Version>-windows-x86_64-cn-setup.exe        中文轻量安装向导（Inno Setup，另含可选 jcode-weixin-bridge.exe）
+#   4. oiio-<Version>-windows-x86_64-cn-setup.exe         中文轻量安装向导（Inno Setup，另含可选 jcode-weixin-bridge.exe）
 #
-# 注意：绿色包严格只含官方 5 文件，绝不包含 jcode-weixin-bridge.exe
-#（上游 verify-release-package.py 与 jcode-desktop-updater 只接受这 5 个文件）。
+# 注意：绿色包严格只含 5 个文件（OiiO.exe、OiiO.exe.manifest、OiiO.png、
+# jcode.exe、jcode-harness-api-bridge.exe），绝不包含 jcode-weixin-bridge.exe；
+# verify-release-package.py 与 jcode-desktop-updater 的 Windows 文件清单与此一致
+#（更新器另行接受可选的 jcode-weixin-bridge.exe，安装向导产物可携带它）。
+# 发布通道：https://github.com/esseener/oiio/releases （tag 为 desktop-v<Version>，
+# 资产即本脚本的 oiio-<Version>-windows-x86_64.zip 与 SHA256SUMS-windows，
+# latest.json 发布时放到 desktop-latest/ 目录供更新器拉取）。
 # 可选的 jcode-weixin-bridge.exe 只通过 /DWeixinBridgeExe 传入安装向导。
 #
 # 用法示例：
 #   pwsh scripts/package-windows-cn.ps1
-#   pwsh scripts/package-windows-cn.ps1 -ReuseEngineZip ..\Jcode-0.8.1-windows-x86_64.zip
+#   pwsh scripts/package-windows-cn.ps1 -ReuseEngineZip ..\oiio-0.8.1-windows-x86_64.zip
 #   pwsh scripts/package-windows-cn.ps1 -SkipDesktopBuild -SkipInstaller
 # ============================================================================
 param(
@@ -81,6 +86,13 @@ $JcodeRepo = Resolve-UnderRoot $JcodeRepo
 if ($ReuseEngineZip) { $ReuseEngineZip = Resolve-UnderRoot $ReuseEngineZip }
 
 # 原生 Windows 构建必须关闭仅适用于 POSIX 的 rustc wrapper，并注入发行版本号。
+# 版本注入链路：本脚本把 -Version 写入 $env:JCODE_DESKTOP_VERSION 后再 cargo build；
+# crates/jcode-desktop-ui/build.rs 读取该变量（explicit 版本优先于 Cargo.toml），
+# 输出 cargo:rustc-env=JCODE_DESKTOP_VERSION=<Version>，最终由
+# update_entry::RELEASE_VERSION = env!("JCODE_DESKTOP_VERSION") 编进 OiiO.exe。
+# 因此 -Version '0.8.3-cn.25' 时 OiiO.exe 内嵌 RELEASE_VERSION 正是 0.8.3-cn.25，
+# 与 latest.json 的 tag_name（desktop-v0.8.3-cn.25）及 zip 名中的版本三者一致。
+# 注意：-SkipDesktopBuild 时不会重新注入，复用的必须是已用目标版本构建的二进制。
 $env:CARGO_BUILD_RUSTC_WRAPPER = ''
 $env:JCODE_DESKTOP_VERSION = $Version
 
@@ -113,7 +125,7 @@ if (-not $weixinBridgePresent) {
     Write-Warning "未找到 jcode-weixin-bridge.exe：$weixinBridgeExe；安装包将不包含微信桥（去掉 -SkipDesktopBuild 重新编译即可包含）。"
 }
 
-# ---- 3. 准备 staging（严格保持官方 5 文件目录结构；不含微信桥） ------------
+# ---- 3. 准备 staging（严格保持 5 文件目录结构；不含微信桥） ------------------
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $stageName = "oiio-$Version-windows-$Arch"
 $stage = Join-Path $OutDir $stageName
@@ -166,7 +178,7 @@ if ($ReuseEngineZip) {
 $expectedFiles = @('OiiO.png', 'OiiO.exe', 'OiiO.exe.manifest', 'jcode-harness-api-bridge.exe', 'jcode.exe')
 $actualFiles = @(Get-ChildItem -LiteralPath $stage -File | ForEach-Object { $_.Name } | Sort-Object)
 if ($actualFiles.Count -ne $expectedFiles.Count -or (Compare-Object $actualFiles $expectedFiles)) {
-    throw "staging 文件集不符合官方 5 文件结构：$($actualFiles -join ', ')"
+    throw "staging 文件集不符合 5 文件结构：$($actualFiles -join ', ')"
 }
 
 # ---- 5. 绿色包 zip + 校验 + 自动更新元数据 ---------------------------------

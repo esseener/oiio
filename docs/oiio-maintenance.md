@@ -1,6 +1,6 @@
 # oiio 维护说明
 
-oiio 桌面端基于 JCode Desktop（MIT）。内核继续跟随 JCode 上游，桌面层由本仓库维护。
+OiiO 桌面壳由 **Jcode** 内核驱动（极简、轻量、高效），基于上游桌面端（MIT）改造。内核继续跟随 Jcode 上游，桌面层由本仓库维护。
 
 ## 仓库职责
 
@@ -22,7 +22,7 @@ oiio 桌面端基于 JCode Desktop（MIT）。内核继续跟随 JCode 上游，
 
 ## 工作流角色与模型切换（全部配置化）
 
-模型不写在代码或提示词里。角色定义位于用户 `~/.jcode/config.toml`：
+模型不写在代码或提示词里。角色定义位于用户 `~/.oiio/config.toml`：
 
 ```toml
 [agents.orchestration.roles.scout]
@@ -50,11 +50,11 @@ description = "只读评审与验证"
 
 ### 降本增效调优（2026-12-22）
 
-- 提示词模板 `docs/oiio-swarm-prompt.md` / `~/.jcode/swarm-prompt.md` 明确分级路由：L0 直接回答；L1 小改动仅 1 个 `builder`，不派 `scout`/`reviewer`/`judge`；L2 才按需 `scout` + 1-2 `builder` + `reviewer`；L3 高风险才允许 `oracle`/`judge`，且 review 最多 2 轮。
+- 提示词模板 `docs/oiio-swarm-prompt.md` / `~/.oiio/swarm-prompt.md` 明确分级路由：L0 直接回答；L1 小改动仅 1 个 `builder`，不派 `scout`/`reviewer`/`judge`；L2 才按需 `scout` + 1-2 `builder` + `reviewer`；L3 高风险才允许 `oracle`/`judge`，且 review 最多 2 轮。
 - 高成本角色改为按条件升级：`oracle` 仅用于架构决策、连续 2 次修复失败或高风险仲裁；`judge` 仅用于 L3 冲突/高风险验收或用户明确要求严格验收；修复优先复用原 `builder` 会话以保留上下文/缓存，验收后立即 `stop`。
 - 默认配置收紧：`agents.swarm_root_effort = "high"`（原 xhigh）、`agents.swarm_max_concurrent_agents = 3`（原 8）、`reviewer.effort = "high"`（原 xhigh）；角色模型保持不变。`judge` 仍保留 `xhigh` 但只在高风险验收时使用。
 - 角色 `description` 写明触发条件、禁止事项和返回格式；由于内核当前只把 description 展示给主管、不自动注入 worker prompt，提示词要求主管在每个 worker brief 开头写入简短“角色契约”（角色名、权限边界、文件范围、报告格式）。
-- 分发一致性：桌面宿主 `src/host/oiio_defaults.rs` 在主进程启动时把内置提示词写入/升级 `~/.jcode/swarm-prompt.md`（只覆盖空文件或旧的 oiio 提示词，保留自定义提示词），并在 `~/.jcode/config.toml` 缺少 orchestration 配置时补齐默认角色与 `swarm_effort/swarm_root_effort/swarm_max_concurrent_agents/swarm_spawn_mode`（不覆盖已有配置）。角色只带名称、effort、access、description，**不写入任何本地模型绑定**（`model` 留空，由同事自行在编排中心选择其可用模型）。因此便携版与安装版都无需额外文件即可带上同一套编排逻辑；用户的模型账号、Magpie/API key、壁纸与聊天记录不随包分发。
+- 分发一致性：桌面宿主 `src/host/oiio_defaults.rs` 在主进程启动时把内置提示词写入/升级 `~/.oiio/swarm-prompt.md`（只覆盖空文件或旧的 oiio 提示词，保留自定义提示词），并在 `~/.oiio/config.toml` 缺少 orchestration 配置时补齐默认角色与 `swarm_effort/swarm_root_effort/swarm_max_concurrent_agents/swarm_spawn_mode`（不覆盖已有配置）。角色只带名称、effort、access、description，**不写入任何本地模型绑定**（`model` 留空，由同事自行在编排中心选择其可用模型）。因此便携版与安装版都无需额外文件即可带上同一套编排逻辑；用户的模型账号、Magpie/API key、壁纸与聊天记录不随包分发。
 - 面向“对话式编程、用户不写代码”的场景，提示词增加强制需求拆解协议：先用大白话复述目标与完成定义，列全功能需求/约束/明确不做项，用 `scout` 查证代码事实而不是让用户选文件名/API/库；L1 单 brief，L2/L3 拆成 1-4 个可独立验证的原子工作包并做覆盖率检查（每条需求都映射到工作包或明确“不改”）；最终答复用非开发者的语言说明改了什么、覆盖哪些需求、实际验证了什么和剩余风险。
 - 实测基线（Magpie `usage.jsonl` 近 24h）：`jcode` 请求 2131 次 `gemini-4-neon xhigh`（约 1003 万输入、132 万输出、7843 万缓存读），而 `muse-ember-1.1 high` 仅 122 次、`deepseek-v4.1-flash` 25 次；说明主管模型占用绝对主导，后续应继续用数据验证调优效果。
 
@@ -80,7 +80,7 @@ pwsh scripts/package-windows-cn.ps1 -Version 0.8.3-cn.3
 
 ## oiio 默认行为
 
-- 严格编排：`%USERPROFILE%\.jcode\swarm-prompt.md`（安装后首次需写入/保留该文件；仓库中的模板见 `docs/oiio-swarm-prompt.md`）。
+- 严格编排：`%USERPROFILE%\.oiio\swarm-prompt.md`（安装后首次需写入/保留该文件；仓库中的模板见 `docs/oiio-swarm-prompt.md`）。
 - 单会话阅读列宽 860px，多会话保持原生 1120px/自适应。
 - 只使用 Glass 调色板（低高亮、透明表面）。
 
@@ -94,8 +94,8 @@ pwsh scripts/package-windows-cn.ps1 -Version 0.8.3-cn.3
 
 - 用户侧安装身份统一为 **OiiO**：安装目录 `%LOCALAPPDATA%\Programs\oiio`、主程序 `OiiO.exe`（外部清单 `OiiO.exe.manifest`）、开始菜单/桌面快捷方式 `OiiO`、版本信息与窗口/托盘标题 `OiiO`、`APP_ID = oiio.desktop`。
 - 安装包会清理旧的 `Jcode*.lnk` / `oiio*.lnk` 快捷方式，并在安装完成后删除旧默认安装目录 `%LOCALAPPDATA%\Programs\Jcode`（`{app}` 不同时）。
-- 为最小化上游合并冲突，内部名称保持不变：Cargo 产物仍是 `jcode-desktop.exe`（打包脚本复制为 `OiiO.exe`），内核仍是 `jcode.exe` / `jcode-harness-api-bridge.exe`，数据目录仍是 `~/.jcode`。这些内部名称不出现在开始菜单/任务栏。
-- `-cn.` 版本（oiio 发行包）关闭内置上游自动更新：上游更新包期望官方 `jcode-desktop.exe` 名称且会覆盖 oiio 定制。更新流程 = 合并 `1jehuang/jcode` 与 `1jehuang/jcode-desktop` 上游 → 重新构建 → 用 `scripts/package-windows-cn.ps1` 打包新 `cn.N` 安装包。
+- 为最小化上游合并冲突，内部名称保持不变：Cargo 产物仍是 `jcode-desktop.exe`（打包脚本复制为 `OiiO.exe`），内核仍是 `jcode.exe` / `jcode-harness-api-bridge.exe`。这些内部名称不出现在开始菜单/任务栏。用户数据目录为 `~/.oiio`（由共享的 `jcode_home()` 解析，`OIIO_HOME` / `JCODE_HOME` 可覆盖）；首次启动时目标目录为空则从旧的 `~/.jcode` 安全复制迁移，不覆盖已有数据。
+- `-cn.` 版本（oiio 发行包）开启内置在线更新：检查 `esseener/oiio` 的 `desktop-v<ver>` 发布并同步 `desktop-latest` 渠道，下载后校验 SHA256、替换文件并重启生效。设置页「软件更新与关于」提供「检查更新」（随时手动检查）、「立即更新」（下载校验并应用）与「立即重启生效」（更新已就绪时）胶囊按钮，状态行实时显示检查中、已是最新、有新版本、下载中、待重启或失败原因。仅当显式设置 `OIIO_DISABLE_UPDATES` / `JCODE_DESKTOP_DISABLE_UPDATES` 时关闭更新检查；源码构建仍通过 Git 合并 + Ctrl+R 重打包走发行流程。
 - 打包相关改动集中在 `packaging/windows/`、`scripts/package-windows-cn.ps1`、`scripts/verify-release-package.py`、`crates/jcode-desktop-ui/src/updates*.rs`、`src/host/tray.rs` 与窗口标题处。
 
 ## 图标与品牌素材

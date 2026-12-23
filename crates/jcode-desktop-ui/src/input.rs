@@ -265,6 +265,21 @@ pub struct PromptInput {
     motion: std::rc::Rc<std::cell::RefCell<MotionState>>,
 }
 
+impl Drop for PromptInput {
+    fn drop(&mut self) {
+        // Cancel the ticker task AFTER releasing the RefCell borrow:
+        // taking it inside a short borrow block and dropping it outside
+        // keeps task cancellation from re-entering the RefCell, and with
+        // the ticker holding only a Weak it cannot keep this state alive.
+        let task = {
+            let mut state = self.motion.borrow_mut();
+            state.waker = None;
+            state.ticker.take()
+        };
+        drop(task);
+    }
+}
+
 /// Example prompts chosen for one seed, project and personalized catalog.
 struct PickedPrompts {
     seed: usize,
@@ -282,10 +297,31 @@ struct MotionState {
     seed: usize,
     /// Example prompts picked for `seed`, with the inputs they came from.
     prompts: Option<PickedPrompts>,
-    glide: Option<motion::Glide>,
+    glide: Option<motion::CaretMotion>,
     /// Delay until the painted motion next changes. `None` once settled.
     next: Option<Duration>,
+    /// Bumped on every publish. The ticker races its sleeps against a
+    /// change here and parks on `generation != seen` after notifying, so
+    /// production's asynchronous draw (publish happens a frame after
+    /// `notify`, unlike the test executor's synchronous draw) can never
+    /// leave it reading a stale `None` and dropping to the 33ms grid.
+    generation: u64,
+    /// Waker of the ticker task while it is parked in `poll_fn`, woken by
+    /// `publish` so a fresh cadence (or settle) reschedules it at once.
+    waker: Option<std::task::Waker>,
     ticker: Option<gpui::Task<()>>,
+}
+
+impl MotionState {
+    /// Publish the next motion delay (`None` once settled): store it,
+    /// bump `generation`, and wake the parked ticker if any.
+    fn publish(&mut self, next: Option<Duration>) {
+        self.next = next;
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(waker) = self.waker.take() {
+            waker.wake();
+        }
+    }
 }
 
 impl Default for MotionState {
@@ -300,13 +336,173 @@ impl Default for MotionState {
             prompts: None,
             glide: None,
             next: None,
+            generation: 0,
+            waker: None,
             ticker: None,
         }
     }
 }
 
+/// Sleep `sleep` unless a fresh publish lands first. Returns `true` when
+/// superseded by a new generation (abort and reschedule on the fresh
+/// `next`), `false` when the sleep simply elapsed. While parked, the
+/// task waker is registered in the state so `publish` wakes it at once:
+/// zero polling wakeups during long solid-phase sleeps.
+async fn sleep_unless_published(
+    shared: std::rc::Weak<RefCell<MotionState>>,
+    generation: u64,
+    sleep: impl std::future::Future<Output = ()>,
+) -> bool {
+    let mut sleep = Box::pin(sleep);
+    std::future::poll_fn(move |task_cx| {
+        {
+            let Some(rc) = shared.upgrade() else {
+                return std::task::Poll::Ready(true);
+            };
+            let mut state = rc.borrow_mut();
+            if state.generation != generation {
+                state.waker = None;
+                return std::task::Poll::Ready(true);
+            }
+            state.waker = Some(task_cx.waker().clone());
+        }
+        match sleep.as_mut().poll(task_cx) {
+            std::task::Poll::Ready(()) => {
+                if let Some(rc) = shared.upgrade() {
+                    rc.borrow_mut().waker = None;
+                }
+                std::task::Poll::Ready(false)
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+/// Park until the next publish (generation change) or entity drop. After
+/// a notify this is what bridges production's asynchronous draw: the
+/// fresh `next` only exists once GPUI actually paints, possibly a frame
+/// after the notify, and `publish` always bumps generation (even for
+/// `None`) and wakes us.
+async fn await_published(
+    shared: std::rc::Weak<RefCell<MotionState>>,
+    weak: gpui::WeakEntity<PromptInput>,
+    generation: u64,
+) {
+    std::future::poll_fn(move |task_cx| {
+        if weak.upgrade().is_none() {
+            return std::task::Poll::Ready(());
+        }
+        let Some(rc) = shared.upgrade() else {
+            return std::task::Poll::Ready(());
+        };
+        let mut state = rc.borrow_mut();
+        if state.generation != generation {
+            state.waker = None;
+            std::task::Poll::Ready(())
+        } else {
+            state.waker = Some(task_cx.waker().clone());
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Exit hygiene: clear the parked waker and take the ticker task out of
+/// the state inside a short borrow, dropping it only after the borrow
+/// is released so task cancellation can never re-enter the `RefCell`.
+fn stop_caret_ticker(shared: &std::rc::Weak<RefCell<MotionState>>) {
+    let Some(rc) = shared.upgrade() else {
+        return;
+    };
+    let task = {
+        let mut state = rc.borrow_mut();
+        state.waker = None;
+        state.ticker.take()
+    };
+    drop(task);
+}
+
+/// The one bounded ticker for placeholder typing, caret breathing, and
+/// caret gliding. It notifies only this input entity and exits (clearing
+/// `ticker`) as soon as a paint publishes `None`.
+fn start_caret_ticker(
+    shared: std::rc::Weak<RefCell<MotionState>>,
+    weak: gpui::WeakEntity<PromptInput>,
+    id: gpui::EntityId,
+    cx: &mut Context<PromptInput>,
+) -> gpui::Task<()> {
+    cx.spawn(async move |_, cx| {
+        loop {
+            if weak.upgrade().is_none() {
+                stop_caret_ticker(&shared);
+                break;
+            }
+            let Some((generation, next)) = shared.upgrade().map(|rc| {
+                let state = rc.borrow();
+                (state.generation, state.next)
+            }) else {
+                break;
+            };
+            let Some(delay) = next else {
+                stop_caret_ticker(&shared);
+                break;
+            };
+            // Pace from the freshly published delay: glide frames at
+            // GLIDE_TICK (16ms, never the 33ms grid), solid-phase waits
+            // for their full remaining delay, breathing/placeholder
+            // ticks on the shared grid. Any publish during the sleep
+            // (keystroke mid-solid-phase) supersedes it instantly.
+            let superseded = if delay == Duration::ZERO {
+                sleep_unless_published(
+                    shared.clone(),
+                    generation,
+                    crate::animation_clock::next_tick(cx.background_executor(), motion::TICK),
+                )
+                .await
+            } else {
+                sleep_unless_published(
+                    shared.clone(),
+                    generation,
+                    cx.background_executor().timer(delay),
+                )
+                .await
+            };
+            if superseded {
+                continue;
+            }
+            if weak.upgrade().is_none() {
+                stop_caret_ticker(&shared);
+                break;
+            }
+            let Some(generation_before) = shared
+                .upgrade()
+                .map(|rc| rc.borrow().generation)
+            else {
+                break;
+            };
+            // Notify by id WITHOUT updating the entity: an entity update
+            // marks the input dirty and rebuilds the cached panel above
+            // it on every tick (measured), while id-notify only repaints
+            // the composer subtree. The upgrade check just above (no
+            // await in between) covers the dropped-entity case.
+            cx.update(|app| app.notify(id));
+            await_published(shared.clone(), weak.clone(), generation_before).await;
+        }
+    })
+}
+
+/// Whether an edit lands the caret immediately instead of gliding it.
+/// An active IME composition (`marked`) snaps too: the candidate window
+/// tracks the caret, and animating through composition frames fights it.
+/// Committing clears `marked`, so committed text glides smoothly again.
+fn caret_snaps_on_edit(reduced: bool, style: crate::config::CaretStyle, marked: bool) -> bool {
+    reduced || style == crate::config::CaretStyle::Classic || marked
+}
+
 fn motion_reduced(cx: &App) -> bool {
     cx.reduce_motion()
+        || crate::config::reduce_motion()
         || crate::config::get().appearance.reduce_motion
         || crate::harness::screenshot_mode()
 }
@@ -2176,6 +2372,7 @@ struct TextElement {
 struct PrepaintState {
     line: Option<PromptLayout>,
     cursor: Option<PaintQuad>,
+    cursor_extra: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     text_bounds: Bounds<Pixels>,
     /// Horizontal gap between the caret and placeholder text, so the caret
@@ -2382,7 +2579,8 @@ impl Element for TextElement {
         );
         let focused = self.input.read(cx).focus_handle.is_focused(window);
         let reduced = motion_reduced(cx);
-        let (cursor_pos, caret_alpha, caret_next, caret_gliding) = {
+        let caret_settings = crate::config::caret_motion_settings();
+        let (caret_visual, caret_alpha, caret_next, caret_gliding) = {
             let input = self.input.read(cx);
             let mut state = input.motion.borrow_mut();
             let state = &mut *state;
@@ -2400,57 +2598,105 @@ impl Element for TextElement {
             let epoch = state.epoch;
             let glide = state
                 .glide
-                .get_or_insert_with(|| motion::Glide::new(target, now));
-            if edited {
-                // Typed text lands this frame, so the caret must too. A
-                // glide here trails the new character and forces extra
-                // full-panel frames between keystrokes.
+                .get_or_insert_with(|| motion::CaretMotion::new(target, now));
+            let snap_on_edit =
+                caret_snaps_on_edit(reduced, caret_settings.style, input.marked_range.is_some());
+            if edited && snap_on_edit {
+                // Classic/reduced: typed text lands this frame, so the caret must too.
                 glide.snap(target, now);
             } else {
-                glide.retarget(target, line_height, now, reduced);
+                glide.retarget(target, line_height, now, caret_settings, reduced);
             }
-            let (position, gliding) = glide.position(now);
+            let visual = glide.frame(now, caret_settings, reduced);
             let (alpha, next) = motion::caret_alpha(now.saturating_duration_since(epoch), reduced);
             (
-                position,
+                visual,
                 alpha,
                 next.filter(|_| focused),
-                focused && gliding,
+                focused && visual.animating,
             )
         };
-        if caret_gliding {
-            // The 33ms ticker is too coarse for a 55ms glide. Draw every frame.
-            window.request_animation_frame();
-        }
-        let motion_next = if placeholder_live {
+        // No window-level animation frame while gliding: that notified the
+        // whole window/panel chain every frame and competed with the next
+        // keystroke. The single-entity ticker in `paint` drives glide
+        // frames at `GLIDE_TICK` instead and stops once converged.
+        let motion_next = if caret_gliding {
+            Some(motion::GLIDE_TICK)
+        } else if placeholder_live {
             Some(Duration::ZERO)
         } else {
             caret_next
         };
-        self.input.read(cx).motion.borrow_mut().next = motion_next;
-        let (selection, cursor) = if selected_range.is_empty() {
-            let mut color = to_hsla(Theme::global().CURSOR);
+        self.input.read(cx).motion.borrow_mut().publish(motion_next);
+        let (selection, cursor, cursor_extra) = if selected_range.is_empty() {
+            let base_color = to_hsla(Theme::global().CURSOR);
+            let mut color = base_color;
             color.a *= caret_alpha;
+            let origin = text_bounds.origin + caret_visual.position;
+            let mut extras: Vec<PaintQuad> = Vec::new();
+            // Ambient glow: two soft halo quads under the primary caret.
+            if caret_visual.glow_alpha > 0.001 {
+                for shrink in [0.55_f32, 1.0] {
+                    let spread = px(caret_visual.glow_spread * shrink);
+                    let mut glow = base_color;
+                    glow.a *= caret_visual.glow_alpha * caret_alpha * shrink;
+                    extras.push(gpui::quad(
+                        Bounds::new(
+                            origin - point(spread, spread),
+                            size(px(caret_visual.width) + spread * 2.0, line_height + spread * 2.0),
+                        ),
+                        px(caret_visual.glow_spread * shrink + 1.0),
+                        glow,
+                        px(0.),
+                        gpui::transparent_black(),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+            }
+            // Liquid trail ghosts trailing the velocity vector.
+            for (dx, dy, trail_alpha) in caret_visual.trails {
+                if trail_alpha > 0.003 {
+                    let mut trail_color = base_color;
+                    trail_color.a *= caret_alpha * trail_alpha;
+                    extras.push(gpui::quad(
+                        Bounds::new(
+                            origin + point(px(dx), px(dy)),
+                            size(px(caret_visual.width.max(2.0)), line_height),
+                        ),
+                        px(1.),
+                        trail_color,
+                        px(0.),
+                        gpui::transparent_black(),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+            }
             (
                 Vec::new(),
                 Some(gpui::quad(
-                    Bounds::new(text_bounds.origin + cursor_pos, size(px(2.), line_height)),
-                    px(1.),
+                    Bounds::new(
+                        origin - point(px(caret_visual.stretch_back), px(0.)),
+                        size(px(caret_visual.width.max(2.0)), line_height),
+                    ),
+                    px((caret_visual.width.max(2.0) * 0.5).min(f32::from(line_height) * 0.5)),
                     color,
                     px(0.),
                     gpui::transparent_black(),
                     gpui::BorderStyle::default(),
                 )),
+                extras,
             )
         } else {
             (
                 selection_quads(&line, selected_range, text_bounds, line_height),
                 None,
+                Vec::new(),
             )
         };
         PrepaintState {
             line: Some(line),
             cursor,
+            cursor_extra,
             selection,
             text_bounds,
             text_indent,
@@ -2486,10 +2732,13 @@ impl Element for TextElement {
         )
         .unwrap();
 
-        if focus_handle.is_focused(window)
-            && let Some(cursor) = prepaint.cursor.take()
-        {
-            window.paint_quad(cursor);
+        if focus_handle.is_focused(window) {
+            for extra in prepaint.cursor_extra.drain(..) {
+                window.paint_quad(extra);
+            }
+            if let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
         }
 
         self.input.update(cx, |input, _cx| {
@@ -2528,40 +2777,15 @@ impl Element for TextElement {
                 state.next.is_some() && state.ticker.is_none()
             };
             if needs_ticker {
-                // One bounded ticker drives placeholder typing and caret
-                // breathing. It sleeps through the solid caret phase and exits
-                // as soon as motion settles. It notifies this input by id and
-                // never updates it, so the panel reading the input is not
-                // built again for a caret frame.
-                let shared = input.motion.clone();
-                let id = _cx.entity_id();
-                let weak = _cx.entity().downgrade();
-                let ticker = _cx.spawn(async move |_, cx| {
-                    loop {
-                        let idle = shared.borrow().next.unwrap_or(Duration::ZERO);
-                        if idle > motion::TICK {
-                            cx.background_executor().timer(idle - motion::TICK).await;
-                        }
-                        crate::animation_clock::next_tick(cx.background_executor(), motion::TICK)
-                            .await;
-                        if weak.upgrade().is_none() {
-                            break;
-                        }
-                        let keep = {
-                            let mut state = shared.borrow_mut();
-                            if state.next.take().is_none() {
-                                state.ticker = None;
-                                false
-                            } else {
-                                true
-                            }
-                        };
-                        if !keep {
-                            break;
-                        }
-                        cx.update(|cx| cx.notify(id));
-                    }
-                });
+                // One bounded ticker (generation+waker paced, see
+                // `start_caret_ticker`) drives placeholder typing, caret
+                // breathing, and caret gliding on this entity alone.
+                let ticker = start_caret_ticker(
+                    std::rc::Rc::downgrade(&input.motion),
+                    _cx.entity().downgrade(),
+                    _cx.entity_id(),
+                    _cx,
+                );
                 input.motion.borrow_mut().ticker = Some(ticker);
             }
             if input.visual_line_count != prepaint.visual_line_count {
@@ -2597,7 +2821,7 @@ impl Render for PromptInput {
             && (!suggestions.is_empty() || self.content.trim_start().starts_with("/model "));
         let menu_duration = jcode_desktop_motion::policy(
             crate::transition::Transition::Menu,
-            crate::config::get().appearance.reduce_motion || cx.reduce_motion(),
+            crate::config::reduce_motion() || crate::config::get().appearance.reduce_motion || cx.reduce_motion(),
         )
         .duration;
         let menu_progress =
@@ -3017,6 +3241,95 @@ mod tests {
         ] {
             assert_eq!(&text[clicked_word_range(text, offset)], selected);
         }
+    }
+
+    #[gpui::test]
+    fn ticker_wakes_on_async_publish_and_exits_on_settle(cx: &mut TestAppContext) {
+        let handle = input_window(cx);
+        handle
+            .update(cx, |input, _, cx| input.set_content("ab".into(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        let (motion, input_id) = handle
+            .update(cx, |input, _, cx| (input.motion.clone(), cx.entity_id()))
+            .unwrap();
+        let renders =
+            |cx: &mut TestAppContext| crate::render_stats::test_renders::count(input_id);
+        assert!(
+            motion.borrow().ticker.is_some(),
+            "paint must spawn the ticker while motion is live"
+        );
+        // Simulate production: a paint publishes a long solid-phase delay
+        // AFTER the ticker is already parked, with no synchronous draw.
+        motion.borrow_mut().publish(Some(Duration::from_millis(550)));
+        cx.run_until_parked();
+        let before = renders(cx);
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        assert_eq!(renders(cx), before, "solid-phase sleep must not notify or paint");
+        // A fresh publish (keystroke starting a glide) wakes the parked
+        // ticker immediately via its waker, with no clock advance and no
+        // slice polling, and paces the next frame at GLIDE_TICK.
+        motion.borrow_mut().publish(Some(motion::GLIDE_TICK));
+        cx.run_until_parked();
+        cx.executor().advance_clock(motion::GLIDE_TICK);
+        cx.run_until_parked();
+        assert!(
+            renders(cx) > before,
+            "async GLIDE_TICK publish must tick after 16ms, not the 550ms sleep"
+        );
+        // Publishing None wakes the parked ticker and exits it cleanly.
+        motion.borrow_mut().publish(None);
+        cx.run_until_parked();
+        assert!(
+            motion.borrow().ticker.is_none(),
+            "publishing None must exit the ticker"
+        );
+    }
+
+    #[gpui::test]
+    fn dropping_input_while_ticker_parked_releases_motion_state(cx: &mut TestAppContext) {
+        let handle = input_window(cx);
+        handle
+            .update(cx, |input, _, cx| input.set_content("ab".into(), cx))
+            .unwrap();
+        cx.run_until_parked();
+        let (motion_rc, weak_state) = handle
+            .update(cx, |input, _, _| {
+                (input.motion.clone(), std::rc::Rc::downgrade(&input.motion))
+            })
+            .unwrap();
+        assert!(weak_state.upgrade().is_some());
+        assert!(motion_rc.borrow().ticker.is_some(), "ticker must be live");
+        // Park the ticker in a long sleep, then drop the only strong Rc
+        // holder by closing the window (which drops the PromptInput).
+        motion_rc.borrow_mut().publish(Some(Duration::from_millis(550)));
+        drop(motion_rc);
+        cx.run_until_parked();
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(
+            weak_state.upgrade().is_none(),
+            "MotionState must be released when its PromptInput is dropped, \
+             even with the ticker parked (no Rc cycle leak)"
+        );
+    }
+
+    #[test]
+    fn caret_snaps_during_ime_composition_but_glides_on_commit() {
+        use crate::config::CaretStyle;
+        // Active composition: snap cleanly so IME candidate positioning
+        // never chases an animating caret.
+        assert!(caret_snaps_on_edit(false, CaretStyle::SpringLiquid, true));
+        assert!(caret_snaps_on_edit(false, CaretStyle::SpringGlow, true));
+        // Committed text (composition cleared) glides with the spring.
+        assert!(!caret_snaps_on_edit(false, CaretStyle::SpringLiquid, false));
+        assert!(!caret_snaps_on_edit(false, CaretStyle::SoftGlide, false));
+        // Classic and reduced motion always snap regardless of IME state.
+        assert!(caret_snaps_on_edit(false, CaretStyle::Classic, false));
+        assert!(caret_snaps_on_edit(true, CaretStyle::SpringLiquid, false));
     }
 
     #[test]

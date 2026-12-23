@@ -148,6 +148,59 @@ fn typing_pauses_do_not_repaint_the_panel_while_the_caret_is_solid(cx: &mut gpui
     );
 }
 
+#[gpui::test]
+fn caret_gliding_ticks_do_not_rebuild_the_panel(cx: &mut gpui::TestAppContext) {
+    let (workspace, vcx) = cx.add_window_view(|_, cx| {
+        let mut workspace = Workspace::for_test(learning::Coach::new(), cx);
+        workspace.push_test_panel("caret-gliding", cx);
+        workspace
+    });
+    let panel = workspace.read_with(vcx, |w, _| w.test_panel(0).unwrap());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.focus(&panel.read(cx).input_focus_handle(cx), cx));
+    vcx.simulate_keystrokes("a b c d e");
+    vcx.run_until_parked();
+    let input = panel.read_with(vcx, |panel, _| panel.input.clone());
+    // The spring is live now. Glide frames must tick the Input entity alone
+    // at 16ms cadence; the cached Panel around it must not be rebuilt.
+    let before = count(&panel);
+    let input_before = count_id(input.entity_id());
+    for _ in 0..30 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        vcx.run_until_parked();
+    }
+    assert!(
+        count_id(input.entity_id()) > input_before + 3,
+        "caret glide must keep ticking on the input alone ({} -> {})",
+        input_before,
+        count_id(input.entity_id())
+    );
+    assert_eq!(
+        count(&panel),
+        before,
+        "caret gliding must not rebuild the panel at all"
+    );
+    // Once converged (still inside the solid-caret phase), the 16ms glide
+    // ticker stops instead of painting the composer forever.
+    let input_settled = count_id(input.entity_id());
+    for _ in 0..4 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        count_id(input.entity_id()),
+        input_settled,
+        "converged caret must not glide-tick again"
+    );
+    assert_eq!(
+        count(&panel),
+        before,
+        "settled caret must not rebuild the panel"
+    );
+}
+
 fn count_id(id: gpui::EntityId) -> usize {
     test_renders::count(id)
 }

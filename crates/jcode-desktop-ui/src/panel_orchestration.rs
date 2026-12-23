@@ -154,7 +154,7 @@ impl SwarmConfigState {
         if cfg!(test) || crate::harness::screenshot_mode() {
             return Ok(());
         }
-        let mut cfg = jcode_base::config::Config::load();
+        let mut cfg = jcode_base::config::Config::load_for_update()?;
         cfg.features.swarm = self.swarm_enabled;
         cfg.agents.swarm_model = self.swarm_model.clone();
         cfg.agents.swarm_root_effort = Some(self.swarm_root_effort.clone());
@@ -1467,6 +1467,39 @@ impl Panel {
                     .text_size(crate::ui_scale::px(10.5))
                     .text_color(if notice.ok { theme.OK } else { theme.ERROR })
                     .child(notice.text.clone()),
+            );
+        }
+        let unbound_roles: Vec<&str> = config
+            .workflow_roles
+            .iter()
+            .filter(|role| {
+                role.model
+                    .as_deref()
+                    .is_none_or(|model| model.trim().is_empty())
+            })
+            .map(|role| role.name.as_str())
+            .collect();
+        let has_default_swarm_model = config
+            .swarm_model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty());
+        if !unbound_roles.is_empty() && !has_default_swarm_model {
+            let hint = if jcode_desktop_i18n::is_zh() {
+                format!(
+                    "提示：{} 尚未指定模型，派发时将继承主管模型（建议为执行/侦察/审查角色指定更便宜的模型）",
+                    unbound_roles.join("、")
+                )
+            } else {
+                format!(
+                    "Tip: {} have no model set and will inherit the lead model. Pick cheaper models to save cost.",
+                    unbound_roles.join(", ")
+                )
+            };
+            roles_card = roles_card.child(
+                div()
+                    .text_size(crate::ui_scale::px(10.5))
+                    .text_color(theme.TEXT_DIM)
+                    .child(hint),
             );
         }
 

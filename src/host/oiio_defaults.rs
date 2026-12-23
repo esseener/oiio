@@ -41,16 +41,29 @@ const DEFAULT_AGENT_KEYS: &[(&str, &str)] = &[
 ];
 
 fn jcode_dir() -> Option<PathBuf> {
-    if let Some(home) = std::env::var_os("JCODE_HOME") {
-        return Some(PathBuf::from(home));
+    // Single source of truth: `OIIO_HOME` > `JCODE_HOME` > `~/.oiio`.
+    jcode_desktop_model::platform_dirs::jcode_home()
+}
+
+fn env_non_empty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
+/// Point the kernel at the OiiO home without touching the kernel repo:
+/// when neither `OIIO_HOME` nor `JCODE_HOME` was explicitly provided, export
+/// the resolved home (normally `~/.oiio`, after first-run migration) as
+/// `JCODE_HOME` in this process, so every `jcode.exe` and
+/// `jcode-harness-api-bridge.exe` spawned from here inherits it.
+/// Explicit values (tests, CLI isolation) are never overwritten.
+fn export_jcode_home_env() {
+    if env_non_empty("OIIO_HOME") || env_non_empty("JCODE_HOME") {
+        return;
     }
-    #[cfg(windows)]
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from);
-    #[cfg(not(windows))]
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    home.map(|home| home.join(".jcode"))
+    let Some(home) = jcode_dir() else { return };
+    // Called once from `ensure()` on the host main thread before any
+    // runtime/UI thread is spawned, so no other thread can be reading the
+    // environment concurrently yet.
+    unsafe { std::env::set_var("JCODE_HOME", &home) };
 }
 
 /// Called once on primary host startup before any runtime is launched.
@@ -58,6 +71,12 @@ pub fn ensure() {
     if std::env::var("JCODE_DESKTOP_SCREENSHOT").as_deref() == Ok("1") {
         return;
     }
+    // First-run copy migration (`~/.jcode` / legacy state dir ->
+    // `~/.oiio` / `OiiO` state dir, legacy kept untouched) must run before
+    // `JCODE_HOME` is exported below, because the migration guard keys off
+    // both variables being unset.
+    jcode_desktop_model::platform_dirs::ensure_oiio_dirs_migrated();
+    export_jcode_home_env();
     let Some(dir) = jcode_dir() else { return };
     if let Err(error) = ensure_in(&dir) {
         eprintln!("oiio defaults: {error:#}");
@@ -78,9 +97,10 @@ fn ensure_swarm_prompt(dir: &Path) -> std::io::Result<()> {
         None => true,
         Some(content) => {
             let trimmed = content.trim();
+            let is_builtin_oiio_prompt = trimmed.contains("oiio's orchestrator")
+                || trimmed.contains("oiio's cost-aware orchestrator/manager");
             trimmed.is_empty()
-                || (trimmed.contains("oiio's orchestrator")
-                    && trimmed.trim_end() != BUILTIN_SWARM_PROMPT.trim_end())
+                || (is_builtin_oiio_prompt && trimmed.trim_end() != BUILTIN_SWARM_PROMPT.trim_end())
         }
     };
     if should_write {
@@ -115,9 +135,7 @@ fn ensure_config_roles(dir: &Path) -> std::io::Result<()> {
     // Existing config: add missing [agents] defaults without touching values
     // the user already set, and insert them directly under the [agents] header.
     if let Some(header_idx) = find_table_header(&content, "agents") {
-        let line_end = content[header_idx..]
-            .find('\n')
-            .map(|i| header_idx + i + 1);
+        let line_end = content[header_idx..].find('\n').map(|i| header_idx + i + 1);
         if let Some(insert_at) = line_end {
             let mut additions = String::new();
             for (key, value) in DEFAULT_AGENT_KEYS {

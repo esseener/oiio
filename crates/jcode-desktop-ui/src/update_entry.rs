@@ -1,6 +1,6 @@
 //! Process entry points for updating: the headless `jcode-desktop --update`,
 //! the launch-time redirect to a newer adopted install, and the background
-//! updater that downloads new releases while Jcode Desktop runs.
+//! updater that downloads new releases while OiiO runs.
 //!
 //! All three share `jcode_desktop_updater`, so the command CI runs on every
 //! platform is the code users get.
@@ -48,20 +48,20 @@ pub fn run_update_command_if_requested() -> Option<i32> {
         return None;
     }
     let Some(running) = release_version() else {
-        eprintln!("Jcode Desktop {RELEASE_VERSION} is not a published release version");
+        eprintln!("OiiO {RELEASE_VERSION} is not a published release version");
         return Some(2);
     };
-    println!("Jcode Desktop {running}: checking for updates");
+    println!("OiiO {running}: checking for updates");
     let result = jcode_desktop_updater::update(&running, &mut |progress| match progress {
         jcode_desktop_updater::Progress::Downloading { version } => {
-            println!("Downloading Jcode Desktop {version}");
+            println!("Downloading OiiO {version}");
         }
     });
     report(RELEASE_VERSION, &result);
     jcode_base::telemetry::flush_pending(std::time::Duration::from_secs(5));
     Some(match result {
         Ok(jcode_desktop_updater::Outcome::UpToDate { version }) => {
-            println!("Jcode Desktop {version} is up to date");
+            println!("OiiO {version} is up to date");
             0
         }
         Ok(jcode_desktop_updater::Outcome::Installed {
@@ -71,7 +71,7 @@ pub fn run_update_command_if_requested() -> Option<i32> {
             ..
         }) => {
             println!(
-                "Installed Jcode Desktop {version} ({}) at {}",
+                "Installed OiiO {version} ({}) at {}",
                 kind.as_str(),
                 relaunch.display()
             );
@@ -98,7 +98,7 @@ pub fn redirect_to_newer_install_if_present() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if let Err(error) = exec(&target, &args) {
         eprintln!(
-            "could not start the newer Jcode Desktop at {}: {error}",
+            "could not start the newer OiiO at {}: {error}",
             target.display()
         );
     }

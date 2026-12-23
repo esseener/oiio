@@ -93,7 +93,10 @@ pub(crate) fn open_panel_window_at(
                 )
                 .detach();
                 let weak = cx.entity().downgrade();
-                window.on_window_should_close(cx, move |_, cx| {
+                window.on_window_should_close(cx, move |window, cx| {
+                    // Clear only this window's taskbar progress; other
+                    // windows keep their own state.
+                    crate::taskbar::unregister_window(window);
                     let _ = weak.update(cx, |this, cx| this.finish(false, cx));
                     true
                 });
@@ -116,6 +119,7 @@ impl PanelWindow {
     /// An agent deletion must not activate the source of a background document.
     pub(super) fn remove_document(&mut self, window: &mut Window) {
         self.finished = true;
+        crate::taskbar::unregister_window(window);
         window.remove_window();
     }
 
@@ -172,7 +176,17 @@ impl PanelWindow {
 
     fn close(&mut self, choose_model: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.finish(choose_model, cx);
+        crate::taskbar::unregister_window(window);
         window.remove_window();
+    }
+}
+
+impl Drop for PanelWindow {
+    /// Backstop cleanup if this window's view is dropped without going
+    /// through a close path above: forget its panel so no window keeps a
+    /// stale busy flag for it.
+    fn drop(&mut self) {
+        crate::taskbar::forget_panels(&[self.panel.entity_id()]);
     }
 }
 

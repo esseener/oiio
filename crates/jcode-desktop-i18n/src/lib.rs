@@ -246,6 +246,39 @@ mod tests {
     }
 
     #[test]
+    fn oiio_update_and_about_strings_are_translated() {
+        for (key, zh) in [
+            (
+                "Powered by Jcode core · Minimal, lightweight, fast",
+                "由 Jcode 内核驱动 · 极简、轻量、高效",
+            ),
+            ("Software updates & about", "软件更新与关于"),
+            ("Check for updates", "检查更新"),
+            ("Update now", "立即更新"),
+            ("Restart to apply update", "立即重启生效"),
+            ("Checking for OiiO updates…", "正在检查 OiiO 更新…"),
+            ("OiiO is already checking for updates.", "OiiO 已在检查更新。"),
+            (
+                "An OiiO update is downloading in the background.",
+                "OiiO 更新正在后台下载。",
+            ),
+            ("OiiO is in beta testing", "OiiO 正在 Beta 测试中"),
+        ] {
+            assert_eq!(lookup_zh(key), Some(zh), "{key}");
+        }
+        // The unavailable message must describe the real OiiO online update,
+        // never the retired built-in-updates-disabled copy.
+        let unavailable =
+            lookup_zh("Automatic updates are unavailable in this build of OiiO.")
+                .expect("unavailable-updates translation");
+        assert!(unavailable.contains("OiiO"));
+        assert!(!unavailable.contains("已关闭"));
+        assert!(lookup_zh("Automatic updates are unavailable in this build of Jcode Desktop.").is_none());
+        assert!(lookup_zh("Jcode Desktop is in beta testing").is_none());
+        assert!(lookup_zh("Checking for Jcode Desktop updates…").is_none());
+    }
+
+    #[test]
     fn locale_parse_and_as_str_cover_all_aliases() {
         for raw in ["zh", "zh-CN", " ZH_cn ", "zh-Hans", "cn", "Chinese"] {
             assert_eq!(Locale::parse(raw), Some(Locale::ZhCn), "{raw:?}");

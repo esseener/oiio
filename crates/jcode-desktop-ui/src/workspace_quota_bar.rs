@@ -31,7 +31,7 @@ pub(super) fn zh_text(en: &'static str, zh: &'static str) -> &'static str {
 fn glass_popover_background(theme: &Theme) -> gpui::Rgba {
     let mut surface = theme.PANEL_BG;
     if surface.a < 1.0 {
-        surface.a = surface.a.max(0.82);
+        surface.a = surface.a.max(0.95);
     }
     surface
 }
@@ -249,21 +249,124 @@ pub(super) fn visible_quota_accounts(
                 .iter()
                 .map(|report| quota_relay_report_hide_key(&account, report))
                 .collect();
-            let kept: Vec<accounts::UsageReport> = account
+            let mut kept: Vec<accounts::UsageReport> = account
                 .usage_reports
                 .into_iter()
                 .zip(keys)
                 .filter(|(_, key)| !quota_entry_is_hidden(hidden, key))
                 .map(|(report, _)| report)
                 .collect();
+            // A stale sibling sign-in (renewal notice) for a provider that
+            // also has a healthy active report must not render as its own
+            // card or override the live quota in the popover.
+            let active_slugs: Vec<String> = kept
+                .iter()
+                .filter(|report| report.is_active() && !report.has_stale_sign_in_notice())
+                .filter_map(|report| report.magpie_provider_slug())
+                .map(|slug| slug.trim().to_ascii_lowercase())
+                .collect();
+            if !active_slugs.is_empty() {
+                kept.retain(|report| {
+                    if report.is_active() {
+                        return true;
+                    }
+                    let Some(slug) = report.magpie_provider_slug() else {
+                        return true;
+                    };
+                    !(active_slugs.contains(&slug.trim().to_ascii_lowercase())
+                        && report.has_stale_sign_in_notice())
+                });
+            }
             account.usage_reports = kept;
             if account.usage_reports.is_empty() {
                 continue;
+            }
+            // Resync top-level limits after pruning (visible copy only).
+            // Keep seeded non-empty limits when the active report is
+            // Balance-only (empty limits).
+            if let Some(active) = account.active_report() {
+                if !active.limits.is_empty() {
+                    account.limits = active.limits.clone();
+                }
             }
         }
         visible.push(account);
     }
     visible
+}
+
+/// Brand name for a routed upstream slug (`agy-cli`, `opencode-go`, ...).
+fn brand_for_upstream_slug(slug: &str) -> String {
+    match slug.trim().to_ascii_lowercase().as_str() {
+        "agy-cli" | "agy" | "antigravity" => "Antigravity".into(),
+        "opencode-go" => "OpenCode Go".into(),
+        "opencode" => "OpenCode Zen".into(),
+        other => accounts::pretty_provider_name(other)
+            .split_whitespace()
+            .next()
+            .unwrap_or("Magpie")
+            .to_string(),
+    }
+}
+
+fn report_matches_candidates(report: &accounts::UsageReport, candidates: &[String]) -> bool {
+    report
+        .magpie_provider_slug()
+        .is_some_and(|slug| accounts::magpie_slug_matches(slug, candidates))
+}
+
+/// Relay account id for a Magpie-routed session (`magpie:opencode-go/...`,
+/// `magpie:agy-cli/...`, or provider `magpie` with such a model) when the
+/// relay carries a live report for that exact upstream. Returns `None`
+/// when no live relay upstream matches, so callers can fall back to the
+/// dedicated local account instead of showing an unrelated upstream
+/// (for example WorkBuddy) in the pill.
+pub(super) fn routed_magpie_account_id(
+    accounts: &[accounts::Account],
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Option<String> {
+    let combined = format!(
+        "{} {}",
+        provider.unwrap_or_default(),
+        model.unwrap_or_default()
+    )
+    .to_ascii_lowercase();
+    if !combined.contains("magpie") {
+        return None;
+    }
+    let candidates = model_upstream_candidates_for_route(provider, model);
+    if candidates.is_empty() {
+        return None;
+    }
+    accounts
+        .iter()
+        .filter(|account| account.is_relay_quota_only() && account.available())
+        .find(|account| {
+            account
+                .report_for_model(model)
+                .is_some_and(|report| {
+                    report_matches_candidates(report, &candidates)
+                        && (!report.limits.is_empty() || report.balance_summary().is_some())
+                })
+        })
+        .map(|account| account.id.clone())
+}
+
+fn model_upstream_candidates_for_route(
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Vec<String> {
+    if let Some(model) = model {
+        let candidates = accounts::model_upstream_candidates(model);
+        if !candidates.is_empty() {
+            return candidates;
+        }
+    }
+    // Provider may itself carry the routed upstream (`magpie:opencode-go`).
+    provider
+        .map(accounts::model_upstream_candidates)
+        .unwrap_or_default()
 }
 
 /// Short window tag for the wide pill, e.g. `5h`, weekly or monthly.
@@ -319,6 +422,14 @@ pub(super) fn relay_brand_for_report(report: &accounts::UsageReport) -> String {
         };
     }
     let title = report.display_title();
+    // Two-word brands must not be truncated to their first word.
+    let lower_title = title.to_ascii_lowercase();
+    if lower_title.starts_with("opencode go") {
+        return "OpenCode Go".into();
+    }
+    if lower_title.starts_with("opencode zen") {
+        return "OpenCode Zen".into();
+    }
     let first = title
         .split_whitespace()
         .next()
@@ -364,12 +475,22 @@ pub(super) fn pill_brand_and_limit(
                 !quota_entry_is_hidden(hidden, &quota_relay_report_hide_key(account, report))
             })
             .collect();
-        let report = account
+        let candidates = active_model
+            .map(accounts::model_upstream_candidates)
+            .unwrap_or_default();
+        let matched = account
             .report_for_model(active_model)
             .filter(|report| {
                 !quota_entry_is_hidden(hidden, &quota_relay_report_hide_key(account, report))
             })
-            .or_else(|| {
+            .filter(|report| {
+                candidates.is_empty() || report_matches_candidates(report, &candidates)
+            });
+        // Routed model whose exact upstream is missing from the relay:
+        // never fall back to an unrelated upstream (e.g. WorkBuddy).
+        // Without a routed model, keep the busiest-visible-upstream pill.
+        let report = matched.or_else(|| {
+            if candidates.is_empty() {
                 visible_reports
                     .iter()
                     .copied()
@@ -380,9 +501,18 @@ pub(super) fn pill_brand_and_limit(
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
                     .filter(|report| !report.limits.is_empty())
-            })
-            .or_else(|| visible_reports.first().copied());
-        let brand = report.map(relay_brand_for_report).unwrap_or_else(|| "Magpie".into());
+                    .or_else(|| visible_reports.first().copied())
+            } else {
+                None
+            }
+        });
+        let brand = report.map(relay_brand_for_report).unwrap_or_else(|| {
+            candidates
+                .iter()
+                .find(|candidate| candidate.as_str() != "magpie")
+                .map(|candidate| brand_for_upstream_slug(candidate))
+                .unwrap_or_else(|| "Magpie".into())
+        });
         let limit = report
             .and_then(|report| {
                 let scoped = accounts::limits_for_model(&report.limits, active_model);
@@ -1322,10 +1452,18 @@ impl Workspace {
             .slots
             .get(self.active)
             .map(|slot| slot.panel.read(cx))?;
-        // Routed models such as `magpie:opencode-go/...` and
-        // `magpie:agy-cli/...` are served through Magpie, but their quota now
-        // lives on the dedicated local accounts read from T3 Code. Prefer
-        // those rows so the top-bar pill names the provider actually in use.
+        // Routed Magpie models (`magpie:opencode-go/...`,
+        // `magpie:agy-cli/...`) are served through Magpie: when the relay
+        // carries live quota for that exact upstream, the pill must speak
+        // for the relay account. Only when it does not may we fall back to
+        // a dedicated local (T3-backed) account below.
+        if let Some(relay_id) = routed_magpie_account_id(
+            &self.accounts,
+            panel.provider.as_deref(),
+            panel.model.as_deref(),
+        ) {
+            return Some(relay_id);
+        }
         let route = format!(
             "{} {}",
             panel.provider.as_deref().unwrap_or_default(),
@@ -2143,19 +2281,12 @@ impl Workspace {
         }
         card = card.child(body).child(footer);
 
+        let left_x = (viewport_w - card_w - right_x).max(8.0);
         Some(
             gpui::deferred(
                 gpui::anchored()
-                    .position(gpui::point(px(0.0), px(0.0)))
-                    .child(
-                        div().relative().w(viewport.width).h(viewport.height).child(
-                            div()
-                                .absolute()
-                                .right(px(right_x))
-                                .top(px(top_y))
-                                .child(card),
-                        ),
-                    ),
+                    .position(gpui::point(px(left_x), px(top_y)))
+                    .child(card),
             )
             .with_priority(90)
             .into_any_element(),

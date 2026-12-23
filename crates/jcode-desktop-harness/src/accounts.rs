@@ -235,6 +235,17 @@ impl UsageReport {
         })
     }
 
+    /// A stale sibling sign-in (Magpie could not renew it) whose cached
+    /// limits must not override the live account for the same provider.
+    pub fn has_stale_sign_in_notice(&self) -> bool {
+        self.notice().is_some_and(|notice| {
+            let lower = notice.to_ascii_lowercase();
+            lower.contains("due to be renewed")
+                || lower.contains("sign-in is due")
+                || lower.contains("needs to be renewed")
+        }) || self.has_error()
+    }
+
     pub fn cached_snapshot(&self) -> Option<&str> {
         self.extra_info.iter().find_map(|(key, value)| {
             let trimmed = value.trim();
@@ -486,6 +497,50 @@ pub fn limits_for_model<'a>(
     }
 }
 
+/// Upstream slug candidates embedded in a routed model string such as
+/// `magpie:opencode-go/muse-ember-1.1`, `opencode-go/deepseek-v4.1-flash`,
+/// or `magpie:agy-cli/gemini-4-neon`. Splitting only on the first `/`
+/// yields `magpie:opencode-go`, which never matches the upstream slug.
+pub fn model_upstream_candidates(model: &str) -> Vec<String> {
+    let trimmed = model.trim();
+    if !trimmed.contains('/') && !trimmed.contains(':') {
+        return Vec::new();
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    let routed: &[&str] = if segments.len() > 1 {
+        &segments[..segments.len() - 1]
+    } else {
+        segments.as_slice()
+    };
+    for segment in routed {
+        for part in segment.split(':') {
+            let part = part.trim().to_ascii_lowercase();
+            if !part.is_empty() && !candidates.contains(&part) {
+                candidates.push(part);
+            }
+        }
+    }
+    candidates
+}
+
+pub fn magpie_slug_matches(slug: &str, candidates: &[String]) -> bool {
+    let slug = slug.trim().to_ascii_lowercase();
+    candidates.iter().any(|prefix| {
+        slug == *prefix
+            || matches!(
+                (prefix.as_str(), slug.as_str()),
+                ("agy" | "antigravity", "agy-cli")
+                    | ("agy-cli", "agy" | "antigravity")
+                    | ("openai" | "chatgpt", "codex")
+                    | ("codex", "openai" | "chatgpt")
+                    | ("anthropic", "claude" | "claude-code")
+                    | ("claude" | "claude-code", "anthropic")
+                    | ("google", "gemini" | "gemini-cli")
+            )
+    })
+}
+
 impl Account {
     /// Synthetic quota-only account discovered from a local/configured Magpie
     /// relay. Shown in quota monitors and session usage summaries, never in
@@ -513,42 +568,38 @@ impl Account {
     /// relay's `✦` active report.
     pub fn report_for_model(&self, model: Option<&str>) -> Option<&UsageReport> {
         if self.is_relay_quota_only()
-            && let Some((prefix, _)) = model.and_then(|m| m.trim().split_once('/'))
+            && let Some(model) = model
         {
-            let prefix = prefix.trim().to_ascii_lowercase();
-            if !prefix.is_empty() {
+            let candidates = model_upstream_candidates(model);
+            if !candidates.is_empty() {
                 let matches_prefix = |report: &&UsageReport| -> bool {
                     let Some(slug) = report.magpie_provider_slug() else {
                         return false;
                     };
-                    let slug = slug.to_ascii_lowercase();
-                    slug == prefix
-                        || matches!(
-                            (prefix.as_str(), slug.as_str()),
-                            ("agy" | "antigravity", "agy-cli")
-                                | ("agy-cli", "agy" | "antigravity")
-                                | ("openai" | "chatgpt", "codex")
-                                | ("codex", "openai" | "chatgpt")
-                                | ("anthropic", "claude" | "claude-code")
-                                | ("claude" | "claude-code", "anthropic")
-                                | ("google", "gemini" | "gemini-cli")
-                        )
+                    magpie_slug_matches(slug, &candidates)
                 };
-                if let Some(active_match) = self
-                    .usage_reports
-                    .iter()
-                    .find(|report| report.is_active() && matches_prefix(report))
-                {
-                    return Some(active_match);
+                // Rank exact-upstream matches: active (`✦`) first, then
+                // rich (limits/balance), then non-stale. A stale sibling
+                // sign-in for the same provider must never win over the
+                // live account merely because it appears first.
+                let score = |report: &UsageReport| -> u8 {
+                    (report.is_active() as u8) * 4
+                        + ((!report.limits.is_empty() || report.balance_summary().is_some())
+                            as u8)
+                            * 2
+                        + (!report.has_stale_sign_in_notice() as u8)
+                };
+                let mut best: Option<&UsageReport> = None;
+                let mut best_score = 0u8;
+                for report in self.usage_reports.iter().filter(|r| matches_prefix(r)) {
+                    let s = score(report);
+                    if best.is_none() || s > best_score {
+                        best = Some(report);
+                        best_score = s;
+                    }
                 }
-                if let Some(rich_match) = self.usage_reports.iter().find(|report| {
-                    matches_prefix(report)
-                        && (!report.limits.is_empty() || report.balance_summary().is_some())
-                }) {
-                    return Some(rich_match);
-                }
-                if let Some(any_match) = self.usage_reports.iter().find(matches_prefix) {
-                    return Some(any_match);
+                if let Some(best) = best {
+                    return Some(best);
                 }
             }
         }
@@ -1014,6 +1065,32 @@ fn pretty_magpie_display_name(profile: &str) -> String {
     }
 }
 
+/// Drop stale same-provider relay siblings when a healthy active (`✦`)
+/// report exists for that provider (e.g. the expired esseen Antigravity
+/// sign-in next to the live account). Healthy distinct accounts stay.
+fn prune_stale_relay_duplicates(account: &mut Account) {
+    let active_slugs: Vec<String> = account
+        .usage_reports
+        .iter()
+        .filter(|report| report.is_active() && !report.has_stale_sign_in_notice())
+        .filter_map(|report| report.magpie_provider_slug())
+        .map(|slug| slug.trim().to_ascii_lowercase())
+        .collect();
+    if active_slugs.is_empty() {
+        return;
+    }
+    account.usage_reports.retain(|report| {
+        if report.is_active() {
+            return true;
+        }
+        let Some(slug) = report.magpie_provider_slug() else {
+            return true;
+        };
+        let slug = slug.trim().to_ascii_lowercase();
+        !(active_slugs.contains(&slug) && report.has_stale_sign_in_notice())
+    });
+}
+
 /// Merge the usage command's provider reports into the canonical auth rows.
 /// The usage schema predates stable provider ids, so names are normalized here.
 /// Upstream reports emitted by Magpie relays stay isolated under dedicated
@@ -1139,6 +1216,7 @@ fn merge_usage(accounts: &mut Vec<Account>, json: &str) {
                 .iter_mut()
                 .find(|account| account.id == *relay_id && account.is_relay_quota_only())
             {
+                prune_stale_relay_duplicates(account);
                 // Keep top-level limits aligned to the active `✦` upstream
                 // report (never blend unrelated Magpie upstreams). If no
                 // report is marked `✦`, seed from the first upstream with
@@ -1423,6 +1501,100 @@ fn merge_local_usage(accounts: &mut Vec<Account>) {
     merge_local_usage_from(accounts, &cache_dir, now_unix_ms());
 }
 
+/// Parse `jcode usage` relative snapshot labels (`just now`, `12m ago`,
+/// `1h 5m ago`, `2d ago`) back into an age in milliseconds.
+fn parse_relative_age_ms(label: &str) -> Option<u64> {
+    let lower = label.trim().to_ascii_lowercase();
+    if lower == "just now" {
+        return Some(0);
+    }
+    let body = lower.strip_suffix(" ago")?;
+    let mut total: u64 = 0;
+    let mut seen = false;
+    let mut chars = body.chars().peekable();
+    while chars.peek().is_some() {
+        let mut number = String::new();
+        while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+            number.push(chars.next().unwrap());
+        }
+        if number.is_empty() {
+            return None;
+        }
+        let unit = chars.next()?;
+        let multiplier = match unit {
+            'm' => 60_000u64,
+            'h' => 3_600_000,
+            'd' => 86_400_000,
+            _ => return None,
+        };
+        total = total.checked_add(number.parse::<u64>().ok()?.checked_mul(multiplier)?)?;
+        seen = true;
+        while chars.peek() == Some(&' ') {
+            chars.next();
+        }
+    }
+    seen.then_some(total)
+}
+
+/// Freshest age (ms) among live Magpie relay reports for `slugs`. A report
+/// without a cached-snapshot label came straight from the live CLI fetch
+/// in this poll, so its age is zero.
+fn relay_upstream_age_ms(accounts: &[Account], slugs: &[&str]) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for account in accounts.iter().filter(|a| a.is_relay_quota_only()) {
+        for report in &account.usage_reports {
+            let Some(slug) = report.magpie_provider_slug() else {
+                continue;
+            };
+            if !slugs.contains(&slug.trim().to_ascii_lowercase().as_str())
+                || (report.limits.is_empty() && report.balance_summary().is_none())
+            {
+                continue;
+            }
+            let age = match report.cached_snapshot() {
+                // No cached-snapshot label: straight from the live CLI
+                // fetch in this poll, so truly fresh.
+                None => 0,
+                // A label exists but does not parse: age is unknown, so
+                // never misjudge it fresher than a dated snapshot.
+                Some(label) => match parse_relative_age_ms(label) {
+                    Some(age) => age,
+                    None => continue,
+                },
+            };
+            best = Some(best.map_or(age, |current: u64| current.min(age)));
+        }
+    }
+    best
+}
+
+fn t3_checked_age_ms(checked_at: Option<&str>, now_ms: u64) -> u64 {
+    checked_at
+        .and_then(parse_utc_timestamp_ms)
+        .map(|checked| now_ms.saturating_sub(checked))
+        .unwrap_or(u64::MAX)
+}
+
+fn has_live_direct_account(accounts: &[Account], id: &str) -> bool {
+    accounts.iter().any(|account| {
+        account.id == id && !account.limits.is_empty() && !account.is_local_quota_only()
+    })
+}
+
+/// True when a live Magpie upstream snapshot is at least as fresh as the
+/// local T3 cache snapshot. Live CLI/Magpie data always wins over a stale
+/// `~/.t3/caches/*.json` snapshot; the T3 row is only used when it is the
+/// fresher observation (the Magpie entry is an older cached snapshot).
+fn relay_upstream_is_fresher(
+    accounts: &[Account],
+    slugs: &[&str],
+    checked_at: Option<&str>,
+    now_ms: u64,
+) -> bool {
+    relay_upstream_age_ms(accounts, slugs)
+        .is_some_and(|age| age <= t3_checked_age_ms(checked_at, now_ms))
+}
+
 fn merge_local_usage_from(accounts: &mut Vec<Account>, cache_dir: &Path, now_ms: u64) {
     let antigravity = read_t3_usage_limits(&cache_dir.join("antigravity.json"));
     let opencode = read_t3_usage_limits(&cache_dir.join("opencode.json"));
@@ -1438,7 +1610,21 @@ fn merge_local_usage_from(accounts: &mut Vec<Account>, cache_dir: &Path, now_ms:
         return;
     }
 
-    if let Some(limits) = antigravity_limits {
+    let has_live_antigravity = has_live_direct_account(accounts, "antigravity");
+    if has_live_antigravity {
+        strip_relay_upstreams(accounts, &["agy-cli", "agy", "antigravity"]);
+    } else if antigravity_limits.is_some()
+        && relay_upstream_is_fresher(
+            accounts,
+            &["agy-cli", "agy", "antigravity"],
+            antigravity.as_ref().and_then(|usage| usage.checked_at.as_deref()),
+            now_ms,
+        )
+    {
+        // Live Magpie/CLI upstream quota is fresher than the T3 snapshot:
+        // keep the relay upstream and do not create/overwrite a dedicated
+        // local account from the stale T3 cache.
+    } else if let Some(limits) = antigravity_limits {
         let report = local_usage_report(
             "Antigravity",
             limits.clone(),
@@ -1462,7 +1648,19 @@ fn merge_local_usage_from(accounts: &mut Vec<Account>, cache_dir: &Path, now_ms:
         }
         strip_relay_upstreams(accounts, &["agy-cli", "agy", "antigravity"]);
     }
-    if let Some(limits) = opencode_limits {
+    let has_live_opencode = has_live_direct_account(accounts, "opencode-go");
+    if has_live_opencode {
+        strip_relay_upstreams(accounts, &["opencode-go", "opencode"]);
+    } else if opencode_limits.is_some()
+        && relay_upstream_is_fresher(
+            accounts,
+            &["opencode-go", "opencode"],
+            opencode.as_ref().and_then(|usage| usage.checked_at.as_deref()),
+            now_ms,
+        )
+    {
+        // Live Magpie/CLI OpenCode Go quota wins over the T3 snapshot.
+    } else if let Some(limits) = opencode_limits {
         let report = local_usage_report(
             "OpenCode Go",
             limits.clone(),
@@ -2646,17 +2844,21 @@ mod tests {
         let magpie = &accounts[magpie_pos];
         assert!(magpie.is_relay_quota_only());
         assert_eq!(magpie.display_name, "Magpie");
-        assert_eq!(magpie.usage_reports.len(), 4);
+        assert_eq!(magpie.usage_reports.len(), 3);
+        // The stale esseen report (renewal notice, same slug as the active
+        // live account) is pruned at merge time.
+        assert!(
+            !magpie
+                .usage_reports
+                .iter()
+                .any(|report| report.provider_name.contains("o***n@gmail.com"))
+        );
         // Active `✦` report drives top-level max percent (50.6%), never the inactive 99.5%.
         assert_eq!(magpie.active_report().unwrap().display_title(), "Antigravity (q***4@gmail.com)");
         assert!((magpie.max_usage_percent().unwrap() - 50.6).abs() < 0.01);
         assert_eq!(magpie.active_report().unwrap().logo_provider_id(), Some("antigravity"));
         assert_eq!(
-            magpie.usage_reports[1].notice(),
-            Some("agy's sign-in is due to be renewed.")
-        );
-        assert_eq!(
-            magpie.usage_reports[3].balance_summary(),
+            magpie.usage_reports[2].balance_summary(),
             Some(("Balance", "$3.84"))
         );
 
@@ -2671,6 +2873,22 @@ mod tests {
         assert_eq!(
             magpie
                 .report_for_model(Some("agy-cli/gemini-4-neon"))
+                .unwrap()
+                .display_title(),
+            "Antigravity (q***4@gmail.com)"
+        );
+        // Routed `magpie:<upstream>/...` model strings resolve to the exact
+        // upstream report (the first `/` segment here is `magpie:opencode-go`).
+        assert_eq!(
+            magpie
+                .report_for_model(Some("magpie:opencode-go/muse-ember-1.1"))
+                .unwrap()
+                .display_title(),
+            "OpenCode Go"
+        );
+        assert_eq!(
+            magpie
+                .report_for_model(Some("magpie:agy-cli/gemini-4-neon"))
                 .unwrap()
                 .display_title(),
             "Antigravity (q***4@gmail.com)"
@@ -2841,14 +3059,20 @@ mod tests {
                     provider_name: "Antigravity (q***4@gmail.com) [Magpie]".into(),
                     account_label: None,
                     limits: vec![UsageLimit { name: "Gemini · 7 days".into(), usage_percent: 99.0, reset_in: None }],
-                    extra_info: vec![(MAGPIE_PROVIDER_KEY.into(), "agy-cli".into())],
+                    extra_info: vec![
+                        (MAGPIE_PROVIDER_KEY.into(), "agy-cli".into()),
+                        (USAGE_CACHED_SNAPSHOT_KEY.into(), "2h ago".into()),
+                    ],
                     banked_reset: None,
                 },
                 UsageReport {
                     provider_name: "OpenCode Go [Magpie]".into(),
                     account_label: None,
                     limits: vec![UsageLimit { name: "7 days".into(), usage_percent: 99.0, reset_in: None }],
-                    extra_info: vec![(MAGPIE_PROVIDER_KEY.into(), "opencode-go".into())],
+                    extra_info: vec![
+                        (MAGPIE_PROVIDER_KEY.into(), "opencode-go".into()),
+                        (USAGE_CACHED_SNAPSHOT_KEY.into(), "2h ago".into()),
+                    ],
                     banked_reset: None,
                 },
             ],
@@ -2869,5 +3093,172 @@ mod tests {
         assert_eq!(opencode.limits.len(), 3);
         assert_eq!(opencode.limits[1].name, "Go · Weekly");
         assert_eq!(opencode.usage_reports[0].cached_snapshot(), Some("10m ago"));
+    }
+
+    #[test]
+    fn local_t3_usage_does_not_overwrite_live_cli_limits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        std::fs::write(
+            cache.join("antigravity.json"),
+            r#"{"usageLimits":{"checkedAt":"2026-12-22T09:00:00.000Z","windows":[
+                {"id":"gemini-5h","kind":"session","label":"Session","usedPercent":99.0,"resetsAt":"2026-12-22T10:09:18.000Z"}
+            ]}}"#,
+        )
+        .unwrap();
+        let mut accounts = parse(
+            r#"{"providers":[
+                {"id":"antigravity","display_name":"Google (Antigravity)","status":"available","auth_kind":"OAuth","method":"OAuth"}
+            ]}"#,
+        )
+        .unwrap();
+        let live_limit = UsageLimit {
+            name: "Gemini · 5h".into(),
+            usage_percent: 4.0,
+            reset_in: Some("2h 44m".into()),
+        };
+        accounts[0].limits = vec![live_limit.clone()];
+        accounts[0].usage_reports = vec![UsageReport {
+            provider_name: "Antigravity".into(),
+            account_label: None,
+            limits: vec![live_limit],
+            extra_info: Vec::new(),
+            banked_reset: None,
+        }];
+        let now = parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap();
+        merge_local_usage_from(&mut accounts, cache, now);
+        let antigravity = accounts.iter().find(|account| account.id == "antigravity").unwrap();
+        assert_eq!(antigravity.limits.len(), 1);
+        assert_eq!(antigravity.limits[0].usage_percent, 4.0);
+        assert!(antigravity.usage_reports[0].cached_snapshot().is_none());
+    }
+
+    #[test]
+    fn live_magpie_upstreams_win_over_stale_t3_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        // T3 snapshots checked two hours ago with wrong (stale) percents.
+        std::fs::write(
+            cache.join("antigravity.json"),
+            r#"{"usageLimits":{"checkedAt":"2026-12-22T07:55:04.000Z","windows":[
+                {"id":"gemini-5h","kind":"session","label":"Session","usedPercent":99.0}
+            ]}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            cache.join("opencode.json"),
+            r#"{"usageLimits":{"checkedAt":"2026-12-22T07:55:04.000Z","windows":[
+                {"id":"go_rolling","kind":"session","label":"Go session","usedPercent":98}
+            ]}}"#,
+        )
+        .unwrap();
+        let mut accounts = parse(
+            r#"{"providers":[
+                {"id":"antigravity","display_name":"Google (Antigravity)","status":"available","auth_kind":"OAuth","method":"OAuth"},
+                {"id":"opencode-go","display_name":"OpenCode Go","status":"not_configured","auth_kind":"API key","method":"not configured"}
+            ]}"#,
+        )
+        .unwrap();
+        accounts.push(Account {
+            id: "magpie".into(),
+            display_name: "Magpie".into(),
+            status: "available".into(),
+            auth_kind: MAGPIE_RELAY_AUTH_KIND.into(),
+            method: "Magpie relay".into(),
+            limits: Vec::new(),
+            usage_reports: vec![
+                UsageReport {
+                    provider_name: "Antigravity (q***4@gmail.com) [Magpie] ✦".into(),
+                    account_label: None,
+                    limits: vec![UsageLimit { name: "Gemini · 7 days".into(), usage_percent: 65.0, reset_in: None }],
+                    extra_info: vec![
+                        (MAGPIE_PROVIDER_KEY.into(), "agy-cli".into()),
+                        (USAGE_CACHED_SNAPSHOT_KEY.into(), "1m ago".into()),
+                    ],
+                    banked_reset: None,
+                },
+                UsageReport {
+                    provider_name: "OpenCode Go [Magpie]".into(),
+                    account_label: None,
+                    limits: vec![UsageLimit { name: "5 hours".into(), usage_percent: 13.0, reset_in: None }],
+                    extra_info: vec![(MAGPIE_PROVIDER_KEY.into(), "opencode-go".into())],
+                    banked_reset: None,
+                },
+                UsageReport {
+                    provider_name: "WorkBuddy [Magpie]".into(),
+                    account_label: None,
+                    limits: vec![UsageLimit { name: "Total credits".into(), usage_percent: 79.0, reset_in: None }],
+                    extra_info: vec![(MAGPIE_PROVIDER_KEY.into(), "workbuddy".into())],
+                    banked_reset: None,
+                },
+            ],
+        });
+        let now = parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap();
+        merge_local_usage_from(&mut accounts, cache, now);
+
+        // Relay account and both live upstreams survive; the stale T3 rows
+        // neither strip them nor create dedicated local accounts.
+        let magpie = accounts.iter().find(|account| account.id == "magpie").unwrap();
+        assert_eq!(magpie.usage_reports.len(), 3);
+        assert_eq!(
+            magpie.report_for_model(Some("magpie:agy-cli/gemini-4-neon")).unwrap().limits[0].usage_percent,
+            65.0
+        );
+        assert_eq!(
+            magpie.report_for_model(Some("magpie:opencode-go/muse-ember-1.1")).unwrap().limits[0].usage_percent,
+            13.0
+        );
+        let antigravity = accounts.iter().find(|account| account.id == "antigravity").unwrap();
+        assert!(antigravity.limits.is_empty());
+        let opencode = accounts.iter().find(|account| account.id == "opencode-go").unwrap();
+        assert!(opencode.limits.is_empty());
+        assert!(!opencode.is_local_quota_only());
+    }
+
+    #[test]
+    fn relay_upstream_age_distinguishes_missing_from_unparseable_snapshot() {
+        fn relay_account(snapshot: Option<&str>) -> Account {
+            let mut extra_info = vec![
+                (MAGPIE_RELAY_KEY.into(), "magpie".into()),
+                (MAGPIE_PROVIDER_KEY.into(), "agy-cli".into()),
+            ];
+            if let Some(label) = snapshot {
+                extra_info.push((USAGE_CACHED_SNAPSHOT_KEY.into(), label.into()));
+            }
+            Account {
+                id: "magpie".into(),
+                display_name: "Magpie".into(),
+                status: "available".into(),
+                auth_kind: MAGPIE_RELAY_AUTH_KIND.into(),
+                method: "Magpie relay".into(),
+                limits: Vec::new(),
+                usage_reports: vec![UsageReport {
+                    provider_name: "Antigravity [Magpie]".into(),
+                    account_label: None,
+                    limits: vec![UsageLimit {
+                        name: "Gemini".into(),
+                        usage_percent: 10.0,
+                        reset_in: None,
+                    }],
+                    extra_info,
+                    banked_reset: None,
+                }],
+            }
+        }
+        // No cached-snapshot label: live fetch, truly fresh.
+        let live = [relay_account(None)];
+        assert_eq!(relay_upstream_age_ms(&live, &["agy-cli"]), Some(0));
+        // Parseable label keeps its age.
+        let cached = [relay_account(Some("12m ago"))];
+        assert_eq!(relay_upstream_age_ms(&cached, &["agy-cli"]), Some(12 * 60_000));
+        // Unparseable label: unknown age, never misjudged as freshest.
+        let unknown = [relay_account(Some("sometime last week"))];
+        assert_eq!(relay_upstream_age_ms(&unknown, &["agy-cli"]), None);
+        assert!(!relay_upstream_is_fresher(
+            &unknown,
+            &["agy-cli"],
+            Some("2026-12-22T09:49:56.000Z"),
+            parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap(),
+        ));
     }
 }

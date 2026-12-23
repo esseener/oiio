@@ -408,7 +408,9 @@ fn editable_swarm_prompt_path(working_dir: Option<&str>) -> anyhow::Result<PathB
             .create_new(true)
             .open(&path)
         {
-            Ok(mut file) => file.write_all(jcode_base::prompt::DEFAULT_SWARM_PROMPT.as_bytes())?,
+            Ok(mut file) => file.write_all(
+                include_str!("../../../docs/oiio-swarm-prompt.md").as_bytes(),
+            )?,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.into()),
         }
@@ -980,6 +982,22 @@ pub struct Workspace {
     _live_profile_task: gpui::Task<()>,
 }
 
+impl Drop for Workspace {
+    /// Forget this workspace's panels from the taskbar registry. Runs when
+    /// the window closes (the host handler suspends/quits, dropping the
+    /// workspace) and on hot-reload root replacement, so a closed window's
+    /// HWND never keeps a stale progress marquee. Panels are forgotten by
+    /// identity, so other windows and their panels are untouched.
+    fn drop(&mut self) {
+        let panels: Vec<gpui::EntityId> = self
+            .slots
+            .iter()
+            .map(|slot| slot.panel.entity_id())
+            .collect();
+        crate::taskbar::forget_panels(&panels);
+    }
+}
+
 impl Workspace {
     pub fn new(
         window: &mut Window,
@@ -1066,12 +1084,24 @@ impl Workspace {
             let mut last_quota_refreshing = accounts::is_refreshing();
             let mut last_quota_updated_ms = accounts::last_updated_unix_ms();
             let mut quota_freshness_ticks: u8 = 0;
+            let mut weixin_guard_ticks: u8 = 0;
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 if crate::memory::claim_trim_slot() {
                     cx.background_executor()
                         .spawn(async { crate::memory::trim() })
                         .detach();
+                }
+                // WeChat bridge guardian: one lightweight check every 5s.
+                weixin_guard_ticks = weixin_guard_ticks.wrapping_add(1);
+                if weixin_guard_ticks % 5 == 0
+                    && this
+                        .update(cx, |workspace: &mut Workspace, cx| {
+                            workspace.weixin_guard_tick(cx);
+                        })
+                        .is_err()
+                {
+                    break;
                 }
                 let update_state = updates::current();
                 let release_state = updates::release_status();
@@ -1251,7 +1281,8 @@ impl Workspace {
             single_panel,
             launch: launch.clone(),
             resume: None,
-            show_beta_notice: snapshot.is_none() && !single_panel,
+            // oiio: suppress the upstream "Jcode Desktop is in beta testing" startup banner.
+            show_beta_notice: false,
             account_sign_in: account_sign_in::State::startup(),
             account_menu: account_menu::State::startup(),
             show_minimap: false,
@@ -1607,6 +1638,12 @@ impl Workspace {
         workspace.start_preview_control(cx);
         workspace.start_global_voice(window, cx);
         workspace.detect_account_imports(cx);
+        cx.spawn(async move |this, cx| {
+            let _ = this.update(cx, |workspace: &mut Workspace, cx| {
+                workspace.ensure_weixin_auto_start(cx);
+            });
+        })
+        .detach();
         workspace
     }
 
@@ -4270,7 +4307,9 @@ impl Workspace {
             return false;
         };
         let session_id = self.slots[index].panel.read(cx).session_id.clone();
-        self.bridge.send(Command::SetModel { session_id, model });
+        let sync_session_id = session_id.clone();
+        self.bridge.send(Command::SetModel { session_id, model: model.clone() });
+        self.sync_weixin_model_if_bound(&sync_session_id, &model);
         true
     }
 
@@ -5225,6 +5264,224 @@ impl Workspace {
         self.apply_text_scale_value(crate::config::DEFAULT_TEXT_SCALE, cx);
     }
 
+    fn caret_param_row(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        label: &'static str,
+        value: f32,
+        kind: u8,
+    ) -> gpui::AnyElement {
+        let percent = format!("{}%", (value * 100.0).round() as i32);
+        let step_button = |cx: &mut Context<Self>, suffix: &'static str, delta: f32, base: f32| {
+            let button_id = format!("{id}-{suffix}");
+            let selector = button_id.clone();
+            div()
+                .id(button_id)
+                .debug_selector(move || selector.clone())
+                .px_2()
+                .py_1()
+                .rounded_full()
+                .cursor_pointer()
+                .bg(Theme::global().TOOL_BG)
+                .hover(|el| el.bg(Theme::global().HEADER_BG))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |_, _, _, cx| {
+                        let next = base + delta;
+                        let result = match kind {
+                            0 => crate::config::set_caret_smoothness(next).map(|_| ()),
+                            1 => crate::config::set_caret_trail_strength(next).map(|_| ()),
+                            _ => crate::config::set_caret_glow_strength(next).map(|_| ()),
+                        };
+                        if let Err(error) = result {
+                            eprintln!("failed to persist caret setting: {error}");
+                        }
+                        cx.refresh_windows();
+                        cx.notify();
+                    }),
+                )
+                .child(if delta < 0.0 { "-" } else { "+" })
+                .into_any_element()
+        };
+        div()
+            .id(id)
+            .debug_selector(|| id.into())
+            .px_2()
+            .py_1()
+            .rounded_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .bg(Theme::global().PANEL_BG)
+            .child(crate::tr(label))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(format!("{id}-percent"))
+                            .debug_selector(move || format!("{id}-percent"))
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .bg(Theme::global().TOOL_BG)
+                            .font_family(Theme::global().FONT_MONO)
+                            .text_color(Theme::global().ACCENT)
+                            .child(percent),
+                    )
+                    .child(step_button(cx, "out", -0.10, value))
+                    .child(step_button(cx, "in", 0.10, value)),
+            )
+            .into_any_element()
+    }
+
+    fn render_caret_motion_section(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let settings = crate::config::caret_motion_settings();
+        let presets: [(crate::config::CaretStyle, &'static str); 7] = [
+            (crate::config::CaretStyle::Classic, "Classic"),
+            (crate::config::CaretStyle::SoftGlide, "A \u{b7} Soft glide"),
+            (crate::config::CaretStyle::Spring, "B \u{b7} Fluid spring"),
+            (crate::config::CaretStyle::Liquid, "C \u{b7} Liquid trail"),
+            (crate::config::CaretStyle::Glow, "D \u{b7} Warm glow"),
+            (crate::config::CaretStyle::SpringLiquid, "B+C \u{b7} Spring + Liquid"),
+            (crate::config::CaretStyle::SpringGlow, "B+D \u{b7} Spring + Glow"),
+        ];
+        let mut preset_row = div()
+            .id("settings-caret-presets")
+            .debug_selector(|| "settings-caret-presets".into())
+            .flex()
+            .flex_wrap()
+            .gap_1p5();
+        for (style, label) in presets {
+            let active = settings.style == style;
+            let preset_id = format!("settings-caret-preset-{label}");
+            let selector = preset_id.clone();
+            preset_row = preset_row.child(
+                div()
+                    .id(preset_id)
+                    .debug_selector(move || selector.clone())
+                    .px_2()
+                    .py_1()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .when(active, |el| {
+                        el.bg(Theme::global().ACCENT).text_color(Theme::global().BG)
+                    })
+                    .when(!active, |el| {
+                        el.bg(Theme::global().TOOL_BG).text_color(Theme::global().TEXT_DIM)
+                    })
+                    .hover(|el| el.bg(Theme::global().HEADER_BG))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |_, _, _, cx| {
+                            if let Err(error) = crate::config::set_caret_style(style) {
+                                eprintln!("failed to persist caret style: {error}");
+                            }
+                            cx.refresh_windows();
+                            cx.notify();
+                        }),
+                    )
+                    .child(crate::tr(label)),
+            );
+        }
+        let reduce_now = settings.reduce_motion;
+        div()
+            .id("settings-caret-motion")
+            .debug_selector(|| "settings-caret-motion".into())
+            .flex_none()
+            .px_2()
+            .py_2()
+            .rounded_xl()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .bg(Theme::global().HEADER_BG)
+            .child(crate::tr("Input caret motion"))
+            .child(preset_row)
+            .child(self.caret_param_row(cx, "settings-caret-smoothness", "Caret smoothness", settings.smoothness, 0))
+            .child(self.caret_param_row(cx, "settings-caret-trail", "Caret trail & stretch", settings.trail_strength, 1))
+            .child(self.caret_param_row(cx, "settings-caret-glow", "Caret glow", settings.glow_strength, 2))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .id("settings-caret-reduce-motion")
+                            .debug_selector(|| "settings-caret-reduce-motion".into())
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(if reduce_now {
+                                Theme::global().ACCENT
+                            } else {
+                                Theme::global().TOOL_BG
+                            })
+                            .when(reduce_now, |el| el.text_color(Theme::global().BG))
+                            .when(!reduce_now, |el| el.text_color(Theme::global().TEXT_DIM))
+                            .hover(|el| el.bg(Theme::global().HEADER_BG))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    if let Err(error) =
+                                        crate::config::set_reduce_motion(!reduce_now)
+                                    {
+                                        eprintln!("failed to persist reduce motion: {error}");
+                                    }
+                                    cx.refresh_windows();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!(
+                                "{}: {}",
+                                crate::tr("Reduce motion"),
+                                if reduce_now {
+                                    if jcode_desktop_i18n::is_zh() { "\u{5f00}" } else { "On" }
+                                } else if jcode_desktop_i18n::is_zh() {
+                                    "\u{5173}"
+                                } else {
+                                    "Off"
+                                }
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-caret-reset")
+                            .debug_selector(|| "settings-caret-reset".into())
+                            .px_2()
+                            .py_1()
+                            .rounded_full()
+                            .cursor_pointer()
+                            .bg(Theme::global().TOOL_BG)
+                            .text_color(Theme::global().ACCENT)
+                            .hover(|el| el.bg(Theme::global().HEADER_BG))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    if let Err(error) = crate::config::reset_caret_motion() {
+                                        eprintln!("failed to reset caret motion: {error}");
+                                    }
+                                    cx.refresh_windows();
+                                    cx.notify();
+                                }),
+                            )
+                            .child(crate::tr("Reset to B+C")),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(crate::ui_scale::px(9.5))
+                    .text_color(Theme::global().TEXT_DIM)
+                    .child(crate::tr("Changes apply immediately in all input boxes.")),
+            )
+            .into_any_element()
+    }
     fn cycle_theme(&mut self, _: &CycleTheme, _: &mut Window, cx: &mut Context<Self>) {
         self.select_theme(ThemePreset::Glass, cx);
     }
@@ -7173,6 +7430,7 @@ impl Workspace {
             } else {
                 None
             };
+            let weixin_bound_session_id = self.weixin.saved_active_session_id_cached();
             list = list.child(div().relative().w_full().flex_1().min_h_0().child(
                 gpui::list(
                     self.sidebar_sessions_list.clone(),
@@ -7291,6 +7549,8 @@ impl Workspace {
                                     cx,
                                 )
                             });
+                            let weixin_bound = weixin_bound_session_id.as_deref()
+                                == Some(session.session_id.as_str());
                             let session = session.clone();
                             list = list.child(
                                 div()
@@ -7395,6 +7655,23 @@ impl Workspace {
                                                     None => container.child(title),
                                                 }
                                             })
+                                            .when(
+                                                weixin_bound,
+                                                |row| row.child(
+                                                    div()
+                                                        .id(("sidebar-session-weixin", sidebar_index))
+                                                        .debug_selector(move || format!("sidebar-session-weixin-{sidebar_index}").into())
+                                                        .flex_none()
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded_full()
+                                                        .bg(Theme::global().ACCENT_DIM)
+                                                        .text_size(crate::ui_scale::px(9.0))
+                                                        .line_height(px(13.0))
+                                                        .text_color(Theme::global().ACCENT)
+                                                        .child(if jcode_desktop_i18n::is_zh() { "微信" } else { "WeChat" }),
+                                                ),
+                                            )
                                             .when(agent_total > 0, |row| row.child(
                                                 div()
                                                     .id(("sidebar-agents", sidebar_index))
@@ -8943,6 +9220,31 @@ impl Workspace {
     }
 
     fn render_settings(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let settings_release = crate::updates::release_status();
+        let settings_update = crate::updates::current();
+        let settings_source = crate::updates::is_source_build();
+        let (settings_status_text, settings_tone) = version::settings_update_status(
+            &settings_release,
+            &settings_update,
+            settings_source,
+        );
+        let settings_busy = settings_update.is_busy()
+            || matches!(settings_release, crate::updates::ReleaseStatus::Checking);
+        let settings_newer = matches!(settings_release, crate::updates::ReleaseStatus::Newer { .. });
+        let settings_ready = matches!(
+            settings_update,
+            crate::updates::UpdateState::ReadyToRestart { .. }
+        );
+        let settings_failed = matches!(
+            settings_update,
+            crate::updates::UpdateState::Failed { .. }
+        );
+        let settings_status_color = match settings_tone {
+            version::Tone::Busy => Theme::global().TEXT_DIM,
+            version::Tone::Good => Theme::global().OK,
+            version::Tone::News => Theme::global().ACCENT,
+            version::Tone::Bad => Theme::global().ERROR,
+        };
         let mut settings = div()
             .id("workspace-settings")
             .debug_selector(|| "workspace-settings".into())
@@ -9720,30 +10022,38 @@ impl Workspace {
                         .child(if jcode_desktop_i18n::is_zh() { "外观（Glass）" } else { "Appearance (Glass)" }),
                 )
                 .child(self.render_wallpaper_section(cx))
+                .child(self.render_caret_motion_section(cx))
             })
             .child(
                 div()
+                    .id("settings-updates-about")
+                    .debug_selector(|| "settings-updates-about".into())
                     .mt_2()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_2()
-                    .py_2()
-                    .rounded_sm()
+                    .px_3()
+                    .py_3()
+                    .rounded_xl()
                     .bg(Theme::global().PANEL_BG)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
                         div()
-                            .id("settings-about-jcode")
-                            .debug_selector(|| "settings-about-jcode".into())
+                            .text_size(crate::ui_scale::px(12.0))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(crate::tr("Software updates & about")),
+                    )
+                    .child(
+                        div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(if jcode_desktop_i18n::is_zh() {
-                                "关于 oiio"
-                            } else {
-                                "About oiio"
-                            })
+                            .child(
+                                div()
+                                    .id("settings-about-jcode")
+                                    .debug_selector(|| "settings-about-jcode".into())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("OiiO"),
+                            )
                             .child(
                                 div()
                                     .text_size(crate::ui_scale::px(10.0))
@@ -9753,28 +10063,124 @@ impl Workspace {
                     )
                     .child(
                         div()
-                            .id("settings-open-changelog")
-                            .debug_selector(|| "settings-open-changelog".into())
-                            .flex_none()
-                            .px_2()
-                            .py_1()
-                            .rounded_full()
-                            .cursor_pointer()
-                            .bg(Theme::global().TOOL_BG)
-                            .text_color(Theme::global().ACCENT)
-                            .hover(|el| el.bg(Theme::global().PANEL_BG))
-                            .on_mouse_down(
-                                gpui::MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.open_changelog(&OpenChangelog, window, cx);
-                                }),
+                            .text_size(crate::ui_scale::px(11.0))
+                            .text_color(Theme::global().TEXT_DIM)
+                            .child(crate::tr(
+                                "Powered by Jcode core · Minimal, lightweight, fast",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("settings-update-status")
+                            .debug_selector(|| "settings-update-status".into())
+                            .text_size(crate::ui_scale::px(11.0))
+                            .text_color(settings_status_color)
+                            .child(settings_status_text),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("settings-check-updates")
+                                    .debug_selector(|| "settings-check-updates".into())
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(Theme::global().TOOL_BG)
+                                    .text_color(if settings_busy {
+                                        Theme::global().TEXT_DIM
+                                    } else {
+                                        Theme::global().TEXT
+                                    })
+                                    .hover(|el| el.bg(Theme::global().PANEL_BG))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if crate::updates::current().is_busy()
+                                                || crate::updates::release_status()
+                                                    == crate::updates::ReleaseStatus::Checking
+                                            {
+                                                return;
+                                            }
+                                            crate::updates::note_user_check();
+                                            crate::updates::check_release_now();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(crate::tr("Check for updates")),
                             )
-                            .child(if jcode_desktop_i18n::is_zh() {
-                                "更新日志"
-                            } else {
-                                "Changelog"
-                            }),
+                            .when(
+                                settings_ready
+                                    || settings_failed
+                                    || (settings_newer && !settings_source),
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .id("settings-apply-update")
+                                            .debug_selector(|| "settings-apply-update".into())
+                                            .flex_none()
+                                            .px_3()
+                                            .py_1()
+                                            .rounded_full()
+                                            .cursor_pointer()
+                                            .bg(Theme::global().ACCENT)
+                                            .text_color(Theme::global().BG)
+                                            .hover(|el| {
+                                                el.bg(Theme::global().ACCENT.opacity(0.85))
+                                            })
+                                            .on_mouse_down(
+                                                gpui::MouseButton::Left,
+                                                cx.listener(|_, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if matches!(
+                                                        crate::updates::current(),
+                                                        crate::updates::UpdateState::ReadyToRestart {
+                                                            ..
+                                                        }
+                                                    ) {
+                                                        crate::updates::install_now();
+                                                    } else {
+                                                        Self::check_and_apply_update();
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if settings_ready {
+                                                crate::tr("Restart to apply update")
+                                            } else {
+                                                crate::tr("Update now")
+                                            }),
+                                    )
+                                },
+                            )
+                            .child(
+                                div()
+                                    .id("settings-open-changelog")
+                                    .debug_selector(|| "settings-open-changelog".into())
+                                    .flex_none()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_full()
+                                    .cursor_pointer()
+                                    .bg(Theme::global().TOOL_BG)
+                                    .text_color(Theme::global().ACCENT)
+                                    .hover(|el| el.bg(Theme::global().PANEL_BG))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_changelog(&OpenChangelog, window, cx);
+                                        }),
+                                    )
+                                    .child(crate::tr("Changelog")),
+                            ),
                     ),
             )
             .into_any_element()
@@ -10689,10 +11095,31 @@ impl Render for Workspace {
             .filter(|slot| !slot.closing)
             .map(|slot| slot.panel.entity_id())
             .collect();
+        // Background tabs may not render this frame, so read every open
+        // panel's busy state here; the sync is authoritative for this window
+        // and clears promptly when the last run in this window finishes.
+        let busy_panels: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.closing && slot.panel.read(cx).is_busy())
+            .map(|slot| slot.panel.entity_id())
+            .collect();
+        // Daemon activity counts for this window only when a session this
+        // window has open is running; another window's runs must not light
+        // this window's taskbar button.
+        let daemon_busy_for_window = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.closing)
+            .any(|slot| {
+                self.daemon_running
+                    .contains_key(&slot.panel.read(cx).session_id)
+            });
         crate::taskbar::sync_workspace(
             window,
-            !self.daemon_running.is_empty(),
+            daemon_busy_for_window,
             &open_panels,
+            &busy_panels,
         );
         if self.show_sidebar || self.sidebar_hover_open {
             self.refresh_sidebar_panel_metadata(cx);

@@ -9,6 +9,10 @@ import tarfile
 import zipfile
 
 UNIX_BINARIES = {"jcode-desktop", "jcode", "jcode-harness-api-bridge"}
+# Windows (OiiO) package: must match jcode-desktop-updater's WINDOWS_FILES
+# and scripts/package-windows-cn.ps1 exactly (5 files). The optional
+# jcode-weixin-bridge.exe (installer-only companion) is tolerated here,
+# mirroring the updater's OPTIONAL_WINDOWS_FILES.
 WINDOWS_BINARIES = {"OiiO", "jcode", "jcode-harness-api-bridge"}
 EXPECTED_UNIX = UNIX_BINARIES | {"jcode.desktop", "jcode.png"}
 EXPECTED_WINDOWS = {name + ".exe" for name in WINDOWS_BINARIES} | {"OiiO.png", "OiiO.exe.manifest"}
