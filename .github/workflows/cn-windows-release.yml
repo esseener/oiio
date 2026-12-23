@@ -99,6 +99,30 @@ jobs:
           ref: ${{ steps.jcode_ref.outputs.ref }}
           path: jcode
 
+      # 本地开发布局是同级仓库（<parent>/jcode-desktop 与 <parent>/jcode），
+      # 各 crate 以 ../../../jcode/crates/* 的 path 依赖引用 jcode 引擎；
+      # CI 把引擎检出到工作区内 ./jcode 时，该相对路径会解析为工作区父目录下的
+      # 不存在路径（cn.26 run 51365493473 即因此在 cargo load manifest 时失败）。
+      # 在工作区父目录建一个指向 ./jcode 的 junction，使 CI 布局与本地同级布局等价，
+      # 无需改动任何 Cargo.toml 的相对路径，引擎编译/溯源仍走真实检出目录 ./jcode。
+      - name: Link pinned jcode as sibling (junction for ../../../jcode paths)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = (Resolve-Path './jcode').Path
+          $link = [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path '..\jcode'))
+          if (Test-Path -LiteralPath $link) {
+            $item = Get-Item -LiteralPath $link -Force
+            if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+              throw "同级路径 $link 已存在且不是 junction，拒绝覆盖：$link"
+            }
+            Remove-Item -LiteralPath $link -Force
+          }
+          New-Item -ItemType Junction -Path $link -Target $target | Out-Null
+          $probe = Join-Path $link 'crates/jcode-applet-types/Cargo.toml'
+          if (-not (Test-Path -LiteralPath $probe)) { throw "junction 未生效，缺少：$probe" }
+          Write-Host "jcode sibling junction: $link -> $target"
+
       - name: Record build provenance (oiio + jcode SHAs)
         id: provenance
         shell: pwsh
