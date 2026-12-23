@@ -97,7 +97,11 @@ mod tests {
     #[test]
     fn missing_companion_falls_back_to_the_program_name() {
         let name = "jcode-companion-that-does-not-exist";
-        assert_eq!(companion_executable(name), PathBuf::from(name));
+        #[cfg(windows)]
+        let expected = format!("{name}.exe");
+        #[cfg(not(windows))]
+        let expected = name.to_owned();
+        assert_eq!(companion_executable(name), PathBuf::from(expected));
     }
 
     #[cfg(unix)]

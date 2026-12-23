@@ -2,10 +2,12 @@
 //! The actual compact and expanded views are shared with Jcode Mobile.
 use super::*;
 use jcode_gpui_components::pinned_todo::{Decorations, PinnedTodo, Task as CardTask};
-use jcode_sdk::todo::canonical_todo_status;
+use jcode_sdk::todo::{
+    canonical_todo_status, todo_status_is_cancelled, todo_status_is_completed,
+};
 
 struct DesktopText<'a> {
-    items: &'a [TodoCardItem],
+    items: &'a [&'a TodoCardItem],
     selection: &'a Entity<TextSelection>,
     window: &'a Window,
     cx: &'a App,
@@ -36,6 +38,32 @@ impl Decorations for DesktopText<'_> {
     }
 }
 
+/// An active pinned item: not completed and not cancelled. Alias spellings
+/// (`done`, `canceled`, ...) are covered by the SDK canonicalizer.
+pub(super) fn is_active_todo(item: &TodoCardItem) -> bool {
+    !todo_status_is_completed(&item.status) && !todo_status_is_cancelled(&item.status)
+}
+
+pub(super) fn has_active_todos(todos: &[TodoCardItem]) -> bool {
+    todos.iter().any(is_active_todo)
+}
+
+/// Whole-plan `(done, total)` for the pinned progress bar: `done` counts
+/// completed items, `total` counts every non-cancelled item. The visible
+/// card list stays active-only, but progress must be computed from the full
+/// list or finishing work would drive the bar backwards.
+pub(super) fn pinned_progress(todos: &[TodoCardItem]) -> (usize, usize) {
+    let done = todos
+        .iter()
+        .filter(|item| todo_status_is_completed(&item.status))
+        .count();
+    let total = todos
+        .iter()
+        .filter(|item| !todo_status_is_cancelled(&item.status))
+        .count();
+    (done, total)
+}
+
 impl Panel {
     pub(super) fn render_pinned_todo(
         &self,
@@ -45,8 +73,15 @@ impl Panel {
     ) -> gpui::Div {
         let theme = Theme::global();
         let paper = theme.prompt_background(0);
-        let tasks: Vec<_> = payload
+        // The pinned bar tracks active work only: completed/cancelled items
+        // stay in the transcript todo cards, but must not keep a grey
+        // finished bar pinned above the composer.
+        let active_items: Vec<&TodoCardItem> = payload
             .todos
+            .iter()
+            .filter(|item| is_active_todo(item))
+            .collect();
+        let tasks: Vec<_> = active_items
             .iter()
             .map(|item| CardTask {
                 text: &item.content,
@@ -74,12 +109,15 @@ impl Panel {
             dark: gpui::Hsla::from(paper).l < 0.5,
             font_size: crate::ui_scale::px,
         }
-        .render(&DesktopText {
-            items: &payload.todos,
-            selection: &self.transcript_selection,
-            window,
-            cx,
-        });
+        .render_with_progress(
+            &DesktopText {
+                items: &active_items,
+                selection: &self.transcript_selection,
+                window,
+                cx,
+            },
+            Some(pinned_progress(&payload.todos)),
+        );
         if expanded
             && let Some(goal) = jcode_desktop_harness::todo_summary::aggregate(&payload.goals)
         {
@@ -163,11 +201,12 @@ mod tests {
         assert!(intent.bottom() <= progress.top());
         assert!(vcx.debug_bounds("pinned-todo-blocker").is_some());
         // Sign-in takes priority over the active task in the collapsed summary.
+        // Completed items are filtered out, so auth is active index 1.
         assert!(
-            vcx.debug_bounds("selectable-text-pinned-todo-summary-2")
+            vcx.debug_bounds("selectable-text-pinned-todo-summary-1")
                 .is_some()
         );
-        assert!(vcx.debug_bounds("selectable-text-pinned-todo-summary-1").is_none());
+        assert!(vcx.debug_bounds("selectable-text-pinned-todo-summary-0").is_none());
         assert!(
             vcx.debug_bounds("selectable-text-pinned-todo-task-0-0")
                 .is_none()
@@ -176,10 +215,10 @@ mod tests {
         vcx.run_until_parked();
         assert!(panel.read_with(vcx, |panel, _| panel.todos_expanded));
         assert_eq!(vcx.debug_bounds("pinned-todo-intention"), Some(intent));
-        assert!(vcx.debug_bounds("selectable-text-pinned-todo-summary-2").is_none());
-        assert!(vcx.debug_bounds("selectable-text-pinned-todo-task-1-0").is_some());
+        assert!(vcx.debug_bounds("selectable-text-pinned-todo-summary-1").is_none());
+        assert!(vcx.debug_bounds("selectable-text-pinned-todo-task-0-0").is_some());
         assert_eq!(vcx.debug_bounds("pinned-todo-progress"), Some(progress));
-        assert!(vcx.debug_bounds("pinned-todo-phase-1").is_some());
+        assert!(vcx.debug_bounds("pinned-todo-phase-1").is_none());
         assert!(vcx.debug_bounds("pinned-todo-phase-2").is_some());
         assert!(vcx.debug_bounds("pinned-todo-phase-3").is_some());
         let expanded = vcx.debug_bounds("pinned-todo-card").unwrap();
@@ -189,5 +228,44 @@ mod tests {
         vcx.run_until_parked();
         assert_eq!(vcx.debug_bounds("pinned-todo-card"), Some(compact));
         assert!(vcx.debug_bounds("pinned-todo-phase-1").is_none());
+    }
+
+    fn card(status: &str) -> TodoCardItem {
+        serde_json::from_value(serde_json::json!({"content": "task", "status": status})).unwrap()
+    }
+
+    #[test]
+    fn active_filter_excludes_completed_and_cancelled() {
+        for status in ["completed", "complete", "done", "finished", "cancelled", "canceled"] {
+            assert!(!is_active_todo(&card(status)), "{status} must be inactive");
+        }
+        for status in ["pending", "in_progress", "in progress"] {
+            assert!(is_active_todo(&card(status)), "{status} must stay active");
+        }
+        assert!(!has_active_todos(&[]));
+        assert!(!has_active_todos(&[card("completed"), card("cancelled")]));
+        assert!(has_active_todos(&[card("completed"), card("pending")]));
+    }
+
+    #[test]
+    fn pinned_progress_uses_full_plan_denominator() {
+        // 3 completed + 1 in_progress + 1 pending + 1 cancelled: only the
+        // 2 active items stay visible, but progress is (3, 5) of the plan.
+        let todos = [
+            card("completed"),
+            card("completed"),
+            card("done"),
+            card("in_progress"),
+            card("pending"),
+            card("canceled"),
+        ];
+        assert_eq!(pinned_progress(&todos), (3, 5));
+        assert_eq!(todos.iter().filter(|item| is_active_todo(item)).count(), 2);
+        // All finished: bar hides with the active filter even though the
+        // plan itself is complete.
+        let finished = [card("completed"), card("cancelled")];
+        assert_eq!(pinned_progress(&finished), (1, 1));
+        assert!(!has_active_todos(&finished));
+        assert_eq!(pinned_progress(&[]), (0, 0));
     }
 }

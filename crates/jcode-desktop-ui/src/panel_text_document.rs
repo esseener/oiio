@@ -144,6 +144,10 @@ fn fingerprint(item: &Item, prompt_expanded: bool, tool_expanded: bool) -> u64 {
             notice.retry.hash(&mut state);
         }
         Item::CacheMiss(notice) => notice.text().hash(&mut state),
+        Item::Notice { text, warning } => {
+            text.hash(&mut state);
+            warning.hash(&mut state);
+        }
         Item::Image(_) | Item::ResponseStats(_) | Item::Todos(_) => {}
         Item::Applet(instance) => instance.hash(&mut state),
     }
@@ -207,6 +211,9 @@ pub(super) fn segments_with_display(
             return markdown::selection_segments(visible, index, false, true);
         }
         Item::Assistant(text) => return markdown::selection_segments(text, index, false, false),
+        Item::Notice { text, .. } => {
+            push(format!("{index}-followup-notice"), text.clone());
+        }
         Item::Reasoning(text) => return markdown::selection_segments(text, index, true, false),
         Item::Tool {
             call_id,

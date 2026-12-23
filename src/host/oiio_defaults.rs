@@ -45,25 +45,43 @@ fn jcode_dir() -> Option<PathBuf> {
     jcode_desktop_model::platform_dirs::jcode_home()
 }
 
-fn env_non_empty(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+/// The `JCODE_HOME` value to export, if any. An explicit `JCODE_HOME` is
+/// never overwritten; an explicit `OIIO_HOME` is bridged into `JCODE_HOME`
+/// (the kernel only reads `JCODE_HOME`); otherwise the resolved home
+/// (normally `~/.oiio`, after first-run migration) is exported. Every
+/// `jcode.exe` and `jcode-harness-api-bridge.exe` spawned from here
+/// inherits the result.
+fn jcode_home_value_to_export(
+    oiio_home: Option<std::ffi::OsString>,
+    jcode_home: Option<std::ffi::OsString>,
+    resolved: Option<PathBuf>,
+) -> Option<std::ffi::OsString> {
+    fn non_empty<'a>(
+        value: &'a Option<std::ffi::OsString>,
+    ) -> Option<&'a std::ffi::OsString> {
+        value.as_ref().filter(|value| !value.is_empty())
+    }
+    if non_empty(&jcode_home).is_some() {
+        return None;
+    }
+    if let Some(oiio) = non_empty(&oiio_home) {
+        return Some(oiio.clone());
+    }
+    resolved.map(|path| path.into_os_string())
 }
 
-/// Point the kernel at the OiiO home without touching the kernel repo:
-/// when neither `OIIO_HOME` nor `JCODE_HOME` was explicitly provided, export
-/// the resolved home (normally `~/.oiio`, after first-run migration) as
-/// `JCODE_HOME` in this process, so every `jcode.exe` and
-/// `jcode-harness-api-bridge.exe` spawned from here inherits it.
-/// Explicit values (tests, CLI isolation) are never overwritten.
 fn export_jcode_home_env() {
-    if env_non_empty("OIIO_HOME") || env_non_empty("JCODE_HOME") {
+    let Some(value) = jcode_home_value_to_export(
+        std::env::var_os("OIIO_HOME"),
+        std::env::var_os("JCODE_HOME"),
+        jcode_dir(),
+    ) else {
         return;
-    }
-    let Some(home) = jcode_dir() else { return };
+    };
     // Called once from `ensure()` on the host main thread before any
     // runtime/UI thread is spawned, so no other thread can be reading the
     // environment concurrently yet.
-    unsafe { std::env::set_var("JCODE_HOME", &home) };
+    unsafe { std::env::set_var("JCODE_HOME", &value) };
 }
 
 /// Called once on primary host startup before any runtime is launched.
@@ -196,4 +214,64 @@ fn find_table_header(content: &str, name: &str) -> Option<usize> {
         offset += line.len();
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn os(value: &str) -> Option<std::ffi::OsString> {
+        Some(std::ffi::OsString::from(value))
+    }
+
+    #[test]
+    fn judge_default_effort_is_xhigh_and_reviewer_unchanged() {
+        // The judge runs on a Gemini route (`magpie:agy-cli/gemini-4-neon` in
+        // user config), whose capability ladder tops out at `xhigh`; offering
+        // `max` there would send an effort the provider rejects. The reviewer
+        // seed binds no model at all (roles inherit the main/session model;
+        // the DeepSeek autoreview route's `max` default lives in kernel
+        // config, not this seed), so its neutral `high` default stays
+        // model-agnostic and correct.
+        fn role_effort(block: &str, role: &str) -> Option<String> {
+            let header = format!("[agents.orchestration.roles.{role}]\n");
+            let start = block.find(&header)? + header.len();
+            let section = &block[start..];
+            let section = section.split("\n[").next().unwrap_or(section);
+            section.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("effort = \"")
+                    .and_then(|rest| rest.strip_suffix('"'))
+                    .map(str::to_string)
+            })
+        }
+        assert_eq!(role_effort(DEFAULT_ROLE_BLOCK, "judge").as_deref(), Some("xhigh"));
+        assert_eq!(role_effort(DEFAULT_ROLE_BLOCK, "reviewer").as_deref(), Some("high"));
+        // No seeded role binds a model, reviewer included: there is no
+        // DeepSeek binding to align to `max` here.
+        assert!(!DEFAULT_ROLE_BLOCK.contains("\nmodel ="));
+    }
+
+    #[test]
+    fn oiio_home_is_bridged_into_jcode_home() {
+        let resolved = Some(PathBuf::from("/h/.oiio"));
+        // Neither explicit: export the resolved home.
+        assert_eq!(
+            jcode_home_value_to_export(None, None, resolved.clone()),
+            Some(PathBuf::from("/h/.oiio").into_os_string())
+        );
+        // OIIO_HOME only: bridge it (the kernel reads JCODE_HOME).
+        assert_eq!(
+            jcode_home_value_to_export(os("/x"), None, resolved.clone()),
+            Some(std::ffi::OsString::from("/x"))
+        );
+        // Empty OIIO_HOME counts as unset.
+        assert_eq!(
+            jcode_home_value_to_export(os(""), None, resolved.clone()),
+            Some(PathBuf::from("/h/.oiio").into_os_string())
+        );
+        // Explicit JCODE_HOME always wins and is never overwritten.
+        assert_eq!(jcode_home_value_to_export(os("/x"), os("/y"), resolved.clone()), None);
+        assert_eq!(jcode_home_value_to_export(None, os("/y"), resolved), None);
+    }
 }

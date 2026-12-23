@@ -2,8 +2,11 @@ name: CN Windows Release
 
 # 中文轻量发行版 Windows 自动发版：
 #   - 推送 desktop-v* 标签自动触发；
-#   - 也可在 Actions 页面手动 workflow_dispatch（可指定 version / jcode_ref）。
-# 产物：绿色 zip、SHA256SUMS-windows、latest.json、中文安装向导 -cn-setup.exe。
+#   - 也可在 Actions 页面手动 workflow_dispatch（必须指定 version，可选指定 jcode_ref）；
+#   - jcode 引擎只从 esseener/jcode 的锁定 ref 检出，检出失败即失败，绝不回退到其他仓库或分支；
+#   - 发版前必须通过 i18n 词典检查与发布包校验器单测两道门禁；
+#   - 发布说明与 build-provenance.json 会记录 oiio 与 jcode 两个仓库的提交 SHA。
+# 产物：绿色 zip、SHA256SUMS-windows、latest.json、build-provenance.json、中文安装向导 -cn-setup.exe。
 # 发布后同步更新 desktop-latest Release 的 latest.json，供内置 jcode-desktop-updater 原地更新。
 
 on:
@@ -13,13 +16,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: '发行版本号（如 0.8.2，不含 desktop-v 前缀；留空则从标签或 Cargo.toml 读取）'
+        description: '发行版本号（如 0.8.3-cn.25，不含 desktop-v 前缀；标签触发时从 desktop-v* 标签读取，手动触发必须填写，禁止回退到 Cargo.toml）'
         required: false
         default: ''
       jcode_ref:
-        description: 'jcode 引擎仓库 ref（默认 cn-main，含零遥测补丁；可指定分支/标签/提交）'
+        description: 'jcode 引擎仓库 ref（留空则使用顶部 OIIO_PINNED_JCODE_REF；最终应为 esseener/jcode 的完整 40 位提交 SHA）'
         required: false
-        default: 'cn-main'
+        default: ''
 
 permissions:
   contents: write
@@ -30,6 +33,8 @@ concurrency:
 
 env:
   CARGO_BUILD_RUSTC_WRAPPER: ''
+  # Phase 2 只需把这一行改成 esseener/jcode 已推送的完整 40 位提交 SHA，即完成不可变锁定。
+  OIIO_PINNED_JCODE_REF: '7e30b1895a2857a3287b74676a739f1961768efe'
 
 jobs:
   windows-release:
@@ -38,19 +43,17 @@ jobs:
       - name: Checkout jcode-desktop
         uses: actions/checkout@v4
 
-      - name: Determine release version
+      - name: Determine release version (禁止回退 Cargo.toml)
         id: version
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $version = "${{ inputs.version }}"
+          $version = "${{ inputs.version }}".Trim()
           if (-not $version -and "${{ github.ref_type }}" -eq 'tag') {
             $version = "${{ github.ref_name }}" -replace '^desktop-v', ''
           }
           if (-not $version) {
-            $text = Get-Content Cargo.toml -Raw -Encoding UTF8
-            $match = [regex]::Match($text, '(?m)^\s*version\s*=\s*"([^"]+)"')
-            if ($match.Success) { $version = $match.Groups[1].Value }
+            throw '未提供发行版本号：标签触发必须使用 desktop-v<version> 标签，手动触发必须填写 version 输入。禁止回退 Cargo.toml（可能静默使用过时版本号）。'
           }
           $version = $version -replace '^desktop-v', '' -replace '^v', ''
           if ($version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
@@ -59,57 +62,77 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: $version"
 
-      - name: Checkout jcode engine (esseener/jcode, requested ref)
-        id: engine_esseener_ref
-        continue-on-error: true
+      - name: Resolve pinned jcode ref
+        id: jcode_ref
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ref = "${{ inputs.jcode_ref }}".Trim()
+          $source = 'workflow_dispatch input jcode_ref'
+          if (-not $ref) {
+            $ref = "$env:OIIO_PINNED_JCODE_REF".Trim()
+            $source = 'env OIIO_PINNED_JCODE_REF'
+          }
+          if (-not $ref) {
+            throw 'jcode ref 为空：请填写 workflow_dispatch 输入 jcode_ref，或设置顶部 env OIIO_PINNED_JCODE_REF。'
+          }
+          if ($ref -notmatch '^[0-9a-f]{40}$') {
+            throw "jcode ref 必须为完整 40 位小写 SHA（来源：$source；当前：$ref）。分支名或短 SHA 会随上游漂移，禁止用于发布构建；请填写完整 SHA 或更新顶部 OIIO_PINNED_JCODE_REF。"
+          }
+          if ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $pinnedRef = "$env:OIIO_PINNED_JCODE_REF".Trim()
+            if ($ref -ne $pinnedRef) {
+              throw "push 标签触发必须锁定顶部 OIIO_PINNED_JCODE_REF（pinned=$pinnedRef；当前=$ref）。"
+            }
+          }
+          $pinned = $true
+          "ref=$ref" >> $env:GITHUB_OUTPUT
+          "source=$source" >> $env:GITHUB_OUTPUT
+          "pinned=$($pinned.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "jcode ref: $ref (source: $source, pinned_sha: $pinned)"
+
+      # 只检出 esseener/jcode 的锁定 ref；无容错续跑、无任何备用仓库/分支，失败即整单失败。
+      - name: Checkout jcode engine (esseener/jcode, pinned ref only)
         uses: actions/checkout@v4
         with:
           repository: esseener/jcode
-          ref: ${{ inputs.jcode_ref || 'cn-main' }}
+          ref: ${{ steps.jcode_ref.outputs.ref }}
           path: jcode
 
-      - name: Clean partial engine checkout (esseener/jcode, requested ref)
-        if: steps.engine_esseener_ref.outcome == 'failure'
+      - name: Record build provenance (oiio + jcode SHAs)
+        id: provenance
         shell: pwsh
-        run: Remove-Item -Recurse -Force jcode -ErrorAction SilentlyContinue
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $oiioSha = "$env:GITHUB_SHA"
+          $jcodeSha = (git -C jcode rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $jcodeSha -notmatch '^[0-9a-f]{40}$') { throw "无法解析 jcode 精确提交 SHA：$jcodeSha" }
+          $requestedRef = "${{ steps.jcode_ref.outputs.ref }}"
+          if ($jcodeSha -ne $requestedRef) {
+            throw "jcode 检出提交与锁定 SHA 不一致：requested=$requestedRef actual=$jcodeSha"
+          }
+          $remote = (git -C jcode remote get-url origin).Trim()
+          if ($remote -notmatch 'esseener/jcode') { throw "jcode 检出源不是 esseener/jcode：$remote" }
+          "oiio_sha=$oiioSha" >> $env:GITHUB_OUTPUT
+          "jcode_sha=$jcodeSha" >> $env:GITHUB_OUTPUT
+          Write-Host "oiio commit: $oiioSha"
+          Write-Host "jcode commit: $jcodeSha (requested ref: $requestedRef, source: ${{ steps.jcode_ref.outputs.source }}, pinned_sha: ${{ steps.jcode_ref.outputs.pinned }})"
 
-      - name: Checkout jcode engine (esseener/jcode, fallback master)
-        id: engine_esseener_master
-        if: steps.engine_esseener_ref.outcome == 'failure'
-        continue-on-error: true
-        uses: actions/checkout@v4
-        with:
-          repository: esseener/jcode
-          ref: master
-          path: jcode
-
-      - name: Clean partial engine checkout (esseener/jcode, fallback master)
-        if: steps.engine_esseener_ref.outcome == 'failure' && steps.engine_esseener_master.outcome == 'failure'
+      - name: Gate - i18n dictionary check
         shell: pwsh
-        run: Remove-Item -Recurse -Force jcode -ErrorAction SilentlyContinue
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          python scripts/cn-check-i18n.py
+          if ($LASTEXITCODE -ne 0) { throw "i18n 词典检查失败（退出码 $LASTEXITCODE）" }
 
-      - name: Checkout jcode engine (fallback upstream 1jehuang/jcode, requested ref)
-        id: engine_upstream_ref
-        if: steps.engine_esseener_ref.outcome == 'failure' && steps.engine_esseener_master.outcome == 'failure'
-        continue-on-error: true
-        uses: actions/checkout@v4
-        with:
-          repository: 1jehuang/jcode
-          ref: ${{ inputs.jcode_ref || 'cn-main' }}
-          path: jcode
-
-      - name: Clean partial engine checkout (1jehuang/jcode, requested ref)
-        if: steps.engine_esseener_ref.outcome == 'failure' && steps.engine_esseener_master.outcome == 'failure' && steps.engine_upstream_ref.outcome == 'failure'
+      - name: Gate - release package verifier tests
         shell: pwsh
-        run: Remove-Item -Recurse -Force jcode -ErrorAction SilentlyContinue
-
-      - name: Checkout jcode engine (fallback upstream 1jehuang/jcode, master)
-        if: steps.engine_esseener_ref.outcome == 'failure' && steps.engine_esseener_master.outcome == 'failure' && steps.engine_upstream_ref.outcome == 'failure'
-        uses: actions/checkout@v4
-        with:
-          repository: 1jehuang/jcode
-          ref: master
-          path: jcode
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+          python -m unittest tests/test_verify_release_package.py -v
+          if ($LASTEXITCODE -ne 0) { throw "发布包校验器单测失败（退出码 $LASTEXITCODE）" }
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -140,17 +163,12 @@ jobs:
           $lang = Join-Path (Split-Path -Parent $iscc) 'Languages\ChineseSimplified.isl'
           Write-Host "ChineseSimplified.isl 存在：$(Test-Path -LiteralPath $lang)"
 
-      - name: Check i18n dictionary
-        shell: pwsh
-        run: |
-          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-          python scripts/cn-check-i18n.py
-          if ($LASTEXITCODE -ne 0) { throw "i18n 词典检查失败（退出码 $LASTEXITCODE）" }
-
       - name: Build Windows packages (zip + installer)
         shell: pwsh
         env:
           CARGO_BUILD_RUSTC_WRAPPER: ''
+          OIIO_JCODE_COMMIT: ${{ steps.provenance.outputs.jcode_sha }}
+          OIIO_COMMIT: ${{ steps.provenance.outputs.oiio_sha }}
         run: |
           $ErrorActionPreference = 'Stop'
           pwsh -NoProfile -File ./scripts/package-windows-cn.ps1 `
@@ -172,6 +190,7 @@ jobs:
             dist/windows-cn/oiio-${{ steps.version.outputs.version }}-windows-x86_64-cn-setup.exe
             dist/windows-cn/SHA256SUMS-windows
             dist/windows-cn/latest.json
+            dist/windows-cn/build-provenance.json
           if-no-files-found: error
 
       - name: Publish GitHub Release (desktop-v<version>)
@@ -180,6 +199,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.version.outputs.version }}
+          OIIO_SHA: ${{ steps.provenance.outputs.oiio_sha }}
+          JCODE_SHA: ${{ steps.provenance.outputs.jcode_sha }}
+          JCODE_REQUESTED_REF: ${{ steps.jcode_ref.outputs.ref }}
         run: |
           $ErrorActionPreference = 'Continue'
           $tag = "desktop-v$env:VERSION"
@@ -187,7 +209,8 @@ jobs:
             "dist/windows-cn/oiio-$env:VERSION-windows-x86_64.zip",
             "dist/windows-cn/oiio-$env:VERSION-windows-x86_64-cn-setup.exe",
             "dist/windows-cn/SHA256SUMS-windows",
-            "dist/windows-cn/latest.json"
+            "dist/windows-cn/latest.json",
+            "dist/windows-cn/build-provenance.json"
           )
           $title = "OiiO 桌面端（中文版）$env:VERSION"
           gh release view $tag --json tagName *> $null
@@ -203,6 +226,27 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "上传 Release 资产失败：$tag" }
           }
           Write-Host "已发布 Release：$tag"
+          # 把两个仓库的精确 SHA 追加到发布说明（幂等：重复运行时先剥离旧的溯源小节再重写）。
+          $existingBody = gh release view $tag --json body --jq .body
+          if ($LASTEXITCODE -ne 0) { throw "读取 Release 说明失败：$tag" }
+          if (-not $existingBody) { $existingBody = '' }
+          $marker = '<!-- oiio-build-provenance -->'
+          if ($existingBody -match [regex]::Escape($marker)) {
+            $existingBody = ($existingBody -split [regex]::Escape($marker))[0].TrimEnd()
+          }
+          $provenanceNotes = @(
+            $marker,
+            '',
+            '## 构建溯源（build provenance）',
+            '',
+            "- OiiO（本仓库）提交：``$env:OIIO_SHA``",
+            "- jcode 引擎（esseener/jcode）提交：``$env:JCODE_SHA``（检出 ref：``$env:JCODE_REQUESTED_REF``）",
+            "- 机器可读溯源：见本 Release 资产 ``build-provenance.json``（含 jcode.exe --version 输出与来源模式）。"
+          ) -join "`n"
+          $notesPath = Join-Path $env:RUNNER_TEMP 'oiio-release-notes.md'
+          [System.IO.File]::WriteAllText($notesPath, ($existingBody.TrimEnd() + "`n`n" + $provenanceNotes + "`n"))
+          gh release edit $tag --notes-file $notesPath
+          if ($LASTEXITCODE -ne 0) { throw "把构建溯源写入 Release 说明失败：$tag" }
 
       - name: Publish desktop-latest metadata (latest.json)
         shell: pwsh

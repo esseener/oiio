@@ -42,6 +42,13 @@ pub(crate) fn ladder_for_route(
         .map(str::trim)
         .filter(|provider| !provider.is_empty())
         .or(prefix);
+    // Known model families decide first (with family caps), even on custom
+    // routes: a `[providers.magpie]` profile declaring reasoning support
+    // must not swallow a Gemini route's `xhigh` into the DeepSeek ladder.
+    let inferred = family_first_ladder(provider, bare, false);
+    if !inferred.is_empty() {
+        return inferred;
+    }
     if !cfg!(test) {
         let providers = &jcode_base::config::config().providers;
         if let Some(ladder) = named_provider_ladder(providers, provider, api_method, prefix, bare)
@@ -49,7 +56,64 @@ pub(crate) fn ladder_for_route(
             return ladder;
         }
     }
-    jcode_provider_core::inferred_reasoning_efforts(provider, Some(bare))
+    inferred
+}
+
+/// Family-first ladder resolution (pure; no host config read): a known
+/// model family's inferred ladder decides, with family caps applied
+/// (Gemini routes top out at `xhigh` without `max`; DeepSeek routes top
+/// out at `max` without `xhigh`). Only when the family is unknown (empty
+/// inferred ladder) does a custom provider profile declaring reasoning
+/// support contribute the DeepSeek ladder.
+pub(crate) fn family_first_ladder(
+    provider: Option<&str>,
+    bare_model: &str,
+    custom_provider_supports_reasoning: bool,
+) -> Vec<&'static str> {
+    let inferred = jcode_provider_core::inferred_reasoning_efforts(provider, Some(bare_model));
+    // A custom route prefix (`magpie:agy-cli/gemini-4-neon`) can make the
+    // provider-scoped inference miss the family; retry on the model-name
+    // leaf alone before giving up on the family.
+    let leaf = bare_model.rsplit('/').next().unwrap_or(bare_model);
+    let inferred = if inferred.is_empty() {
+        jcode_provider_core::inferred_reasoning_efforts(None, Some(leaf))
+    } else {
+        inferred
+    };
+    // Gemini routes are only inferred under the `antigravity` provider
+    // (`agy-cli/gemini-4-neon`); probe that branch for Gemini-named leaves
+    // the custom-provider inference missed.
+    let inferred = if inferred.is_empty()
+        && bare_model.to_ascii_lowercase().contains("gemini")
+    {
+        // The antigravity branch splits a trailing effort suffix
+        // (`gemini-4-neon-low`); probe with `-low` so suffix-less route
+        // names still resolve to the family ladder.
+        let probe = format!("{leaf}-low");
+        jcode_provider_core::inferred_reasoning_efforts(Some("antigravity"), Some(&probe))
+    } else {
+        inferred
+    };
+    if !inferred.is_empty() {
+        return apply_family_caps(bare_model, inferred);
+    }
+    if custom_provider_supports_reasoning {
+        jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS.to_vec()
+    } else {
+        inferred
+    }
+}
+
+fn apply_family_caps(bare_model: &str, ladder: Vec<&'static str>) -> Vec<&'static str> {
+    let lower = bare_model.to_ascii_lowercase();
+    let mut ladder = ladder;
+    if lower.contains("gemini") {
+        ladder.retain(|level| *level != "max");
+    }
+    if lower.contains("deepseek") {
+        ladder.retain(|level| *level != "xhigh");
+    }
+    ladder
 }
 
 /// Resolve a `[providers.<id>]` profile by route identity and mirror the
@@ -372,6 +436,38 @@ mod tests {
             claude
         );
         assert!(ladder(Some("ollama"), Some("llama3")).is_empty());
+        // DeepSeek routes use the kernel ladder verbatim: `max` is the
+        // strongest rung and `xhigh`/`minimal` are not offered.
+        let deepseek = ladder(Some("deepseek"), Some("deepseek-v4-pro"));
+        assert_eq!(
+            deepseek,
+            jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS.to_vec()
+        );
+        assert!(deepseek.contains(&"max"), "{deepseek:?}");
+        assert!(!deepseek.contains(&"xhigh"), "{deepseek:?}");
+        assert!(!deepseek.contains(&"minimal"), "{deepseek:?}");
+    }
+
+    #[test]
+    fn custom_provider_support_never_overrides_known_family() {
+        // Real-runtime shape: the `magpie` custom route declares reasoning
+        // support, which must not swallow known families into the DeepSeek
+        // ladder (Gemini would lose `xhigh`).
+        let gemini = family_first_ladder(Some("magpie"), "agy-cli/gemini-4-neon", true);
+        assert!(gemini.contains(&"xhigh"), "{gemini:?}");
+        assert!(!gemini.contains(&"max"), "{gemini:?}");
+        let gemini_main = ladder(None, Some("magpie:agy-cli/gemini-4-neon"));
+        assert!(gemini_main.contains(&"xhigh"), "{gemini_main:?}");
+        assert!(!gemini_main.contains(&"max"), "{gemini_main:?}");
+        let deepseek = family_first_ladder(Some("magpie"), "opencode-go/deepseek-v4.1-flash", true);
+        assert!(deepseek.contains(&"max"), "{deepseek:?}");
+        assert!(!deepseek.contains(&"xhigh"), "{deepseek:?}");
+        // Unknown families still fall back to the custom support declaration.
+        assert_eq!(
+            family_first_ladder(Some("magpie"), "some-unknown-model", true),
+            jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS.to_vec()
+        );
+        assert!(family_first_ladder(Some("magpie"), "some-unknown-model", false).is_empty());
     }
 
     #[test]

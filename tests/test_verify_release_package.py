@@ -16,8 +16,19 @@ ROOT = pathlib.Path(__file__).parents[1]
 VERIFY = ROOT / "scripts/verify-release-package.py"
 PACKAGE_LINUX = ROOT / "scripts/package-linux.sh"
 BINARIES = ("jcode-desktop", "jcode", "jcode-harness-api-bridge")
+WINDOWS_BINARIES = ("OiiO", "jcode", "jcode-harness-api-bridge")
 LINUX_TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 WINDOWS_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
+
+
+def archive_root_name(target):
+    """The single top-level directory the verifier/updater expects."""
+    arch = target.split("-")[0]
+    if "windows" in target:
+        return f"oiio-1.2.3-windows-{arch}"
+    if "freebsd" in target:
+        return f"Jcode-1.2.3-freebsd-{arch}"
+    return f"Jcode-1.2.3-linux-{arch}"
 
 
 def binary_header(target):
@@ -39,23 +50,29 @@ class VerifyReleasePackageTests(unittest.TestCase):
     def run_verify(self, path, target):
         return subprocess.run([sys.executable, VERIFY, path, "--target", target], capture_output=True, text=True)
 
-    def archive(self, root, target, overrides=None, omit=None):
+    def archive(self, root, target, overrides=None, omit=None, root_name=None, extra_entries=None):
         windows = "windows" in target
-        suffix = ".exe" if windows else ""
-        payload = {name + suffix: binary_header(target) for name in BINARIES}
-        payload.update({"Jcode.png": b"", "jcode-desktop.exe.manifest": b""} if windows else {"jcode.desktop": b"", "jcode.png": b""})
+        root_name = root_name or archive_root_name(target)
+        if windows:
+            payload = {name + ".exe": binary_header(target) for name in WINDOWS_BINARIES}
+            payload.update({"OiiO.png": b"png", "OiiO.exe.manifest": b"manifest"})
+        else:
+            payload = {name: binary_header(target) for name in BINARIES}
+            payload.update({"jcode.desktop": b"desktop", "jcode.png": b"png"})
         payload.update(overrides or {})
         if omit:
             del payload[omit]
+        entries = [(f"{root_name}/{name}", data) for name, data in payload.items()]
+        entries.extend(extra_entries or [])
         path = pathlib.Path(root) / ("release.zip" if windows else "release.tar.gz")
         if windows:
             with zipfile.ZipFile(path, "w") as archive:
-                for name, data in payload.items():
-                    archive.writestr("Jcode/" + name, data)
+                for entry_name, data in entries:
+                    archive.writestr(entry_name, data)
         else:
             with tarfile.open(path, "w:gz") as archive:
-                for name, data in payload.items():
-                    info = tarfile.TarInfo("Jcode/" + name)
+                for entry_name, data in entries:
+                    info = tarfile.TarInfo(entry_name)
                     info.size = len(data)
                     archive.addfile(info, io.BytesIO(data))
         return path
@@ -69,7 +86,8 @@ class VerifyReleasePackageTests(unittest.TestCase):
     def test_every_binary_architecture_is_checked(self):
         for targets in (LINUX_TARGETS, WINDOWS_TARGETS):
             for target, wrong in (targets, targets[::-1]):
-                for binary in BINARIES:
+                binaries = WINDOWS_BINARIES if "windows" in target else BINARIES
+                for binary in binaries:
                     name = binary + (".exe" if "windows" in target else "")
                     with self.subTest(target=target, binary=name), tempfile.TemporaryDirectory() as root:
                         path = self.archive(root, target, {name: binary_header(wrong)})
@@ -123,8 +141,7 @@ class VerifyReleasePackageTests(unittest.TestCase):
         for target in LINUX_TARGETS + WINDOWS_TARGETS + ("x86_64-unknown-freebsd",):
             with self.subTest(target=target), tempfile.TemporaryDirectory() as root:
                 windows = "windows" in target
-                arch = target.split("-")[0]
-                name = f"Jcode-1.2.3-{'windows' if windows else ('freebsd' if 'freebsd' in target else 'linux')}-{arch}{'.zip' if windows else '.tar.gz'}"
+                name = archive_root_name(target) + (".zip" if windows else ".tar.gz")
                 path = self.archive(root, target).rename(pathlib.Path(root) / name)
                 result = subprocess.run([sys.executable, VERIFY, path], capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -136,10 +153,69 @@ class VerifyReleasePackageTests(unittest.TestCase):
     def test_duplicate_binary_fails(self):
         for target in (LINUX_TARGETS[0], WINDOWS_TARGETS[0]):
             name = "jcode.exe" if "windows" in target else "jcode"
+            duplicate_path = f"{archive_root_name(target)}/{name}"
             with self.subTest(target=target), tempfile.TemporaryDirectory() as root:
-                result = self.run_verify(self.archive(root, target, {"other/" + name: binary_header(target)}), target)
+                result = self.run_verify(self.archive(root, target, extra_entries=[(duplicate_path, binary_header(target))]), target)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("duplicate payload", result.stderr)
+
+    def test_unexpected_extra_files_fail(self):
+        cases = (
+            (WINDOWS_TARGETS[0], ("evil.dll", "jcode-desktop.exe", "Jcode.png")),
+            (LINUX_TARGETS[0], ("evil.txt", "OiiO.exe", "jcode-desktop.exe")),
+        )
+        for target, extras in cases:
+            for extra in extras:
+                with self.subTest(target=target, extra=extra), tempfile.TemporaryDirectory() as root:
+                    result = self.run_verify(self.archive(root, target, {extra: b"x"}), target)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("unexpected path", result.stderr)
+                    self.assertIn(extra, result.stderr)
+
+    def test_wrong_paths_fail(self):
+        for target in (LINUX_TARGETS[0], WINDOWS_TARGETS[0]):
+            windows = "windows" in target
+            root_name = archive_root_name(target)
+            binary_name = "jcode.exe" if windows else "jcode"
+            header = binary_header(target)
+            cases = {
+                "nested": [(f"{root_name}/sub/{binary_name}", header)],
+                "top_level": [(binary_name, header)],
+                "traversal": [(f"../{root_name}/{binary_name}", header)],
+                "absolute": [(f"/{root_name}/{binary_name}", header)],
+            }
+            for label, extra_entries in cases.items():
+                with self.subTest(target=target, path=label), tempfile.TemporaryDirectory() as root:
+                    result = self.run_verify(self.archive(root, target, extra_entries=extra_entries), target)
+                    self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("unexpected path", result.stderr)
+            with self.subTest(target=target, path="wrong_root"), tempfile.TemporaryDirectory() as root:
+                path = self.archive(root, target, root_name="WrongRoot-1.2.3")
+                renamed = pathlib.Path(root) / (root_name + (".zip" if windows else ".tar.gz"))
+                path.rename(renamed)
+                result = self.run_verify(renamed, target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("unexpected path", result.stderr)
+
+    def test_optional_weixin_bridge_is_checked(self):
+        target, wrong = WINDOWS_TARGETS[0], WINDOWS_TARGETS[1]
+        with tempfile.TemporaryDirectory() as root:
+            path = self.archive(root, target, {"jcode-weixin-bridge.exe": binary_header(target)})
+            result = self.run_verify(path, target)
+            self.assertEqual(result.returncode, 0, result.stderr)
+        with tempfile.TemporaryDirectory() as root:
+            path = self.archive(root, target, {"jcode-weixin-bridge.exe": binary_header(wrong)})
+            result = self.run_verify(path, target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("jcode-weixin-bridge.exe", result.stderr)
+            self.assertIn("architecture mismatch", result.stderr)
+
+    def test_empty_payload_fails(self):
+        for target, companion in ((WINDOWS_TARGETS[0], "OiiO.png"), (LINUX_TARGETS[0], "jcode.png")):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as root:
+                result = self.run_verify(self.archive(root, target, {companion: b""}), target)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("empty payload", result.stderr)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(c) for c in ("bash", "cargo", "dpkg-deb", "tar", "install", "sha256sum")), "Linux packaging tools required")

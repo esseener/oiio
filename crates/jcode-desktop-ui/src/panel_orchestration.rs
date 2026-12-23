@@ -1256,6 +1256,8 @@ impl Panel {
                     .child(effort_pill_group(
                         EffortTarget::Root,
                         Some(config.swarm_root_effort.as_str()),
+                        context.provider.as_deref(),
+                        context.model.as_deref(),
                         cx,
                     )),
             )
@@ -1393,6 +1395,20 @@ impl Panel {
                     },
                 )),
         );
+        // Each role selector filters its effort ladder by that role's model;
+        // an unbound role follows the main-session model.
+        let swarm_effective_model = config
+            .swarm_model
+            .clone()
+            .or_else(|| context.model.clone());
+        let review_effective_model = config
+            .review_model
+            .clone()
+            .or_else(|| context.model.clone());
+        let judge_effective_model = config
+            .judge_model
+            .clone()
+            .or_else(|| context.model.clone());
         if advanced_models_open {
             roles_card = roles_card
                 .child(
@@ -1419,6 +1435,8 @@ impl Panel {
                     effort_pill_group(
                         EffortTarget::Swarm,
                         Some(config.swarm_effort.as_str()),
+                        None,
+                        swarm_effective_model.as_deref(),
                         cx,
                     ),
                 ))
@@ -1438,6 +1456,8 @@ impl Panel {
                     effort_pill_group(
                         EffortTarget::Review,
                         config.review_effort.as_deref(),
+                        None,
+                        review_effective_model.as_deref(),
                         cx,
                     ),
                 ))
@@ -1457,6 +1477,8 @@ impl Panel {
                     effort_pill_group(
                         EffortTarget::Judge,
                         config.judge_effort.as_deref(),
+                        None,
+                        judge_effective_model.as_deref(),
                         cx,
                     ),
                 ));
@@ -2399,8 +2421,18 @@ enum EffortTarget {
     Judge,
 }
 
-const REQUIRED_EFFORT_VALUES: &[Option<&'static str>] =
-    &[Some("low"), Some("medium"), Some("high"), Some("xhigh")];
+// Compatible superset ladder. `xhigh` and `max` are both listed here;
+// `values_for_model` intersects this with the target model's real
+// capability ladder (DeepSeek accepts `max` but not `xhigh`; Gemini routes
+// accept `xhigh` but not `max`), so each selector only offers rungs the
+// serving model accepts. Unknown models keep the full superset.
+const REQUIRED_EFFORT_VALUES: &[Option<&'static str>] = &[
+    Some("low"),
+    Some("medium"),
+    Some("high"),
+    Some("xhigh"),
+    Some("max"),
+];
 
 const OPTIONAL_EFFORT_VALUES: &[Option<&'static str>] = &[
     None,
@@ -2408,6 +2440,7 @@ const OPTIONAL_EFFORT_VALUES: &[Option<&'static str>] = &[
     Some("medium"),
     Some("high"),
     Some("xhigh"),
+    Some("max"),
 ];
 
 impl EffortTarget {
@@ -2415,6 +2448,43 @@ impl EffortTarget {
         match self {
             Self::Root | Self::Swarm => REQUIRED_EFFORT_VALUES,
             Self::Review | Self::Judge => OPTIONAL_EFFORT_VALUES,
+        }
+    }
+
+    /// Options this target may actually offer for `provider`/`model`: the
+    /// compatible superset intersected with the kernel capability ladder
+    /// (`crate::effort::ladder`, the same source the composer picker uses).
+    /// An unconfigured or unrecognized model (or one with no effort
+    /// control) keeps the superset so existing configs stay selectable.
+    fn values_for_model(
+        self,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Vec<Option<&'static str>> {
+        let base = self.values();
+        let model = model.map(str::trim).filter(|model| !model.is_empty());
+        let Some(model) = model else {
+            return base.to_vec();
+        };
+        let ladder = crate::effort::ladder(provider, Some(model));
+        let mut filtered: Vec<Option<&'static str>> = if ladder.is_empty() {
+            base.to_vec()
+        } else {
+            base.iter()
+                .copied()
+                .filter(|value| value.is_none_or(|value| ladder.contains(&value)))
+                .collect()
+        };
+        // Gemini routes top out at `xhigh`; the inferred openai-compatible
+        // ladder includes `max` (and unknown routes may report no ladder at
+        // all), which Gemini does not accept.
+        if model.to_ascii_lowercase().contains("gemini") {
+            filtered.retain(|value| *value != Some("max"));
+        }
+        if filtered.is_empty() {
+            base.to_vec()
+        } else {
+            filtered
         }
     }
 
@@ -2452,6 +2522,7 @@ fn effort_label<'a>(value: Option<&'a str>) -> &'a str {
         Some("medium") => crate::tr("Medium"),
         Some("high") => crate::tr("High"),
         Some("xhigh") => crate::tr("XHigh"),
+        Some("max") => crate::tr("Max"),
         Some(other) => other,
     }
 }
@@ -2463,6 +2534,7 @@ fn effort_tooltip(value: Option<&'static str>) -> &'static str {
         Some("medium") => crate::tr("Medium (balanced)"),
         Some("high") => crate::tr("High (deep)"),
         Some("xhigh") => crate::tr("XHigh (strongest reasoning)"),
+        Some("max") => crate::tr("Max (maximum reasoning)"),
         Some(other) => crate::tr(other),
     }
 }
@@ -2494,12 +2566,14 @@ impl Render for EffortTooltip {
 fn effort_pill_group(
     target: EffortTarget,
     selected: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
     cx: &mut Context<Panel>,
 ) -> impl IntoElement {
     let theme = Theme::global();
     let prefix = target.debug_prefix();
     let mut group = div().flex().flex_wrap().items_center().gap(px(4.));
-    for (index, value) in target.values().iter().enumerate() {
+    for (index, value) in target.values_for_model(provider, model).iter().enumerate() {
         let value = *value;
         let is_selected = match (selected, value) {
             (None, None) => true,
@@ -2868,6 +2942,7 @@ fn render_workflow_role_setting_row(
                 .child(workflow_role_effort_pills(
                     &role_name_for_option,
                     role.effort.as_deref(),
+                    role.model.as_deref(),
                     cx,
                 )),
         ).child(
@@ -2884,14 +2959,48 @@ fn render_workflow_role_setting_row(
     row
 }
 
+/// Effort options a workflow role card may offer for its configured model:
+/// the optional ladder filtered by the model capability ladder (same logic
+/// as the main/advanced selectors). Unconfigured roles keep the superset.
+fn workflow_role_effort_values(model: Option<&str>) -> Vec<Option<&'static str>> {
+    EffortTarget::Review.values_for_model(None, model)
+}
+
 fn workflow_role_effort_pills(
     role_name: &str,
     selected: Option<&str>,
+    model: Option<&str>,
     cx: &mut Context<Panel>,
 ) -> impl IntoElement {
     let theme = Theme::global();
     let mut group = div().flex().flex_wrap().items_center().gap(px(4.));
-    for (index, value) in OPTIONAL_EFFORT_VALUES.iter().enumerate() {
+    let values = workflow_role_effort_values(model);
+    // A previously saved effort the current model no longer accepts stays
+    // visible as a read-only current value; it cannot be re-selected, and
+    // picking any offered rung replaces it.
+    if let Some(current) = selected
+        .filter(|current| !values.iter().any(|value| value.is_some_and(|v| v == *current)))
+    {
+        let current = current.to_string();
+        let label = effort_label(Some(&current)).to_string();
+        let role_for_debug = role_name.to_string();
+        group = group.child(
+            div()
+                .id(format!("orchestration-workflow-role-effort-{role_name}-current"))
+                .debug_selector(move || {
+                    format!("orchestration-workflow-role-effort-{role_for_debug}-{current}")
+                })
+                .flex_none()
+                .px_2()
+                .py(px(2.5))
+                .rounded_full()
+                .text_size(crate::ui_scale::px(11.))
+                .bg(theme.ACCENT_DIM)
+                .text_color(theme.ACCENT)
+                .child(label),
+        );
+    }
+    for (index, value) in values.iter().enumerate() {
         let value = *value;
         let is_selected = match (selected, value) {
             (None, None) => true,
@@ -4021,19 +4130,45 @@ mod tests {
     fn effort_targets_offer_expected_values_and_selectors() {
         assert_eq!(
             EffortTarget::Root.values(),
-            &[Some("low"), Some("medium"), Some("high"), Some("xhigh")]
+            &[
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max")
+            ]
         );
         assert_eq!(
             EffortTarget::Swarm.values(),
-            &[Some("low"), Some("medium"), Some("high"), Some("xhigh")]
+            &[
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max")
+            ]
         );
         assert_eq!(
             EffortTarget::Review.values(),
-            &[None, Some("low"), Some("medium"), Some("high"), Some("xhigh")]
+            &[
+                None,
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max")
+            ]
         );
         assert_eq!(
             EffortTarget::Judge.values(),
-            &[None, Some("low"), Some("medium"), Some("high"), Some("xhigh")]
+            &[
+                None,
+                Some("low"),
+                Some("medium"),
+                Some("high"),
+                Some("xhigh"),
+                Some("max")
+            ]
         );
         assert_eq!(EffortTarget::Root.debug_prefix(), "orchestration-root-effort");
         assert_eq!(EffortTarget::Swarm.debug_prefix(), "orchestration-effort");
@@ -4047,6 +4182,40 @@ mod tests {
     }
 
     #[test]
+    fn effort_values_follow_target_model_capability() {
+        // Gemini judge route: exposes `xhigh`, never `max`.
+        let judge = EffortTarget::Judge.values_for_model(None, Some("magpie:agy-cli/gemini-4-neon"));
+        assert!(judge.contains(&Some("xhigh")), "{judge:?}");
+        assert!(!judge.contains(&Some("max")), "{judge:?}");
+        // DeepSeek review route: exposes `max`, never `xhigh`.
+        let review = EffortTarget::Review
+            .values_for_model(Some("deepseek"), Some("deepseek-v4.1-flash"));
+        assert!(review.contains(&Some("max")), "{review:?}");
+        assert!(!review.contains(&Some("xhigh")), "{review:?}");
+        let review_bare = EffortTarget::Review.values_for_model(None, Some("deepseek-v4.1-flash"));
+        assert!(review_bare.contains(&Some("max")), "{review_bare:?}");
+        assert!(!review_bare.contains(&Some("xhigh")), "{review_bare:?}");
+        // Unconfigured: compatible superset keeps both rungs.
+        let unknown = EffortTarget::Judge.values_for_model(None, None);
+        assert!(unknown.contains(&Some("xhigh")) && unknown.contains(&Some("max")));
+    }
+
+    #[test]
+    fn workflow_role_effort_values_follow_role_model() {
+        // Workflow role cards use the same filtering as the main selectors.
+        let gemini = workflow_role_effort_values(Some("magpie:agy-cli/gemini-4-neon"));
+        assert!(gemini.contains(&Some("xhigh")), "{gemini:?}");
+        assert!(!gemini.contains(&Some("max")), "{gemini:?}");
+        let deepseek = workflow_role_effort_values(Some("deepseek-v4.1-flash"));
+        assert!(deepseek.contains(&Some("max")), "{deepseek:?}");
+        assert!(!deepseek.contains(&Some("xhigh")), "{deepseek:?}");
+        // Unconfigured role keeps the compatible superset (incl. Auto).
+        let unconfigured = workflow_role_effort_values(None);
+        assert!(unconfigured.contains(&None));
+        assert!(unconfigured.contains(&Some("xhigh")) && unconfigured.contains(&Some("max")));
+    }
+
+    #[test]
     fn effort_labels_and_tooltips_cover_every_level() {
         // Test builds stay on English (see jcode-desktop-i18n locale defaults).
         assert_eq!(effort_label(None), "Auto");
@@ -4054,6 +4223,7 @@ mod tests {
         assert_eq!(effort_label(Some("medium")), "Medium");
         assert_eq!(effort_label(Some("high")), "High");
         assert_eq!(effort_label(Some("xhigh")), "XHigh");
+        assert_eq!(effort_label(Some("max")), "Max");
         assert_eq!(
             effort_tooltip(None),
             "Follow subagent or model default"
@@ -4064,6 +4234,10 @@ mod tests {
         assert_eq!(
             effort_tooltip(Some("xhigh")),
             "XHigh (strongest reasoning)"
+        );
+        assert_eq!(
+            effort_tooltip(Some("max")),
+            "Max (maximum reasoning)"
         );
     }
 }

@@ -27,10 +27,10 @@
 
 - **定位**：OiiO 桌面壳由 **Jcode** 内核驱动（极简、轻量、高效）；桌面端按 OiiO 产品节奏维护，内核跟随上游 Jcode 更新并按需合并汉化。
 - **数据目录**：用户状态默认位于 `~/.oiio`（`OIIO_HOME` / `JCODE_HOME` 可覆盖）；首次启动时若目标目录为空，会从旧的 `~/.jcode` 安全复制迁移（不覆盖已有数据）。
-- **在线更新**：设置页「软件更新与关于」提供「检查更新」与「立即更新」胶囊按钮；发布走 `desktop-v<ver>` 版本标签并同步 `desktop-latest` 渠道标签，应用内自动检查、下载、校验 SHA256 并重启生效。
+- **在线更新**：通过 `/update` 或设置页「软件更新与关于」（Settings -> Update）的「检查更新」与「立即更新」胶囊按钮触发；发布走 `desktop-v<ver>` 版本标签并同步 `desktop-latest` 渠道标签，应用内自动检查、下载、校验 SHA256 并重启生效。
 - **桌面端**：本仓库（OiiO 自定义分支 `cn-main`），按 OiiO 产品节奏维护并选择性吸收上游有用功能与汉化
 - **内核**：独立仓库 [`esseener/jcode`](https://github.com/esseener/jcode) 的 `cn-main`，持续合并上游 Jcode 更新与 OiiO 内核定制（可配置编排角色、bridge 修复等）
-- 运行时结构：`OiiO.exe` ↔ `jcode-harness-api-bridge.exe` ↔ `jcode.exe`，内核与桌面可独立升级
+- 运行时结构：`OiiO.exe` ↔ `jcode-harness-api-bridge.exe` ↔ `jcode.exe`。更新为整包原子升级：更新器下载经 SHA256 校验的完整绿色包（严格 5 文件：`OiiO.exe`、`OiiO.exe.manifest`、`OiiO.png`、`jcode.exe`、`jcode-harness-api-bridge.exe`）并整体替换后重启生效，桌面端与内核不独立升级，只会随整包一起更新（安装版可选的微信桥不在绿色包内）
 
 ## 开发与打包
 

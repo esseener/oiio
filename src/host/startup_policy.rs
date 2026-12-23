@@ -22,6 +22,15 @@ fn missing_defaults(mut exists: impl FnMut(&str) -> bool) -> Vec<&'static str> {
 
 const TELEMETRY_OPT_OUT_VARS: &[&str] = &["JCODE_NO_TELEMETRY", "DO_NOT_TRACK"];
 
+/// The packaged kernel must never self-update over the bundled `jcode.exe`;
+/// OiiO owns updates. An explicit user value always wins.
+const NO_AUTO_UPDATE_VAR: &str = "JCODE_NO_AUTO_UPDATE";
+
+fn no_auto_update_value(existing: Option<&std::ffi::OsStr>) -> Option<&'static str> {
+    let present = existing.is_some_and(|value| !value.is_empty());
+    (!present).then_some("1")
+}
+
 fn telemetry_vars_to_set(allow_telemetry_env: Option<&str>) -> &'static [&'static str] {
     let explicitly_allowed = allow_telemetry_env.is_some_and(|value| {
         matches!(
@@ -51,6 +60,10 @@ pub fn configure() {
         // that read environment variables concurrently. Never call on reload.
         unsafe { std::env::set_var(key, "1") };
     }
+    if let Some(value) = no_auto_update_value(std::env::var_os(NO_AUTO_UPDATE_VAR).as_deref()) {
+        // SAFETY: same main-entry guarantee as above.
+        unsafe { std::env::set_var(NO_AUTO_UPDATE_VAR, value) };
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +82,15 @@ mod tests {
             missing_defaults(|key| key != "GPUI_EARLY_PRESENT"),
             ["GPUI_EARLY_PRESENT"]
         );
+    }
+
+    #[test]
+    fn no_auto_update_is_defaulted_but_explicit_values_win() {
+        use std::ffi::OsStr;
+        assert_eq!(no_auto_update_value(None), Some("1"));
+        assert_eq!(no_auto_update_value(Some(OsStr::new(""))), Some("1"));
+        assert_eq!(no_auto_update_value(Some(OsStr::new("0"))), None);
+        assert_eq!(no_auto_update_value(Some(OsStr::new("1"))), None);
     }
 
     #[test]

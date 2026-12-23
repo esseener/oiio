@@ -6,7 +6,9 @@
 //! final-response handoff. Desktop only supplies the turn boundary, fetches
 //! the session's todo state through the harness, and renders the notices.
 use super::*;
-use jcode_sdk::todo::{FollowUpPolicy, TodoSnapshot};
+use jcode_sdk::todo::{
+    Decision, FollowUpNoticeKind, FollowUpNoticeSeverity, FollowUpPolicy, TodoSnapshot,
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct AutoPoke {
@@ -107,12 +109,146 @@ fn snapshot_from_card(payload: TodoCardPayload) -> TodoSnapshot {
     }
 }
 
-/// User-facing one-liner for a synthetic continuation message.
+/// User-facing one-liner for a synthetic continuation message. This is the
+/// real send-stage rendering path (`Decision::send` puts its notice in
+/// `follow_up.notice`, which the desktop does not render; the message
+/// reaches the transcript as a user item and is summarized here), so the
+/// kernel's English summary strings are localized through the dictionary.
 pub(in crate::panel) fn auto_poke_notice_text(message: &str) -> String {
-    jcode_sdk::todo::auto_poke_display_summary(message)
-        .map(str::to_string)
+    match jcode_sdk::todo::auto_poke_display_summary(message) {
+        Some(summary) => localize_auto_poke_summary(summary),
         // The incomplete-todo poke is already short and its count is useful.
-        .unwrap_or_else(|| format!("👉 {}", message.trim()))
+        None => format!("👉 {}", message.trim()),
+    }
+}
+
+/// Localize one `auto_poke_display_summary` output line.
+fn localize_auto_poke_summary(summary: &str) -> String {
+    if jcode_desktop_i18n::is_zh() {
+        jcode_desktop_i18n::lookup_zh(summary)
+            .unwrap_or(summary)
+            .to_string()
+    } else {
+        summary.to_string()
+    }
+}
+
+/// How a follow-up decision's notice should be surfaced in the transcript.
+/// `Silent` decisions produce no item at all (the pinned todo / status line
+/// already say the panel is waiting on a running task).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum FollowUpNoticePresentation {
+    Info(String),
+    Warning(String),
+}
+
+/// Classify `decision.notice` before anything reaches the transcript.
+/// Empty/whitespace notices never produce an item, even when the typed
+/// classification is the `(Other, Silent)` default pair.
+pub(super) fn followup_notice_presentation(
+    decision: &Decision,
+) -> Option<FollowUpNoticePresentation> {
+    let notice = decision.notice.as_deref()?.trim();
+    if notice.is_empty() {
+        return None;
+    }
+    let severity = decision
+        .notice_classification()
+        .map(|(_, severity)| severity)
+        .unwrap_or(FollowUpNoticeSeverity::Info);
+    let localize = |notice: &str| {
+        localize_followup_notice(decision, notice, jcode_desktop_i18n::is_zh())
+    };
+    match severity {
+        FollowUpNoticeSeverity::Silent => None,
+        FollowUpNoticeSeverity::Info => Some(FollowUpNoticePresentation::Info(localize(notice))),
+        FollowUpNoticeSeverity::Warning => {
+            Some(FollowUpNoticePresentation::Warning(localize(notice)))
+        }
+    }
+}
+
+/// Substitute `{}` placeholders in a localized template, in order.
+fn format_template(template: &str, args: &[&str]) -> String {
+    let mut out = template.to_string();
+    for arg in args {
+        out = out.replacen("{}", arg, 1);
+    }
+    out
+}
+
+/// Localize a kernel follow-up notice for the transcript.
+///
+/// Kernel notices are dynamic English: `Auto-poke skipped: {content}: needs
+/// your authorization: {detail}. ...`. A whole-string dictionary lookup can
+/// never match those, so rebuild the sentence from its typed parts: the
+/// notice kind selects the static/residual handling, known reason markers
+/// become localized templates with the todo content and detail kept as
+/// parameters, and the `Auto-poke skipped:` prefix always comes from the
+/// localized template (never residual English). Unknown tails keep their
+/// detail text under the localized prefix. English locale returns the
+/// notice verbatim.
+fn localize_followup_notice(decision: &Decision, notice: &str, zh: bool) -> String {
+    if !zh {
+        return notice.to_string();
+    }
+    let kind = decision.notice_classification().map(|(kind, _)| kind);
+    if kind == Some(FollowUpNoticeKind::CircuitBreaker) {
+        // Static prose notice with a whole-string dictionary entry.
+        return jcode_desktop_i18n::lookup_zh(notice)
+            .unwrap_or(notice)
+            .to_string();
+    }
+    let Some(reason) = notice.strip_prefix("Auto-poke skipped:") else {
+        return jcode_desktop_i18n::lookup_zh(notice)
+            .unwrap_or(notice)
+            .to_string();
+    };
+    let reason = reason.trim();
+    // Fully static reasons (auto-poke off, unchanged delivery gap) have
+    // whole-string dictionary entries.
+    let body = match jcode_desktop_i18n::lookup_zh(reason) {
+        Some(zh_reason) => zh_reason.to_string(),
+        None => reason
+            .split(". ")
+            .map(|entry| localize_blocker_entry(entry.trim()))
+            .collect::<Vec<_>>()
+            .join("。"),
+    };
+    format_template(zh_template("Auto-poke skipped: {}"), &[&body])
+}
+
+/// Chinese template for a dictionary key, falling back to the key itself.
+/// Uses `lookup_zh` directly so the `zh` branch does not depend on the
+/// process-global locale (unit tests exercise it under the English test
+/// locale).
+fn zh_template(key: &'static str) -> &'static str {
+    jcode_desktop_i18n::lookup_zh(key).unwrap_or(key)
+}
+
+/// Localize one `{content}: {known reason}` blocker entry; unknown entries
+/// keep their original detail text.
+fn localize_blocker_entry(entry: &str) -> String {
+    const MARKERS: &[(&str, &str)] = &[
+        (
+            ": needs your authorization: ",
+            "{}: needs your authorization: {}",
+        ),
+        (
+            ": goal cannot be completed: ",
+            "{}: goal cannot be completed: {}",
+        ),
+    ];
+    for &(marker, template_key) in MARKERS {
+        if let Some((content, detail)) = entry.split_once(marker) {
+            let content = content.trim();
+            let detail = detail.trim().trim_end_matches('.');
+            if !content.is_empty() {
+                return format_template(zh_template(template_key), &[content, detail]);
+            }
+        }
+    }
+    entry.trim_end_matches('.').to_string()
 }
 
 impl Panel {
@@ -188,12 +324,25 @@ impl Panel {
                 effects: decision.effects,
             });
         }
-        if let Some(notice) = decision.notice {
-            self.items.push(Item::Error(notice));
-        }
+        let notice = followup_notice_presentation(&decision);
         if let Some(follow_up) = decision.follow_up {
             // Keep the cycle state. This is not a new user request.
             self.send_prompt(follow_up.message, Vec::new(), cx);
+        }
+        match notice {
+            Some(FollowUpNoticePresentation::Info(text)) => {
+                self.items.push(Item::Notice {
+                    text,
+                    warning: false,
+                });
+            }
+            Some(FollowUpNoticePresentation::Warning(text)) => {
+                self.items.push(Item::Notice {
+                    text,
+                    warning: true,
+                });
+            }
+            None => {}
         }
         cx.notify();
     }
@@ -222,6 +371,48 @@ impl Panel {
                 self.transcript_selection.clone(),
                 format!("{index}-auto-poke"),
                 auto_poke_notice_text(text),
+                window,
+                cx,
+            ))
+            .into_any_element()
+    }
+
+    /// Compact capsule for a classified follow-up notice. Info is neutral;
+    /// Warning is a soft amber pill. Neither is an error: no status dot, no
+    /// accent bar, and no copy/recovery actions.
+    pub(in crate::panel) fn render_followup_notice(
+        &self,
+        index: usize,
+        text: &str,
+        warning: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = Theme::global();
+        div()
+            .debug_selector(|| {
+                if warning {
+                    "followup-warning-notice".into()
+                } else {
+                    "followup-info-notice".into()
+                }
+            })
+            .flex()
+            .items_center()
+            .px_3()
+            .py_1()
+            .rounded_full()
+            .bg(if warning {
+                gpui::hsla(0.09, 0.72, 0.52, 0.16)
+            } else {
+                gpui::Hsla::from(theme.HEADER_BG)
+            })
+            .text_size(crate::ui_scale::px(11.))
+            .text_color(if warning { theme.TEXT } else { theme.TEXT_DIM })
+            .child(text_selection::plain(
+                self.transcript_selection.clone(),
+                format!("{index}-followup-notice"),
+                text.to_owned(),
                 window,
                 cx,
             ))

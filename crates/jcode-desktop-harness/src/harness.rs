@@ -853,6 +853,14 @@ fn local_launch_options() -> LaunchOptions {
     {
         env.insert(key, value);
     }
+    // The bundled kernel must not self-update over OiiO's packaged
+    // `jcode.exe`; the host also defaults this in its own environment.
+    if no_auto_update_env_override(std::env::var_os("JCODE_NO_AUTO_UPDATE")).is_some() {
+        env.insert(
+            std::ffi::OsString::from("JCODE_NO_AUTO_UPDATE"),
+            std::ffi::OsString::from("1"),
+        );
+    }
     LaunchOptions {
         binary: Some(crate::platform::companion_executable("jcode")),
         jcode_home: resolved,
@@ -861,18 +869,25 @@ fn local_launch_options() -> LaunchOptions {
     }
 }
 
-/// The `JCODE_HOME` entry to merge into launch env: only when neither
-/// explicit home variable is set (non-empty), so explicit values win.
+/// The `JCODE_HOME` entry to merge into launch env. An explicit
+/// `JCODE_HOME` always wins (no entry); an explicit `OIIO_HOME` alone is
+/// bridged into `JCODE_HOME`; otherwise the resolved home is exported.
 fn jcode_home_env_override(
     oiio_home: Option<std::ffi::OsString>,
     jcode_home: Option<std::ffi::OsString>,
     resolved: Option<PathBuf>,
 ) -> Option<(std::ffi::OsString, std::ffi::OsString)> {
-    let explicit = |v: &Option<std::ffi::OsString>| {
-        v.as_ref().is_some_and(|v| !v.is_empty())
-    };
-    if explicit(&oiio_home) || explicit(&jcode_home) {
+    fn explicit<'a>(v: &'a Option<std::ffi::OsString>) -> Option<&'a std::ffi::OsString> {
+        v.as_ref().filter(|value| !value.is_empty())
+    }
+    if explicit(&jcode_home).is_some() {
         return None;
+    }
+    if let Some(oiio) = explicit(&oiio_home) {
+        return Some((
+            std::ffi::OsString::from("JCODE_HOME"),
+            oiio.clone(),
+        ));
     }
     resolved.map(|path| {
         (
@@ -880,6 +895,15 @@ fn jcode_home_env_override(
             path.into_os_string(),
         )
     })
+}
+
+/// `Some(())` when the launch env should carry `JCODE_NO_AUTO_UPDATE=1`:
+/// no explicit value (unset or empty) in the inherited environment.
+fn no_auto_update_env_override(existing: Option<std::ffi::OsString>) -> Option<()> {
+    match existing {
+        Some(value) if !value.is_empty() => None,
+        _ => Some(()),
+    }
 }
 
 fn revive_local_runtime() -> bool {
@@ -3527,7 +3551,7 @@ mod tests {
     }
 
     #[test]
-    fn jcode_home_env_override_only_when_no_explicit_home() {
+    fn jcode_home_env_override_bridges_oiio_home() {
         let resolved = Some(PathBuf::from("/h/.oiio"));
         let os = |s: &str| Some(std::ffi::OsString::from(s));
         // Unset or empty explicit homes: resolved home is exported.
@@ -3536,12 +3560,19 @@ mod tests {
             assert_eq!(key, "JCODE_HOME");
             assert_eq!(PathBuf::from(value), resolved.clone().unwrap());
         }
-        // Explicit homes always win: no override entry.
-        assert!(jcode_home_env_override(os("/x"), None, resolved.clone()).is_none());
+        // OIIO_HOME alone bridges into JCODE_HOME.
+        let (key, value) = jcode_home_env_override(os("/x"), None, resolved.clone()).unwrap();
+        assert_eq!(key, "JCODE_HOME");
+        assert_eq!(PathBuf::from(value), PathBuf::from("/x"));
+        // Explicit JCODE_HOME always wins: no override entry.
         assert!(jcode_home_env_override(None, os("/y"), resolved.clone()).is_none());
         assert!(jcode_home_env_override(os("/x"), os("/y"), resolved.clone()).is_none());
         // Nothing resolved: nothing to export.
         assert!(jcode_home_env_override(None, None, None).is_none());
+        // No-auto-update defaults on unless explicitly present.
+        assert!(no_auto_update_env_override(None).is_some());
+        assert!(no_auto_update_env_override(os("")).is_some());
+        assert!(no_auto_update_env_override(os("0")).is_none());
     }
 
     #[test]

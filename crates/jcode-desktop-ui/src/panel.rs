@@ -310,6 +310,13 @@ pub enum Item {
     },
     Todos(TodoCardPayload),
     Error(String),
+    /// Non-error follow-up notice capsule (info or warning), classified by
+    /// `jcode-todo-policy`; never rendered as a recovery error.
+    Notice {
+        text: String,
+        #[serde(default)]
+        warning: bool,
+    },
     Stopped(stop_reason::StopNotice),
     /// Daemon-reported KV (prompt) cache miss for a provider request.
     CacheMiss(cache_miss::CacheMissNotice),
@@ -3283,6 +3290,33 @@ impl Panel {
                     }
                 }
             }
+            ApiEvent::ToolOutputDelta { call_id, delta, .. } => {
+                // The bridge splits tool results over 8 KiB into
+                // ToolOutputDelta prefixes followed by the tail in
+                // ToolDone.output. Append prefixes here so the done merge
+                // below reconstructs the full output (todo payloads ride on
+                // this and must not lose their head).
+                if let Some(index) = self.find_tool_index(call_id) {
+                    self.transcript_measurements.dirty_tool = Some(
+                        self.transcript_measurements.dirty_tool.unwrap_or(index).min(index),
+                    );
+                    if let Item::Tool {
+                        output, done: false, ..
+                    } = &mut self.items[index]
+                    {
+                        output.push_str(delta);
+                    }
+                } else if !call_id.is_empty() {
+                    self.items.push(Item::Tool {
+                        call_id: call_id.clone(),
+                        name: String::new(),
+                        input: String::new(),
+                        output: delta.clone(),
+                        done: false,
+                        error: None,
+                    });
+                }
+            }
             ApiEvent::ToolDone {
                 call_id,
                 name,
@@ -3291,15 +3325,24 @@ impl Panel {
                 ..
             } => {
                 if let Some(Item::Tool {
+                    name: name_slot,
                     done,
                     error: slot,
                     output: output_slot,
                     ..
                 }) = self.find_tool(call_id)
                 {
+                    if name_slot.is_empty() {
+                        *name_slot = name.clone();
+                    }
+                    // Append the final tail to any streamed prefixes instead
+                    // of overwriting them; with no prefixes this is just the
+                    // output itself. A duplicate ToolDone keeps the first.
+                    if !*done {
+                        output_slot.push_str(&output);
+                    }
                     *done = true;
                     *slot = error.clone();
-                    *output_slot = output.clone();
                     if matches!(name.as_str(), "swarm" | "subagent") {
                         // The swarm tool settled; dim the workspace tab badge.
                         cx.refresh_windows();
@@ -5308,6 +5351,9 @@ impl Panel {
                     .into_any_element()
             }
             Item::Error(message) => self.render_recovery_error(index, message, window, cx),
+            Item::Notice { text, warning } => {
+                self.render_followup_notice(index, text, *warning, window, cx)
+            }
         }
     }
 
@@ -5974,8 +6020,11 @@ impl Render for Panel {
         // The publish tracker replaces the collapsible todo summary with
         // fixed, always-visible pipeline stages fed by the same snapshot.
         let publish_tracker = self.render_publish_tracker(latest_todo.as_deref());
-        let pinned_todo =
-            latest_todo.filter(|payload| !payload.todos.is_empty() && publish_tracker.is_none());
+        let pinned_todo = latest_todo.filter(|payload| {
+            !payload.todos.is_empty()
+                && pinned_todo::has_active_todos(&payload.todos)
+                && publish_tracker.is_none()
+        });
         let has_pinned_todo = pinned_todo.is_some() || publish_tracker.is_some();
         // Pinned chrome resizes the transcript viewport when it changes.
         let mut tail_header = tail_headers[usize::from(publish_tracker.is_some())];
@@ -6917,6 +6966,7 @@ fn role_of(item: &Item) -> Option<&'static str> {
         | Item::Stopped(_)
         | Item::CacheMiss(_)
         | Item::Applet(_)
+        | Item::Notice { .. }
         | Item::Error(_) => None,
     }
 }

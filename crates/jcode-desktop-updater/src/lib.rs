@@ -108,9 +108,12 @@ pub fn is_source_build(executable: &Path) -> bool {
     let Some(binary) = components.last().and_then(|name| name.to_str()) else {
         return false;
     };
+    // Windows file names are case-insensitive (`OIIO.EXE` is the shipped
+    // name there), so compare the lowercased file name on every platform.
+    let binary = binary.to_ascii_lowercase();
     if !matches!(
-        binary,
-        "jcode-desktop" | "jcode-desktop.exe" | "OiiO.exe" | "oiio.exe" | "OiiO" | "oiio"
+        binary.as_str(),
+        "jcode-desktop" | "jcode-desktop.exe" | "oiio.exe" | "oiio"
     ) {
         return false;
     }
@@ -486,6 +489,25 @@ pub(crate) mod tests {
             home,
             smoke_test: false,
         }
+    }
+
+    #[test]
+    fn source_build_matches_binary_name_case_insensitively() {
+        let root = std::env::temp_dir().join(format!(
+            "jcode-updater-source-test-{}",
+            std::process::id()
+        ));
+        let profile = root.join("target").join("release");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "").unwrap();
+        for name in ["OIIO.EXE", "OiiO.exe", "oiio.exe", "JCODE-DESKTOP.EXE"] {
+            assert!(
+                is_source_build(&profile.join(name)),
+                "{name} under target/release must count as a source build"
+            );
+        }
+        assert!(!is_source_build(&profile.join("other.exe")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// Serve a release built from fixture files through the real transaction.

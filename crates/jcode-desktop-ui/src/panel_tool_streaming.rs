@@ -377,6 +377,98 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    fn tool_output_delta_prefixes_reconstruct_large_todo_output(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::super::Item;
+        use jcode_sdk::ApiEvent;
+
+        let long_name = "x".repeat(9_000);
+        let full = format!(
+            r#"[{{"name":"{long_name}","status":"in_progress"}}] Plan: {{"user_intention":"ship","understands_user_intent":"clear"}}"#
+        );
+        assert!(full.len() > 8192);
+        let cut = full.floor_char_boundary(8192);
+        let (prefix, tail) = full.split_at(cut);
+
+        let (workspace, vcx) = cx.add_window_view(|_, cx| {
+            let mut workspace =
+                crate::workspace::Workspace::for_test(crate::learning::Coach::new(), cx);
+            workspace.push_test_panel("session-a", cx);
+            workspace
+        });
+        vcx.run_until_parked();
+        let panel = workspace
+            .read_with(vcx, |workspace, _| workspace.test_panel(0))
+            .unwrap();
+        let events = [
+            ApiEvent::ToolStart {
+                session_id: "session-a".into(),
+                call_id: "todo-call".into(),
+                name: "todo".into(),
+            },
+            ApiEvent::ToolOutputDelta {
+                session_id: "session-a".into(),
+                call_id: "todo-call".into(),
+                delta: prefix.to_string(),
+            },
+            ApiEvent::ToolDone {
+                session_id: "session-a".into(),
+                call_id: "todo-call".into(),
+                name: "todo".into(),
+                output: tail.to_string(),
+                error: None,
+            },
+            // Orphan prefix without a ToolStart still buffers and the
+            // ToolDone backfills the name.
+            ApiEvent::ToolOutputDelta {
+                session_id: "session-a".into(),
+                call_id: "orphan".into(),
+                delta: "head-".into(),
+            },
+            ApiEvent::ToolDone {
+                session_id: "session-a".into(),
+                call_id: "orphan".into(),
+                name: "bash".into(),
+                output: "tail".into(),
+                error: None,
+            },
+        ];
+        for event in &events {
+            panel.update(vcx, |panel, cx| panel.apply(event, cx));
+        }
+        vcx.run_until_parked();
+        panel.read_with(vcx, |panel, _| {
+            let Item::Tool {
+                name,
+                output,
+                done: true,
+                ..
+            } = &panel.items[0]
+            else {
+                panic!("missing todo tool item: {:?}", panel.items)
+            };
+            assert_eq!(name, "todo");
+            assert_eq!(output, &full, "prefix + tail must reconstruct >8 KiB");
+            assert!(
+                super::super::parse_todo_tool_output(output).is_some(),
+                "reconstructed todo payload must parse"
+            );
+            let Item::Tool {
+                name,
+                output,
+                done: true,
+                ..
+            } = &panel.items[1]
+            else {
+                panic!("missing orphan tool item: {:?}", panel.items)
+            };
+            assert_eq!(name, "bash");
+            assert_eq!(output, "head-tail");
+        });
+    }
+
     #[test]
     fn intent_appears_before_arguments_finish() {
         for input in [

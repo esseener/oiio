@@ -61,6 +61,7 @@ pub(crate) const ENTRIES: &[(&str, &str)] = &[
     ("Fallback worker model and manual /review & /judge command models", "默认回退子代理模型及手动 /review、/judge 模型"),
     ("Fill / restore", "最大化 / 还原"),
     ("Folder tabs", "文件夹标签页"),
+    ("Follow swarm default", "跟随集群默认"),
     ("Follow swarm default (inherit)", "跟随集群默认（继承）"),
     ("Follow swarm default ▾", "跟随集群默认 ▾"),
     ("Graph", "拓扑图"),

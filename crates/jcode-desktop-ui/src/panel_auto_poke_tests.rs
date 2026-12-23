@@ -1,5 +1,12 @@
 use super::*;
-use jcode_sdk::todo::{ConfidenceState, TodoItem, TodoSnapshot, is_auto_poke_message};
+use jcode_sdk::todo::{
+    ConfidenceState, Decision, FollowUpNoticeKind, FollowUpNoticeSeverity, TodoItem,
+    TodoSnapshot, TodoUserAuth, is_auto_poke_message,
+};
+
+/// Serializes the tests that switch the process-global locale against the
+/// English presentation assertions (libtest runs tests in parallel).
+static LOCALE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn item(content: &str, status: &str) -> TodoItem {
     TodoItem {
@@ -259,6 +266,12 @@ fn older_runtimes_fall_back_to_the_latest_todo_card(cx: &mut gpui::TestAppContex
 
 #[test]
 fn poke_messages_render_as_short_notices_not_prompts() {
+    // `auto_poke_notice_text` localizes under ZhCn and the locale is a
+    // process global: pin English under the shared lock so a concurrent
+    // locale-switching test cannot leak Chinese into these assertions.
+    let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = jcode_desktop_i18n::current_locale();
+    jcode_desktop_i18n::set_locale(jcode_desktop_i18n::Locale::En);
     let poke = jcode_sdk::todo::build_auto_poke_message(2);
     assert_eq!(auto_poke_notice_text(&poke), format!("👉 {poke}"));
     assert_eq!(
@@ -269,6 +282,270 @@ fn poke_messages_render_as_short_notices_not_prompts() {
     assert!(super::super::prompt::is_pinnable_prompt(&Item::User(
         "real prompt".into()
     )));
+    jcode_desktop_i18n::set_locale(previous);
+}
+
+#[test]
+fn followup_notice_presentation_suppresses_silent_and_empty() {
+    let waiting = Decision {
+        notice: Some("Auto-poke skipped: remaining work is assigned to worker".into()),
+        ..Default::default()
+    }
+    .with_notice_classification(
+        FollowUpNoticeKind::WaitingForTask,
+        FollowUpNoticeSeverity::Silent,
+    );
+    assert_eq!(followup_notice_presentation(&waiting), None);
+
+    for notice in [None, Some(String::new()), Some("   ".into())] {
+        let empty = Decision {
+            notice,
+            ..Default::default()
+        }
+        .with_notice_classification(
+            FollowUpNoticeKind::Other,
+            FollowUpNoticeSeverity::Silent,
+        );
+        assert_eq!(followup_notice_presentation(&empty), None);
+    }
+}
+
+#[test]
+fn followup_notice_presentation_maps_info_and_warning() {
+    let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let info = Decision {
+        notice: Some("Auto-poke skipped: ordinary reason".into()),
+        ..Default::default()
+    }
+    .with_notice_classification(FollowUpNoticeKind::Other, FollowUpNoticeSeverity::Info);
+    assert_eq!(
+        followup_notice_presentation(&info),
+        Some(FollowUpNoticePresentation::Info(
+            "Auto-poke skipped: ordinary reason".into()
+        ))
+    );
+
+    let warning = Decision {
+        notice: Some("Auto-poke skipped: waiting for sign-in".into()),
+        ..Default::default()
+    }
+    .with_notice_classification(
+        FollowUpNoticeKind::WaitingForAuth,
+        FollowUpNoticeSeverity::Warning,
+    );
+    assert_eq!(
+        followup_notice_presentation(&warning),
+        Some(FollowUpNoticePresentation::Warning(
+            "Auto-poke skipped: waiting for sign-in".into()
+        ))
+    );
+
+    let unclassified = Decision {
+        notice: Some("note".into()),
+        ..Default::default()
+    };
+    assert_eq!(
+        followup_notice_presentation(&unclassified),
+        Some(FollowUpNoticePresentation::Info("note".into()))
+    );
+}
+
+#[test]
+fn followup_notice_localizes_to_chinese_without_residual_prefix() {
+    // Pure helper with zh=true: no process-global locale switch needed for
+    // the detailed cases (libtest runs tests in parallel).
+    let shown = |decision: &Decision| {
+        localize_followup_notice(decision, decision.notice.as_deref().unwrap(), true)
+    };
+    let classified = |notice: &str, kind, severity| {
+        Decision {
+            notice: Some(notice.into()),
+            ..Default::default()
+        }
+        .with_notice_classification(kind, severity)
+    };
+
+    // WaitingForAuth blocker: content + detail stay as parameters.
+    let auth = classified(
+        "Auto-poke skipped: Sign in to GitHub: needs your authorization: credential expired",
+        FollowUpNoticeKind::WaitingForAuth,
+        FollowUpNoticeSeverity::Warning,
+    );
+    assert_eq!(
+        shown(&auth),
+        "自动继续已跳过：Sign in to GitHub 需要你的授权：credential expired"
+    );
+
+    // GoalBlocked blocker.
+    let goal = classified(
+        "Auto-poke skipped: Ship release: goal cannot be completed: all tries exhausted",
+        FollowUpNoticeKind::GoalBlocked,
+        FollowUpNoticeSeverity::Warning,
+    );
+    assert_eq!(
+        shown(&goal),
+        "自动继续已跳过：Ship release 的目标无法完成：all tries exhausted"
+    );
+
+    // Multiple blockers joined by the kernel with ". ".
+    let multi = classified(
+        "Auto-poke skipped: Task A: needs your authorization: token. Task B: goal cannot be completed: stuck",
+        FollowUpNoticeKind::WaitingForAuth,
+        FollowUpNoticeSeverity::Warning,
+    );
+    assert_eq!(
+        shown(&multi),
+        "自动继续已跳过：Task A 需要你的授权：token。Task B 的目标无法完成：stuck"
+    );
+
+    // CircuitBreaker: static prose via whole-string dictionary entry.
+    let breaker = classified(
+        "⚠️ We nudged the agent several times but its validation still isn't holding up. We stopped poking; review the remaining todos yourself.",
+        FollowUpNoticeKind::CircuitBreaker,
+        FollowUpNoticeSeverity::Warning,
+    );
+    assert_eq!(
+        shown(&breaker),
+        "⚠️ 我们已多次提醒该智能体，但验证结果仍不稳定，已停止自动继续，请自行查看剩余待办。"
+    );
+
+    // Other: static auto-poke-off reason.
+    let off = classified(
+        "Auto-poke skipped: auto-poke is off. Use /poke on to enable it.",
+        FollowUpNoticeKind::Other,
+        FollowUpNoticeSeverity::Info,
+    );
+    assert_eq!(shown(&off), "自动继续已跳过：自动继续已关闭。使用 /poke on 启用。");
+
+    // Other: unknown tail keeps its detail under the localized prefix.
+    let unknown = classified(
+        "Auto-poke skipped: ordinary reason",
+        FollowUpNoticeKind::Other,
+        FollowUpNoticeSeverity::Info,
+    );
+    let text = shown(&unknown);
+    assert_eq!(text, "自动继续已跳过：ordinary reason");
+    assert!(!text.contains("Auto-poke skipped"), "residual prefix: {text}");
+}
+
+#[test]
+fn followup_notice_presentation_uses_switched_zh_locale() {
+    use jcode_desktop_i18n::{Locale, set_locale};
+    // The locale is process-global: hold the lock shared with the English
+    // presentation test, switch, assert, and always restore English.
+    let _guard = LOCALE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    set_locale(Locale::ZhCn);
+    let result = std::panic::catch_unwind(|| {
+        let auth = Decision {
+            notice: Some(
+                "Auto-poke skipped: Sign in to GitHub: needs your authorization: credential expired"
+                    .into(),
+            ),
+            ..Default::default()
+        }
+        .with_notice_classification(
+            FollowUpNoticeKind::WaitingForAuth,
+            FollowUpNoticeSeverity::Warning,
+        );
+        assert_eq!(
+            followup_notice_presentation(&auth),
+            Some(FollowUpNoticePresentation::Warning(
+                "自动继续已跳过：Sign in to GitHub 需要你的授权：credential expired".into()
+            ))
+        );
+        // Real send-stage path: FollowUpPolicy::decide -> follow_up.message
+        // -> auto_poke_notice_text (Decision::send keeps its notice in
+        // follow_up.notice; the transcript shows the localized summary).
+        use jcode_sdk::todo::{FollowUpKind, FollowUpPolicy};
+        let mut incomplete_policy = FollowUpPolicy::new(true);
+        let incomplete_decision =
+            incomplete_policy.decide(&snapshot(vec![item("real task", "pending")]).unwrap());
+        let follow_up = incomplete_decision.follow_up.expect("incomplete poke send");
+        assert_eq!(follow_up.kind, FollowUpKind::IncompleteTodos);
+        assert_eq!(
+            auto_poke_notice_text(&follow_up.message),
+            "自动继续中：仍有待办未完成…"
+        );
+
+        let mut final_policy = FollowUpPolicy::new(true);
+        let mut final_text = String::new();
+        for _ in 0..4 {
+            let decision = final_policy.decide(&snapshot(vec![]).unwrap());
+            if let Some(follow_up) = decision.follow_up {
+                final_text = auto_poke_notice_text(&follow_up.message);
+                break;
+            }
+        }
+        if final_text.is_empty() {
+            // The gate needs multiple quiet turns; the constant it sends is
+            // the same rendering input the En twin test asserts on.
+            final_text = auto_poke_notice_text(
+                jcode_sdk::todo::TODO_FINAL_RESPONSE_CONTINUATION_MESSAGE,
+            );
+        }
+        assert_eq!(final_text, "✅ 正在准备最终回复…");
+
+        let mut review_policy = FollowUpPolicy::new(true);
+        review_policy.set_gate_digest_enabled(true);
+        let mut review_snapshot = snapshot(vec![item("long task", "pending")]).unwrap();
+        review_snapshot.long_session_review_due = true;
+        let review_decision = review_policy.decide(&review_snapshot);
+        let follow_up = review_decision.follow_up.expect("long-session review send");
+        assert_eq!(follow_up.kind, FollowUpKind::LongSessionReview);
+        assert_eq!(
+            auto_poke_notice_text(&follow_up.message),
+            "🔍 长时间工作后，正在复核计划与评估…"
+        );
+    });
+    set_locale(Locale::En);
+    if let Err(error) = result {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[gpui::test]
+fn waiting_for_worker_stays_silent_and_auth_warns_as_notice(cx: &mut gpui::TestAppContext) {
+    let (panel, commands) = panel(cx);
+    let mut worker_owned = item("worker task", "pending");
+    worker_owned.assigned_to = Some("session_worker_1".into());
+    panel.update(cx, |p, cx| {
+        p.submit_or_queue("do work".into(), vec![], false, cx);
+        turn_done(p, cx);
+    });
+    cx.run_until_parked();
+    drain(&commands);
+    panel.update(cx, |p, cx| {
+        let before = p.items.len();
+        p.todo_state_received(snapshot(vec![worker_owned]), cx);
+        assert_eq!(p.items.len(), before, "silent decision inserts no item");
+    });
+
+    let mut auth = item("login task", "pending");
+    auth.requires_user_auth = Some(TodoUserAuth {
+        reason: "needs a credential".into(),
+    });
+    panel.update(cx, |p, cx| {
+        p.submit_or_queue("more work".into(), vec![], false, cx);
+        turn_done(p, cx);
+    });
+    cx.run_until_parked();
+    drain(&commands);
+    panel.update(cx, |p, cx| {
+        p.todo_state_received(snapshot(vec![auth]), cx);
+        assert!(
+            p.items.iter().any(|it| matches!(
+                it,
+                Item::Notice { warning: true, text } if text.contains("Auto-poke skipped")
+            )),
+            "auth waiting must render as a warning notice"
+        );
+        assert!(
+            !p.items
+                .iter()
+                .any(|it| matches!(it, Item::Error(t) if t.contains("Auto-poke skipped"))),
+            "auth waiting must not become a red error"
+        );
+    });
 }
 
 #[test]

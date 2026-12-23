@@ -5,7 +5,8 @@
 #   1. oiio-<Version>-windows-x86_64.zip                  绿色包（OiiO 5 文件结构，与更新器严格对齐）
 #   2. SHA256SUMS-windows                                 内置自动更新器校验清单
 #   3. latest.json                                        自动更新元数据 {"tag_name":"desktop-v<Version>"}
-#   4. oiio-<Version>-windows-x86_64-cn-setup.exe         中文轻量安装向导（Inno Setup，另含可选 jcode-weixin-bridge.exe）
+#   4. build-provenance.json                              构建溯源（oiio/jcode 提交 SHA、jcode.exe --version 输出、引擎来源）
+#   5. oiio-<Version>-windows-x86_64-cn-setup.exe         中文轻量安装向导（Inno Setup，另含可选 jcode-weixin-bridge.exe）
 #
 # 注意：绿色包严格只含 5 个文件（OiiO.exe、OiiO.exe.manifest、OiiO.png、
 # jcode.exe、jcode-harness-api-bridge.exe），绝不包含 jcode-weixin-bridge.exe；
@@ -17,9 +18,13 @@
 # 可选的 jcode-weixin-bridge.exe 只通过 /DWeixinBridgeExe 传入安装向导。
 #
 # 用法示例：
-#   pwsh scripts/package-windows-cn.ps1
-#   pwsh scripts/package-windows-cn.ps1 -ReuseEngineZip ..\oiio-0.8.1-windows-x86_64.zip
-#   pwsh scripts/package-windows-cn.ps1 -SkipDesktopBuild -SkipInstaller
+#   pwsh scripts/package-windows-cn.ps1 -Version 0.8.3-cn.25
+#   pwsh scripts/package-windows-cn.ps1 -Version 0.8.3-cn.25 -ReuseEngineZip ..\oiio-0.8.1-windows-x86_64.zip -AllowReuseEngineZip
+#   pwsh scripts/package-windows-cn.ps1 -Version 0.8.3-cn.25 -SkipDesktopBuild -SkipInstaller
+# 注意：-Version 必须显式传入（或在 desktop-v* 标签 checkout 上运行并由 git tag 派生），
+# 禁止回退到 Cargo.toml 的 version（可能静默产出过时版本号的包）。
+# -ReuseEngineZip 必须显式加 -AllowReuseEngineZip，或同时提供 -ExpectedJcodeCommit 与
+# -ExpectedJcodeVersion 完成校验，否则拒绝执行（避免盲目分发过期/来源不明的引擎二进制）。
 # ============================================================================
 param(
     [string]$Version,
@@ -27,6 +32,9 @@ param(
     [string]$OutDir,
     [switch]$SkipDesktopBuild,
     [string]$ReuseEngineZip,
+    [switch]$AllowReuseEngineZip,
+    [string]$ExpectedJcodeCommit,
+    [string]$ExpectedJcodeVersion,
     [switch]$SkipInstaller
 )
 
@@ -66,16 +74,52 @@ function Format-Mb {
     return ('{0:F2} MB' -f ($bytes / 1MB))
 }
 
+function Get-GitValue {
+    param([string]$RepoPath, [string[]]$GitArgs)
+    if (-not (Get-Command 'git' -ErrorAction SilentlyContinue)) { return $null }
+    $output = & git -C $RepoPath @GitArgs 2>$null
+    if ($LASTEXITCODE -ne 0 -or -not $output) { return $null }
+    return (($output | Select-Object -First 1).ToString().Trim())
+}
+
 # ---- 1. 参数与版本 ---------------------------------------------------------
+# 版本号必须显式传入，或从当前 checkout 的 desktop-v* 标签派生（仅当 HEAD
+# 恰好打有该标签时）；禁止回退 Cargo.toml，也禁止用最近可达标签推断。
 if (-not $Version) {
-    $cargoText = Get-Content -LiteralPath (Join-Path $Root 'Cargo.toml') -Raw -Encoding UTF8
-    $match = [regex]::Match($cargoText, '(?m)^\s*version\s*=\s*"([^"]+)"')
-    if (-not $match.Success) { throw '无法从 Cargo.toml 读取 version' }
-    $Version = $match.Groups[1].Value
+    $tag = Get-GitValue $Root @('describe', '--tags', '--exact-match', '--match', 'desktop-v*', 'HEAD')
+    if ($tag) {
+        $Version = $tag -replace '^desktop-v', ''
+        Write-Host "未传入 -Version，已从 HEAD 的 git 标签派生版本：$tag -> $Version"
+    }
+}
+if (-not $Version) {
+    throw '必须显式传入 -Version（或在恰好打有 desktop-v* 标签的 checkout 上运行）。已禁止回退 Cargo.toml 的 version 与最近标签推断，以免静默产出过时版本号（如 0.8.2）的发布包。'
 }
 $Version = $Version -replace '^desktop-v', '' -replace '^v', ''
 if ($Version -notmatch '^\d+\.\d+\.\d+([.-][0-9A-Za-z.-]+)?$') {
     throw "无效的版本号：$Version"
+}
+
+# 溯源期望值可由参数或 CI 环境变量（OIIO_JCODE_COMMIT / OIIO_EXPECTED_JCODE_VERSION）给出。
+if (-not $ExpectedJcodeCommit) {
+    $envCommit = [Environment]::GetEnvironmentVariable('OIIO_JCODE_COMMIT')
+    if (-not $envCommit) { $envCommit = [Environment]::GetEnvironmentVariable('JCODE_COMMIT') }
+    if ($envCommit) { $ExpectedJcodeCommit = $envCommit.Trim() }
+}
+if (-not $ExpectedJcodeVersion) {
+    $envVersion = [Environment]::GetEnvironmentVariable('OIIO_EXPECTED_JCODE_VERSION')
+    if ($envVersion) { $ExpectedJcodeVersion = $envVersion.Trim() }
+}
+if ($ExpectedJcodeCommit -and $ExpectedJcodeCommit -notmatch '^[0-9a-fA-F]{40}$') {
+    throw "ExpectedJcodeCommit 应为完整 40 位提交 SHA，实际：$ExpectedJcodeCommit"
+}
+if ($ExpectedJcodeCommit) { $ExpectedJcodeCommit = $ExpectedJcodeCommit.ToLowerInvariant() }
+
+if ($ReuseEngineZip -and -not $AllowReuseEngineZip -and -not ($ExpectedJcodeCommit -and $ExpectedJcodeVersion)) {
+    throw '使用 -ReuseEngineZip 必须显式加 -AllowReuseEngineZip，或同时提供 -ExpectedJcodeCommit 与 -ExpectedJcodeVersion 完成引擎校验。拒绝盲目复用来源/版本不明的引擎包，以免分发过期的上游二进制。'
+}
+if ($ReuseEngineZip -and $AllowReuseEngineZip) {
+    Write-Warning '已显式允许复用引擎包（-AllowReuseEngineZip）：将运行复用包中的 jcode.exe --version 并写入 build-provenance.json，但复用包本身不携带可验证的 jcode 提交 SHA（除非传入 -ExpectedJcodeCommit 作为调用方声明值）。请确认复用包来源可信且与本次 OiiO 版本匹配。'
 }
 
 if (-not $OutDir) { $OutDir = 'dist/windows-cn' }
@@ -135,12 +179,29 @@ Copy-Item -LiteralPath $desktopExe -Destination (Join-Path $stage 'OiiO.exe')
 Copy-Item -LiteralPath (Join-Path $Root 'packaging/windows/jcode-desktop.exe.manifest') -Destination (Join-Path $stage 'OiiO.exe.manifest')
 Copy-Item -LiteralPath (Join-Path $Root 'assets/app-icon/icon-1024.png') -Destination (Join-Path $stage 'OiiO.png')
 
-# ---- 4. 准备引擎三件套（复用官方 zip 或从 jcode 仓编译） ------------------
+# ---- 4. 准备引擎三件套（显式授权复用包，或从 jcode 仓编译） ------------------
+$engineSource = if ($ReuseEngineZip) { 'reuse-engine-zip' } else { 'jcode-repo-build' }
+$jcodeCommit = $null
+$jcodeRepoRemote = $null
+if ($ReuseEngineZip) {
+    if ($ExpectedJcodeCommit) { $jcodeCommit = $ExpectedJcodeCommit; Write-Host "复用引擎声明的 jcode 提交（调用方提供，zip 本身不可验证）：$jcodeCommit" }
+    else { $jcodeCommit = 'unverified-reuse-zip' }
+} else {
+    $jcodeRepoRemote = Get-GitValue $JcodeRepo @('remote', 'get-url', 'origin')
+    $jcodeCommit = Get-GitValue $JcodeRepo @('rev-parse', 'HEAD')
+    if ($jcodeCommit) { $jcodeCommit = $jcodeCommit.ToLowerInvariant() }
+    if ($ExpectedJcodeCommit -and $jcodeCommit -ne $ExpectedJcodeCommit) {
+        throw "jcode 仓库提交与期望不一致：repo=$jcodeCommit expected=$ExpectedJcodeCommit（$JcodeRepo）"
+    }
+    if (-not $jcodeCommit) { Write-Warning "无法从 $JcodeRepo 读取 jcode 提交 SHA，build-provenance.json 将记为 unknown；CI 环境应提供 git 检出的 esseener/jcode。"; $jcodeCommit = 'unknown' }
+    if ($jcodeRepoRemote -and $jcodeRepoRemote -notmatch 'esseener/jcode') { Write-Warning "jcode 仓库 origin 不是 esseener/jcode（实际：$jcodeRepoRemote）；已按显式指定的 -JcodeRepo 本地构建并将该 remote 写入溯源，请确认这是有意为之。" }
+    Write-Host "jcode 引擎溯源：commit=$jcodeCommit remote=$jcodeRepoRemote"
+}
 if ($ReuseEngineZip) {
     if (-not (Test-Path -LiteralPath $ReuseEngineZip)) {
         throw "未找到引擎复用包：$ReuseEngineZip"
     }
-    Write-Host "[2/5] 从官方包复用 jcode.exe 与 jcode-harness-api-bridge.exe：$ReuseEngineZip"
+    Write-Host "[2/5] 从引擎复用包提取 jcode.exe 与 jcode-harness-api-bridge.exe：$ReuseEngineZip（来源模式：$engineSource）"
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zipHandle = [System.IO.Compression.ZipFile]::OpenRead($ReuseEngineZip)
     try {
@@ -181,6 +242,25 @@ if ($actualFiles.Count -ne $expectedFiles.Count -or (Compare-Object $actualFiles
     throw "staging 文件集不符合 5 文件结构：$($actualFiles -join ', ')"
 }
 
+# 运行已暂存的 jcode.exe --version 记录版本输出（复用包路径同样必须通过此项）。
+$stagedJcodeExe = Join-Path $stage 'jcode.exe'
+$jcodeVersionOutput = (& $stagedJcodeExe --version 2>&1 | Out-String).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $jcodeVersionOutput) {
+    throw "无法从暂存的 jcode.exe 读取版本（jcode.exe --version 失败，退出码 $LASTEXITCODE）：$jcodeVersionOutput"
+}
+$jcodeVersionLine = @(($jcodeVersionOutput -split "`r?`n") | Where-Object { $_.Trim() } | Select-Object -First 1)[0].Trim()
+if ($ExpectedJcodeVersion -and $jcodeVersionOutput -notmatch [regex]::Escape($ExpectedJcodeVersion)) {
+    throw "jcode.exe --version 与期望不一致：expected 包含 '$ExpectedJcodeVersion'，实际输出：$jcodeVersionLine"
+}
+Write-Host "jcode.exe --version：$jcodeVersionLine"
+if (-not $ExpectedJcodeVersion -and $engineSource -eq 'reuse-engine-zip') {
+    Write-Warning '复用引擎包时未提供 -ExpectedJcodeVersion：仅记录实际输出，不做版本匹配校验。'
+}
+$oiioCommit = [Environment]::GetEnvironmentVariable('OIIO_COMMIT')
+if (-not $oiioCommit) { $oiioCommit = Get-GitValue $Root @('rev-parse', 'HEAD') }
+if (-not $oiioCommit) { $oiioCommit = 'unknown' }
+$oiioCommit = $oiioCommit.Trim().ToLowerInvariant()
+
 # ---- 5. 绿色包 zip + 校验 + 自动更新元数据 ---------------------------------
 Write-Host '[3/5] 生成绿色包并校验...'
 $zipName = "oiio-$Version-windows-$Arch.zip"
@@ -198,6 +278,24 @@ $sumsPath = Join-Path $OutDir 'SHA256SUMS-windows'
 $latestPath = Join-Path $OutDir 'latest.json'
 $latestJson = '{"tag_name":"desktop-v' + $Version + '"}' + "`n"
 [System.IO.File]::WriteAllText($latestPath, $latestJson, $Utf8NoBom)
+
+$provenancePath = Join-Path $OutDir 'build-provenance.json'
+$provenance = [ordered]@{
+    oiio_version = $Version
+    oiio_commit = $oiioCommit
+    jcode_commit = $jcodeCommit
+    jcode_requested_commit = $ExpectedJcodeCommit
+    jcode_version_output = $jcodeVersionLine
+    jcode_expected_version = $ExpectedJcodeVersion
+    jcode_repo_remote = $jcodeRepoRemote
+    engine_source = $engineSource
+    reuse_engine_zip = $(if ($ReuseEngineZip) { $ReuseEngineZip } else { $null })
+    target = $Target
+    zip_name = $zipName
+    zip_sha256 = $zipHash
+}
+[System.IO.File]::WriteAllText($provenancePath, (($provenance | ConvertTo-Json -Depth 5) + "`n"), $Utf8NoBom)
+Write-Host "构建溯源：$provenancePath（oiio=$oiioCommit jcode=$jcodeCommit engine_source=$engineSource）"
 
 # ---- 6. Inno Setup 中文安装包 ---------------------------------------------
 $setupName = "oiio-$Version-windows-$Arch-cn-setup.exe"
@@ -248,3 +346,7 @@ if (Test-Path -LiteralPath $setupPath) {
 Write-Host ("绿色包校验：通过（verify-release-package.py --target {0}）" -f $Target)
 Write-Host ("SHA256    ：{0}  {1}" -f $zipHash, $zipName)
 Write-Host ("自动更新  ：tag_name = desktop-v{0}" -f $Version)
+Write-Host ("构建溯源  ：{0}" -f $provenancePath)
+Write-Host ("OiiO 提交 ：{0}" -f $oiioCommit)
+Write-Host ("jcode 提交：{0}（来源：{1}）" -f $jcodeCommit, $engineSource)
+Write-Host ("jcode 版本：{0}" -f $jcodeVersionLine)
