@@ -2313,96 +2313,10 @@ fn spawn_error_message(error: &std::io::Error) -> String {
     }
 }
 
-/// Parse `tasklist /FO CSV` output and verify the image name: only a row whose
-/// first column contains `jcode-weixin-bridge` (case-insensitive) and whose second
-/// column equals `pid` counts, so a reused PID owned by an unrelated process is never killed.
-#[cfg(windows)]
-fn tasklist_csv_matches_bridge(csv: &str, pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let expected_pid = pid.to_string();
-    for line in csv.lines() {
-        let fields = parse_csv_fields(line);
-        if fields.len() >= 2
-            && fields[1].trim() == expected_pid
-            && fields[0]
-                .trim()
-                .to_ascii_lowercase()
-                .contains("jcode-weixin-bridge")
-        {
-            return true;
-        }
-    }
-    false
-}
-
-/// Minimal CSV field parser handling quoted fields and doubled-quote escapes.
-#[cfg(windows)]
-fn parse_csv_fields(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    current.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                current.push(ch);
-            }
-        } else if ch == '"' {
-            in_quotes = true;
-        } else if ch == ',' {
-            fields.push(std::mem::take(&mut current));
-        } else {
-            current.push(ch);
-        }
-    }
-    fields.push(current);
-    fields
-}
-
-#[cfg(windows)]
+/// Verify that `pid` is alive and belongs to `jcode-weixin-bridge` via native
+/// OS APIs (zero subprocess overhead, preventing UI-thread stalls on Windows).
 fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let filter = format!("PID eq {pid}");
-    let mut command = Command::new("tasklist");
-    command
-        .args(["/FI", filter.as_str(), "/NH", "/FO", "CSV"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    crate::platform::no_console_window(&mut command);
-    match command.output() {
-        Ok(output) => {
-            tasklist_csv_matches_bridge(&String::from_utf8_lossy(&output.stdout), pid)
-        }
-        Err(_) => false,
-    }
-}
-
-#[cfg(not(windows))]
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let pid_arg = pid.to_string();
-    Command::new("kill")
-        .args(["-0", pid_arg.as_str()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false)
+    jcode_desktop_sys::is_process_running_matching_image(pid, "jcode-weixin-bridge")
 }
 
 #[cfg(windows)]

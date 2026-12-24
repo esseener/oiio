@@ -43,6 +43,27 @@ impl PromptLayout {
         None
     }
 
+    /// Like [`Self::position_for_index`], but clamps an out-of-range index to
+    /// the end of the last shaped line so IME coordinate queries between an
+    /// edit and the next paint never fail with `None`.
+    pub(super) fn position_for_index_clamped(
+        &self,
+        index: usize,
+        line_height: Pixels,
+    ) -> Option<Point<Pixels>> {
+        if let Some(pos) = self.position_for_index(index, line_height) {
+            return Some(pos);
+        }
+        let last = self.lines.last()?;
+        let top = self.lines[..self.lines.len().saturating_sub(1)]
+            .iter()
+            .fold(px(0.), |acc, line| {
+                acc + line_height * (line.wrap_boundaries().len() + 1)
+            });
+        last.position_for_index(last.len(), line_height)
+            .map(|position| position + point(px(0.), top))
+    }
+
     pub(super) fn closest_index_for_position(
         &self,
         position: Point<Pixels>,

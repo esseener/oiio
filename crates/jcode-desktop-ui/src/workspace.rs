@@ -893,6 +893,9 @@ pub struct Workspace {
     sessions: Vec<jcode_sdk::SessionInfo>,
     /// Past rows belong to this window only, never the durable session catalog.
     sidebar_closed_sessions: HashSet<String>,
+    /// Sessions permanently deleted from Settings during this run; blocks stale
+    /// in-flight catalog or daemon presence polls from resurrecting them.
+    deleted_sessions: HashSet<String>,
     /// Rebuild missing history once, not on every background catalog poll.
     seed_sidebar_past: bool,
     /// Sessions the shared daemon is running a turn for right now, from its
@@ -1341,6 +1344,7 @@ impl Workspace {
             coach_display_hint: None,
             sessions: Vec::new(),
             sidebar_closed_sessions: HashSet::new(),
+            deleted_sessions: HashSet::new(),
             // Normal quit removes the crash checkpoint. A cold launch (also
             // Finder/Sparkle after an update) must not depend on that file.
             seed_sidebar_past: launch_mode == jcode_desktop_api::LaunchMode::Workspace,
@@ -1785,6 +1789,7 @@ impl Workspace {
             coach_display_hint: None,
             sessions: Vec::new(),
             sidebar_closed_sessions: HashSet::new(),
+            deleted_sessions: HashSet::new(),
             seed_sidebar_past: false,
             daemon_running: HashMap::new(),
             swarm_global_status: (true, 3, "xhigh".into()),
@@ -2401,6 +2406,9 @@ impl Workspace {
     /// sidebar and every open panel for no user-visible result.
     fn apply(&mut self, mut update: Update, cx: &mut Context<Self>) -> bool {
         if let Update::Sessions { sessions } = &mut update {
+            if !self.deleted_sessions.is_empty() {
+                sessions.retain(|session| !self.deleted_sessions.contains(&session.session_id));
+            }
             // A desktop window can disappear while its daemon-owned sessions keep
             // running. Those panels are restored from the workspace snapshot before
             // the asynchronous session catalog arrives. Older runtimes and bounded
@@ -2408,7 +2416,9 @@ impl Workspace {
             // from the sidebar.
             for slot in &self.slots {
                 let panel = slot.panel.read(cx);
-                if !panel.session_id.starts_with("session_")
+                if slot.closing
+                    || self.deleted_sessions.contains(&panel.session_id)
+                    || !panel.session_id.starts_with("session_")
                     || sessions
                         .iter()
                         .any(|session| session.session_id == panel.session_id)
@@ -5033,7 +5043,9 @@ impl Workspace {
             && !self.slots[closed].panel.read(cx).is_machines()
             && self.slots[closed].panel.read(cx).preview_state.is_none()
         {
-            self.sidebar_closed_sessions.insert(session_id.clone());
+            if !self.deleted_sessions.contains(&session_id) {
+                self.sidebar_closed_sessions.insert(session_id.clone());
+            }
             self.bridge.send(Command::Unwatch { session_id });
         }
         if self.previous == Some(closed_id) {
@@ -6903,9 +6915,187 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn purge_sessions(
+        &mut self,
+        session_ids: Vec<String>,
+        project_key: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for session_id in session_ids {
+            let trimmed = session_id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                unique.push(trimmed.to_owned());
+            }
+        }
+        let project_key = project_key
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty());
+
+        for id in &unique {
+            self.deleted_sessions.insert(id.clone());
+        }
+
+        if !unique.is_empty() {
+            let open_ids: Vec<String> = self
+                .slots
+                .iter()
+                .filter(|slot| !slot.closing)
+                .filter_map(|slot| {
+                    let id = slot.panel.read(cx).session_id.clone();
+                    seen.contains(&id).then_some(id)
+                })
+                .collect();
+            if !self.single_panel && !open_ids.is_empty() {
+                self.close_sidebar_sessions(open_ids, window, cx);
+            }
+            self.sessions
+                .retain(|session| !seen.contains(&session.session_id));
+            self.sidebar_closed_sessions.retain(|id| !seen.contains(id));
+            self.daemon_running.retain(|id, _| !seen.contains(id));
+            self.sidebar_todo_progress.retain(|id, _| !seen.contains(id));
+            self.sidebar_selection.ids.retain(|id| !seen.contains(id));
+            if self
+                .sidebar_hovered_session
+                .as_deref()
+                .is_some_and(|id| seen.contains(id))
+            {
+                self.sidebar_hovered_session = None;
+            }
+            if self
+                .rename_editor
+                .as_ref()
+                .is_some_and(|editor| editor.targets_any(&seen, cx))
+            {
+                self.close_rename_editor(cx);
+            }
+            for id in &unique {
+                if let Err(error) = crate::config::unhide_session(id) {
+                    eprintln!("failed to unhide deleted session {id}: {error}");
+                }
+            }
+        }
+
+        if !unique.is_empty() || project_key.is_some() {
+            self.bridge.send(Command::DeleteSessions {
+                session_ids: unique,
+                project_key,
+            });
+        }
+    }
+
+    pub(super) fn delete_hidden_project(
+        &mut self,
+        delete_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut session_ids = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push_id = |id: String| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                session_ids.push(trimmed.to_owned());
+            }
+        };
+
+        let catalog = self.sessions.clone();
+        for session in &catalog {
+            let (project, _) = self.sidebar_projects.project(session);
+            if crate::harness::project_keys_match(&project.key, &delete_key)
+                || crate::harness::session_belongs_to_project(
+                    &session.session_id,
+                    session.working_dir.as_deref(),
+                    &delete_key,
+                )
+            {
+                push_id(session.session_id.clone());
+            }
+        }
+
+        let open_candidates: Vec<(String, Option<String>)> = self
+            .slots
+            .iter()
+            .filter(|slot| !slot.closing)
+            .filter_map(|slot| {
+                let panel = slot.panel.read(cx);
+                let is_real_session = panel.supports_voice()
+                    || panel.session_id.starts_with("session_")
+                    || panel.session_id.starts_with("ssh://");
+                is_real_session.then(|| (panel.session_id.clone(), panel.working_dir.clone()))
+            })
+            .collect();
+        for (session_id, working_dir) in open_candidates {
+            if crate::harness::session_belongs_to_project(
+                &session_id,
+                working_dir.as_deref(),
+                &delete_key,
+            ) {
+                push_id(session_id);
+            }
+        }
+
+        // In production, seed `deleted_sessions` with persisted + indexed IDs
+        // immediately so no in-flight catalog refresh can resurrect them after
+        // `unhide_project`. Tests keep filesystem access isolated.
+        if !cfg!(test) {
+            for session_id in crate::harness::session_ids_for_project(&delete_key) {
+                push_id(session_id);
+            }
+        }
+
+        self.purge_sessions(session_ids, Some(delete_key.clone()), window, cx);
+
+        if self.pinned_working_dir.as_deref().is_some_and(|dir| {
+            crate::harness::project_keys_match(dir, &delete_key)
+                || crate::harness::session_belongs_to_project("", Some(dir), &delete_key)
+        }) {
+            self.pinned_working_dir = None;
+            if let Err(error) = crate::config::clear_pinned_working_dir() {
+                eprintln!("failed to clear deleted pinned working dir: {error}");
+            }
+        }
+        self.sidebar_projects.forget_project(&delete_key);
+        if self
+            .sidebar_hovered_project
+            .as_deref()
+            .is_some_and(|hovered| crate::harness::project_keys_match(hovered, &delete_key))
+        {
+            self.sidebar_hovered_project = None;
+        }
+        if self
+            .project_rename_editor
+            .as_ref()
+            .is_some_and(|editor| editor.matches_project(&delete_key))
+        {
+            self.close_project_rename_editor(cx);
+        }
+        let _ = crate::config::set_project_alias(&delete_key, None);
+        if let Err(error) = crate::config::unhide_project(&delete_key) {
+            eprintln!("failed to remove hidden project: {error}");
+        }
+        cx.notify();
+    }
+
+    pub(super) fn delete_hidden_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.purge_sessions(vec![session_id], None, window, cx);
+        cx.notify();
+    }
+
     /// Replace the set of sessions the daemon is running. Retains the existing
     /// mark of a session that is still running so its animation continues.
     fn set_daemon_running(&mut self, running: HashSet<String>, cx: &mut Context<Self>) {
+        let running: HashSet<String> = running
+            .into_iter()
+            .filter(|id| !self.deleted_sessions.contains(id))
+            .collect();
         if running.len() == self.daemon_running.len()
             && running
                 .iter()
@@ -7069,7 +7259,8 @@ impl Workspace {
         let duplicate_catalog_ids = known.len() != catalog.len();
         for slot in self.slots.iter().filter(|slot| !slot.closing) {
             let panel = &sidebar_panels[&slot.panel.entity_id()];
-            if (panel.supports_voice() || panel.session_id.starts_with("ssh://"))
+            if !self.deleted_sessions.contains(&panel.session_id)
+                && (panel.supports_voice() || panel.session_id.starts_with("ssh://"))
                 && known.insert(panel.session_id.clone())
             {
                 catalog.push(jcode_sdk::SessionInfo {
@@ -7095,9 +7286,10 @@ impl Workspace {
         // Past contains the startup history and sessions closed in this
         // window. Later polls must not import unrelated sessions.
         catalog.retain(|session| {
-            open_marks.contains_key(&session.session_id)
-                || session.user_connected
-                || self.sidebar_closed_sessions.contains(&session.session_id)
+            !self.deleted_sessions.contains(&session.session_id)
+                && (open_marks.contains_key(&session.session_id)
+                    || session.user_connected
+                    || self.sidebar_closed_sessions.contains(&session.session_id))
         });
         let original_catalog = duplicate_catalog_ids.then(|| catalog.clone());
         // Sort the owned render catalog in place, avoiding a second session clone.
@@ -9354,403 +9546,418 @@ impl Workspace {
                         .text_color(Theme::global().TEXT_DIM)
                         .child(crate::tr("Current window")),
                 )
-            })
-            ;        settings = settings.child(
-            self.settings_group_header(cx, "appearance", crate::tr("Appearance & language")),
-        );
-        if self.settings_group_expanded("appearance") {
-            settings = settings.child(
-                div()
-                    .id("settings-language")
-                    .debug_selector(|| "settings-language".into())
-                    .flex_none()
-                    .px_2()
-                    .py_2()
-                    .rounded_sm()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .bg(Theme::global().PANEL_BG)
-                    .hover(|el| el.bg(Theme::global().TOOL_BG))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            let next = if jcode_desktop_i18n::is_zh() {
-                                jcode_desktop_i18n::Locale::En
-                            } else {
-                                jcode_desktop_i18n::Locale::ZhCn
-                            };
-                            jcode_desktop_i18n::set_locale(next);
-                            if let Err(error) =
-                                crate::config::persist_language(next.as_str())
-                            {
-                                eprintln!("failed to persist desktop language: {error}");
-                            }
-                            let panels: Vec<_> = this
-                                .slots
-                                .iter()
-                                .filter(|slot| !slot.closing)
-                                .map(|slot| slot.panel.clone())
-                                .collect();
-                            for panel in panels {
-                                panel.update(cx, |_, cx| cx.notify());
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(crate::tr("Interface language"))
-                    .child(
-                        div()
-                            .text_color(Theme::global().ACCENT)
-                            .child(if jcode_desktop_i18n::is_zh() {
-                                "简体中文"
-                            } else {
-                                "English"
-                            }),
-                    ));
-        settings = settings.child(
-            div()
-                .id("settings-text-scale")
-                .debug_selector(|| "settings-text-scale".into())
-                .flex_none()
-                .px_2()
-                .py_2()
-                .rounded_sm()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .bg(Theme::global().PANEL_BG)
-                .child(
+            });
+        let collapse_process = crate::config::display().collapse_process;
+        settings = settings.child(self.settings_group_section(
+            cx,
+            "appearance",
+            crate::tr("Appearance & language"),
+            |body, cx| {
+                body.child(
                     div()
+                        .id("settings-language")
+                        .debug_selector(|| "settings-language".into())
+                        .flex_none()
+                        .px_2()
+                        .py_2()
+                        .rounded_sm()
                         .flex()
                         .justify_between()
                         .items_center()
                         .gap_2()
-                        .child(crate::tr("Text scale"))
-                        .child(
-                            div()
-                                .id("settings-text-scale-percent")
-                                .debug_selector(|| "settings-text-scale-percent".into())
-                                .font_family(Theme::global().FONT_MONO)
-                                .text_color(Theme::global().ACCENT)
-                                .child(format!("{}%", crate::ui_scale::percent())),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .id("settings-text-scale-out")
-                                .debug_selector(|| "settings-text-scale-out".into())
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(Theme::global().TOOL_BG)
-                                .hover(|el| el.bg(Theme::global().HEADER_BG))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.apply_text_scale_step(-1, cx);
-                                    }),
-                                )
-                                .child("−"),
-                        )
-                        .child(
-                            div()
-                                .id("settings-text-scale-in")
-                                .debug_selector(|| "settings-text-scale-in".into())
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(Theme::global().TOOL_BG)
-                                .hover(|el| el.bg(Theme::global().HEADER_BG))
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.apply_text_scale_step(1, cx);
-                                    }),
-                                )
-                                .child("+"),
-                        )
-                        .child(
-                            div()
-                                .id("settings-text-scale-reset")
-                                .debug_selector(|| "settings-text-scale-reset".into())
-                                .px_2()
-                                .py_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .bg(Theme::global().TOOL_BG)
-                                .hover(|el| el.bg(Theme::global().HEADER_BG))
-                                .text_color(Theme::global().ACCENT)
-                                .on_mouse_down(
-                                    gpui::MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.apply_text_scale_value(
-                                            crate::config::DEFAULT_TEXT_SCALE,
-                                            cx,
-                                        );
-                                    }),
-                                )
-                                .child(crate::tr("Reset zoom")),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(crate::ui_scale::px(9.5))
-                        .text_color(Theme::global().TEXT_DIM)
-                        .child(crate::tr("Ctrl+Wheel to zoom · Ctrl+0 to reset")),
-                ),
-        );
-        }
-        let collapse_process = crate::config::display().collapse_process;
-        if self.settings_group_expanded("appearance") {
-        settings = settings.child(
-            div()
-                .id("settings-collapse-process")
-                .debug_selector(|| "settings-collapse-process".into())
-                .flex_none()
-                .px_2()
-                .py_2()
-                .rounded_sm()
-                .flex()
-                .justify_between()
-                .items_center()
-                .gap_2()
-                .cursor_pointer()
-                .bg(Theme::global().PANEL_BG)
-                .hover(|el| el.bg(Theme::global().TOOL_BG))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
-                    cx.listener(|_, _, _, cx| {
-                        let value = if crate::config::display().collapse_process {
-                            "off"
-                        } else {
-                            "on"
-                        };
-                        if let Err(error) =
-                            crate::config::set_display("collapse_process", value)
-                        {
-                            eprintln!("failed to persist collapse_process setting: {error}");
-                        }
-                        cx.refresh_windows();
-                        cx.notify();
-                    }),
-                )
-                .child(crate::tr("Collapse thinking & tool steps"))
-                .child(
-                    div()
-                        .text_color(if collapse_process {
-                            Theme::global().ACCENT
-                        } else {
-                            Theme::global().TEXT_DIM
-                        })
-                        .child(if collapse_process {
-                            if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
-                        } else if jcode_desktop_i18n::is_zh() {
-                            "关"
-                        } else {
-                            "Off"
-                        }),
-                ),
-        );
-        }
-        settings = settings.child(
-            self.settings_group_header(cx, "models", crate::tr("Models & accounts")),
-        );
-        if self.settings_group_expanded("models") {
-            settings = settings.child(self.settings_modal_entry(
-                cx,
-                "settings-open-providers-modal",
-                crate::tr("Models & Providers"),
-                crate::tr("Manage custom API relays and channel visibility"),
-                workspace_settings_modals::ModalKind::Providers,
-            ));
-            settings = settings.child(self.settings_modal_entry(
-                cx,
-                "settings-open-weixin-modal",
-                crate::tr("Weixin connection"),
-                crate::tr("Chat with oiio from WeChat"),
-                workspace_settings_modals::ModalKind::Weixin,
-            ));
-        }
-        settings = settings.child(
-            self.settings_group_header(cx, "shortcuts", crate::tr("Keyboard shortcuts")),
-        );
-        if self.settings_group_expanded("shortcuts") {
-            settings = settings.child(self.settings_modal_entry(
-                cx,
-                "settings-open-shortcuts-modal",
-                crate::tr("Keyboard shortcuts"),
-                crate::tr("View, record, reset or disable window shortcuts"),
-                workspace_settings_modals::ModalKind::Shortcuts,
-            ));
-        }
-        settings = settings.child(
-            self.settings_group_header(cx, "workspace", crate::tr("Window & workspace")),
-        );
-        if self.settings_group_expanded("workspace") {
-        for (id, label, enabled) in [
-            ("settings-minimap", "Workspace minimap", self.show_minimap),
-            (
-                "settings-showcase",
-                "Show pressed shortcuts",
-                self.showcase_mode,
-            ),
-        ]
-        .into_iter()
-        .filter(|_| !self.single_panel)
-        {
-            settings = settings.child(
-                div()
-                    .id(id)
-                    .debug_selector(move || id.into())
-                    .flex_none()
-                    .px_2()
-                    .py_2()
-                    .rounded_sm()
-                    .flex()
-                    .justify_between()
-                    .gap_2()
-                    .cursor_pointer()
-                    .bg(Theme::global().PANEL_BG)
-                    .hover(|el| el.bg(Theme::global().TOOL_BG))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            if id == "settings-minimap" {
-                                this.show_minimap = !this.show_minimap;
-                                cx.notify();
-                            } else {
-                                this.toggle_showcase(&ToggleShowcase, window, cx);
-                            }
-                        }),
-                    )
-                    .child(crate::tr(label))
-                    .child(
-                        div()
-                            .text_color(if enabled {
-                                Theme::global().ACCENT
-                            } else {
-                                Theme::global().TEXT_DIM
-                            })
-                            .child(if enabled {
-                                if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
-                            } else if jcode_desktop_i18n::is_zh() {
-                                "关"
-                            } else {
-                                "Off"
-                            }),
-                    ),
-            );
-        }
-        }
-        if !self.single_panel && self.settings_group_expanded("workspace") {
-            let folder_tabs = self.layout_mode == crate::config::LayoutMode::FolderTabs;
-            settings = settings.child(
-                div()
-                    .id("settings-folder-tabs")
-                    .debug_selector(|| "settings-folder-tabs".into())
-                    .flex_none()
-                    .px_2()
-                    .py_2()
-                    .rounded_sm()
-                    .flex()
-                    .justify_between()
-                    .gap_2()
-                    .cursor_pointer()
-                    .bg(Theme::global().PANEL_BG)
-                    .hover(|el| el.bg(Theme::global().TOOL_BG))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.layout_mode =
-                                if this.layout_mode == crate::config::LayoutMode::FolderTabs {
-                                    crate::config::LayoutMode::Normal
+                        .cursor_pointer()
+                        .bg(Theme::global().PANEL_BG)
+                        .hover(|el| el.bg(Theme::global().TOOL_BG))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                let next = if jcode_desktop_i18n::is_zh() {
+                                    jcode_desktop_i18n::Locale::En
                                 } else {
-                                    crate::config::LayoutMode::FolderTabs
+                                    jcode_desktop_i18n::Locale::ZhCn
                                 };
-                            this.camera_dirty.fill(true);
-                            if let Err(error) = crate::config::persist_layout_mode(this.layout_mode)
-                            {
-                                eprintln!("failed to persist workspace layout mode: {error}");
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(crate::tr("Workspace layout"))
-                    .child(
-                        div()
-                            .text_color(if folder_tabs {
-                                Theme::global().ACCENT
-                            } else {
-                                Theme::global().TEXT_DIM
-                            })
-                            .child(crate::tr(if folder_tabs { "Folder tabs" } else { "Normal" })),
-                    ),
-            );
-        }
-        if cfg!(target_os = "windows") && self.settings_group_expanded("workspace") {
-            let close_to_tray = crate::config::close_to_tray_enabled();
-            settings = settings.child(
-                div()
-                    .id("settings-close-to-tray")
-                    .debug_selector(|| "settings-close-to-tray".into())
-                    .flex_none()
-                    .px_2()
-                    .py_2()
-                    .rounded_sm()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .cursor_pointer()
-                    .bg(Theme::global().PANEL_BG)
-                    .hover(|el| el.bg(Theme::global().TOOL_BG))
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|_, _, _, cx| {
-                            let next = !crate::config::close_to_tray_enabled();
-                            if let Err(error) = crate::config::set_close_to_tray(next) {
-                                eprintln!("failed to persist tray preference: {error}");
-                            }
-                            cx.notify();
-                        }),
-                    )
-                    .child(if jcode_desktop_i18n::is_zh() {
-                        "关闭窗口时缩进托盘驻守"
-                    } else {
-                        "Minimize to system tray on close"
-                    })
-                    .child(
-                        div()
-                            .text_color(if close_to_tray {
-                                Theme::global().ACCENT
-                            } else {
-                                Theme::global().TEXT_DIM
-                            })
-                            .child(if close_to_tray {
-                                if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
-                            } else if jcode_desktop_i18n::is_zh() {
-                                "关"
-                            } else {
-                                "Off"
+                                jcode_desktop_i18n::set_locale(next);
+                                if let Err(error) =
+                                    crate::config::persist_language(next.as_str())
+                                {
+                                    eprintln!("failed to persist desktop language: {error}");
+                                }
+                                let panels: Vec<_> = this
+                                    .slots
+                                    .iter()
+                                    .filter(|slot| !slot.closing)
+                                    .map(|slot| slot.panel.clone())
+                                    .collect();
+                                for panel in panels {
+                                    panel.update(cx, |_, cx| cx.notify());
+                                }
+                                cx.notify();
                             }),
+                        )
+                        .child(crate::tr("Interface language"))
+                        .child(
+                            div()
+                                .text_color(Theme::global().ACCENT)
+                                .child(if jcode_desktop_i18n::is_zh() {
+                                    "简体中文"
+                                } else {
+                                    "English"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-text-scale")
+                        .debug_selector(|| "settings-text-scale".into())
+                        .flex_none()
+                        .px_2()
+                        .py_2()
+                        .rounded_sm()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .bg(Theme::global().PANEL_BG)
+                        .child(
+                            div()
+                                .flex()
+                                .justify_between()
+                                .items_center()
+                                .gap_2()
+                                .child(crate::tr("Text scale"))
+                                .child(
+                                    div()
+                                        .id("settings-text-scale-percent")
+                                        .debug_selector(|| "settings-text-scale-percent".into())
+                                        .font_family(Theme::global().FONT_MONO)
+                                        .text_color(Theme::global().ACCENT)
+                                        .child(format!("{}%", crate::ui_scale::percent())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .id("settings-text-scale-out")
+                                        .debug_selector(|| "settings-text-scale-out".into())
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(Theme::global().TOOL_BG)
+                                        .hover(|el| el.bg(Theme::global().HEADER_BG))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.apply_text_scale_step(-1, cx);
+                                            }),
+                                        )
+                                        .child("−"),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-text-scale-in")
+                                        .debug_selector(|| "settings-text-scale-in".into())
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(Theme::global().TOOL_BG)
+                                        .hover(|el| el.bg(Theme::global().HEADER_BG))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.apply_text_scale_step(1, cx);
+                                            }),
+                                        )
+                                        .child("+"),
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-text-scale-reset")
+                                        .debug_selector(|| "settings-text-scale-reset".into())
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .bg(Theme::global().TOOL_BG)
+                                        .hover(|el| el.bg(Theme::global().HEADER_BG))
+                                        .text_color(Theme::global().ACCENT)
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.apply_text_scale_value(
+                                                    crate::config::DEFAULT_TEXT_SCALE,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(crate::tr("Reset zoom")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::ui_scale::px(9.5))
+                                .text_color(Theme::global().TEXT_DIM)
+                                .child(crate::tr("Ctrl+Wheel to zoom · Ctrl+0 to reset")),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-collapse-process")
+                        .debug_selector(|| "settings-collapse-process".into())
+                        .flex_none()
+                        .px_2()
+                        .py_2()
+                        .rounded_sm()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(Theme::global().PANEL_BG)
+                        .hover(|el| el.bg(Theme::global().TOOL_BG))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
+                                let value = if crate::config::display().collapse_process {
+                                    "off"
+                                } else {
+                                    "on"
+                                };
+                                if let Err(error) =
+                                    crate::config::set_display("collapse_process", value)
+                                {
+                                    eprintln!(
+                                        "failed to persist collapse_process setting: {error}"
+                                    );
+                                }
+                                cx.refresh_windows();
+                                cx.notify();
+                            }),
+                        )
+                        .child(crate::tr("Collapse thinking & tool steps"))
+                        .child(
+                            div()
+                                .text_color(if collapse_process {
+                                    Theme::global().ACCENT
+                                } else {
+                                    Theme::global().TEXT_DIM
+                                })
+                                .child(if collapse_process {
+                                    if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
+                                } else if jcode_desktop_i18n::is_zh() {
+                                    "关"
+                                } else {
+                                    "Off"
+                                }),
+                        ),
+                )
+            },
+        ));
+        settings = settings.child(self.settings_group_section(
+            cx,
+            "models",
+            crate::tr("Models & accounts"),
+            |body, cx| {
+                body.child(self.settings_modal_entry(
+                    cx,
+                    "settings-open-providers-modal",
+                    crate::tr("Models & Providers"),
+                    crate::tr("Manage custom API relays and channel visibility"),
+                    workspace_settings_modals::ModalKind::Providers,
+                ))
+                .child(self.settings_modal_entry(
+                    cx,
+                    "settings-open-weixin-modal",
+                    crate::tr("Weixin connection"),
+                    crate::tr("Chat with oiio from WeChat"),
+                    workspace_settings_modals::ModalKind::Weixin,
+                ))
+            },
+        ));
+        settings = settings.child(self.settings_group_section(
+            cx,
+            "shortcuts",
+            crate::tr("Keyboard shortcuts"),
+            |body, cx| {
+                body.child(self.settings_modal_entry(
+                    cx,
+                    "settings-open-shortcuts-modal",
+                    crate::tr("Keyboard shortcuts"),
+                    crate::tr("View, record, reset or disable window shortcuts"),
+                    workspace_settings_modals::ModalKind::Shortcuts,
+                ))
+            },
+        ));
+        settings = settings.child(self.settings_group_section(
+            cx,
+            "workspace",
+            crate::tr("Window & workspace"),
+            |mut body, cx| {
+                for (id, label, enabled) in [
+                    ("settings-minimap", "Workspace minimap", self.show_minimap),
+                    (
+                        "settings-showcase",
+                        "Show pressed shortcuts",
+                        self.showcase_mode,
                     ),
-            );
-        }
-        let hidden_projects = crate::config::hidden_projects();
-        if !hidden_projects.is_empty() && self.settings_group_expanded("workspace") {
-            let zh = jcode_desktop_i18n::is_zh();
-            settings = settings.child(
+                ]
+                .into_iter()
+                .filter(|_| !self.single_panel)
+                {
+                    body = body.child(
+                        div()
+                            .id(id)
+                            .debug_selector(move || id.into())
+                            .flex_none()
+                            .px_2()
+                            .py_2()
+                            .rounded_sm()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .bg(Theme::global().PANEL_BG)
+                            .hover(|el| el.bg(Theme::global().TOOL_BG))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    if id == "settings-minimap" {
+                                        this.show_minimap = !this.show_minimap;
+                                        cx.notify();
+                                    } else {
+                                        this.toggle_showcase(&ToggleShowcase, window, cx);
+                                    }
+                                }),
+                            )
+                            .child(crate::tr(label))
+                            .child(
+                                div()
+                                    .text_color(if enabled {
+                                        Theme::global().ACCENT
+                                    } else {
+                                        Theme::global().TEXT_DIM
+                                    })
+                                    .child(if enabled {
+                                        if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
+                                    } else if jcode_desktop_i18n::is_zh() {
+                                        "关"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
+                    );
+                }
+                if !self.single_panel {
+                    let folder_tabs = self.layout_mode == crate::config::LayoutMode::FolderTabs;
+                    body = body.child(
+                        div()
+                            .id("settings-folder-tabs")
+                            .debug_selector(|| "settings-folder-tabs".into())
+                            .flex_none()
+                            .px_2()
+                            .py_2()
+                            .rounded_sm()
+                            .flex()
+                            .justify_between()
+                            .gap_2()
+                            .cursor_pointer()
+                            .bg(Theme::global().PANEL_BG)
+                            .hover(|el| el.bg(Theme::global().TOOL_BG))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.layout_mode = if this.layout_mode
+                                        == crate::config::LayoutMode::FolderTabs
+                                    {
+                                        crate::config::LayoutMode::Normal
+                                    } else {
+                                        crate::config::LayoutMode::FolderTabs
+                                    };
+                                    this.camera_dirty.fill(true);
+                                    if let Err(error) =
+                                        crate::config::persist_layout_mode(this.layout_mode)
+                                    {
+                                        eprintln!(
+                                            "failed to persist workspace layout mode: {error}"
+                                        );
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(crate::tr("Workspace layout"))
+                            .child(
+                                div()
+                                    .text_color(if folder_tabs {
+                                        Theme::global().ACCENT
+                                    } else {
+                                        Theme::global().TEXT_DIM
+                                    })
+                                    .child(crate::tr(if folder_tabs {
+                                        "Folder tabs"
+                                    } else {
+                                        "Normal"
+                                    })),
+                            ),
+                    );
+                }
+                if cfg!(target_os = "windows") {
+                    let close_to_tray = crate::config::close_to_tray_enabled();
+                    body = body.child(
+                        div()
+                            .id("settings-close-to-tray")
+                            .debug_selector(|| "settings-close-to-tray".into())
+                            .flex_none()
+                            .px_2()
+                            .py_2()
+                            .rounded_sm()
+                            .flex()
+                            .justify_between()
+                            .items_center()
+                            .gap_2()
+                            .cursor_pointer()
+                            .bg(Theme::global().PANEL_BG)
+                            .hover(|el| el.bg(Theme::global().TOOL_BG))
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|_, _, _, cx| {
+                                    let next = !crate::config::close_to_tray_enabled();
+                                    if let Err(error) = crate::config::set_close_to_tray(next) {
+                                        eprintln!("failed to persist tray preference: {error}");
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if jcode_desktop_i18n::is_zh() {
+                                "关闭窗口时缩进托盘驻守"
+                            } else {
+                                "Minimize to system tray on close"
+                            })
+                            .child(
+                                div()
+                                    .text_color(if close_to_tray {
+                                        Theme::global().ACCENT
+                                    } else {
+                                        Theme::global().TEXT_DIM
+                                    })
+                                    .child(if close_to_tray {
+                                        if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
+                                    } else if jcode_desktop_i18n::is_zh() {
+                                        "关"
+                                    } else {
+                                        "Off"
+                                    }),
+                            ),
+                    );
+                }
+                let hidden_projects = crate::config::hidden_projects();
+                if !hidden_projects.is_empty() {
+                    let zh = jcode_desktop_i18n::is_zh();
+                    body = body.child(
                 div()
                     .flex()
                     .flex_col()
@@ -9867,32 +10074,13 @@ impl Workspace {
                                         .hover(|el| el.bg(Theme::global().PANEL_BG))
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
-                                            cx.listener(move |_, _, _, cx| {
+                                            cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                let session_ids = crate::harness::session_ids_for_project(
-                                                    &delete_key,
+                                                this.delete_hidden_project(
+                                                    delete_key.clone(),
+                                                    window,
+                                                    cx,
                                                 );
-                                                for session_id in session_ids {
-                                                    if let Err(error) = crate::config::delete_hidden_session(
-                                                        &session_id,
-                                                    ) {
-                                                        eprintln!(
-                                                            "failed to delete project session {session_id}: {error}"
-                                                        );
-                                                    }
-                                                }
-                                                let _ = crate::config::set_project_alias(
-                                                    &delete_key,
-                                                    None,
-                                                );
-                                                if let Err(error) =
-                                                    crate::config::unhide_project(&delete_key)
-                                                {
-                                                    eprintln!(
-                                                        "failed to remove hidden project: {error}"
-                                                    );
-                                                }
-                                                cx.notify();
                                             }),
                                         )
                                         .child(if zh { "删除" } else { "Delete" })
@@ -9902,7 +10090,7 @@ impl Workspace {
             );
         }
         let hidden_sessions = crate::config::hidden_sessions();
-        if !hidden_sessions.is_empty() && self.settings_group_expanded("workspace") {
+        if !hidden_sessions.is_empty() {
             let zh = jcode_desktop_i18n::is_zh();
             let mut list = div()
                 .flex()
@@ -10026,16 +10214,13 @@ impl Workspace {
                                         .hover(|el| el.bg(Theme::global().PANEL_BG))
                                         .on_mouse_down(
                                             gpui::MouseButton::Left,
-                                            cx.listener(move |_, _, _, cx| {
+                                            cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
-                                                if let Err(error) =
-                                                    crate::config::delete_hidden_session(&id_for_delete)
-                                                {
-                                                    eprintln!(
-                                                        "failed to delete hidden session: {error}"
-                                                    );
-                                                }
-                                                cx.notify();
+                                                this.delete_hidden_session(
+                                                    id_for_delete.clone(),
+                                                    window,
+                                                    cx,
+                                                );
                                             }),
                                         )
                                         .child(if zh { "删除" } else { "Delete" }),
@@ -10043,217 +10228,360 @@ impl Workspace {
                         ),
                 );
             }
-            settings = settings.child(list);
+            body = body.child(list);
         }
-        settings = settings.child(
-            self.settings_group_header(cx, "tools", crate::tr("Tools & integrations")),
-        );
-        if self.settings_group_expanded("tools") {
-            let applet_settings = self.render_applet_settings(cx);
-            settings = settings
-            .child(self.render_sound_settings(cx))
-            .children(applet_settings)
-            .when(!self.single_panel, |el| {
-                el.child(
-                    div()
-                        .mt_1()
-                        .text_color(Theme::global().TEXT_DIM)
-                        .child(crate::tr("Swarm & orchestration")),
-                )
-                .child(
-                    div()
-                        .id("settings-open-orchestration")
-                        .debug_selector(|| "settings-open-orchestration".into())
-                        .flex_none()
-                        .px_2()
-                        .py_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(Theme::global().PANEL_BG)
-                        .hover(|el| el.bg(Theme::global().TOOL_BG))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_orchestration(&OpenOrchestration, window, cx);
-                            }),
+        body
+        }));
+        settings = settings.child(self.settings_group_section(
+            cx,
+            "tools",
+            crate::tr("Tools & integrations"),
+            |body, cx| {
+                let applet_settings = self.render_applet_settings(cx);
+                body.child(self.render_sound_settings(cx))
+                    .children(applet_settings)
+                    .when(!self.single_panel, |el| {
+                        el.child(
+                            div()
+                                .mt_1()
+                                .text_color(Theme::global().TEXT_DIM)
+                                .child(crate::tr("Swarm & orchestration")),
                         )
-                        .child(crate::tr("Open orchestration dashboard")),
-                )
-                .child(
-                    div()
-                        .id("settings-open-graphvis")
-                        .debug_selector(|| "settings-open-graphvis".into())
-                        .flex_none()
-                        .px_2()
-                        .py_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(Theme::global().PANEL_BG)
-                        .hover(|el| el.bg(Theme::global().TOOL_BG))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_active_graphvis(window, cx);
-                            }),
+                        .child(
+                            div()
+                                .id("settings-open-orchestration")
+                                .debug_selector(|| "settings-open-orchestration".into())
+                                .flex_none()
+                                .px_2()
+                                .py_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(Theme::global().PANEL_BG)
+                                .hover(|el| el.bg(Theme::global().TOOL_BG))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_orchestration(&OpenOrchestration, window, cx);
+                                    }),
+                                )
+                                .child(crate::tr("Open orchestration dashboard")),
                         )
-                        .child(crate::tr("Open swarm graph")),
-                )
-                .child(
-                    div()
-                        .id("settings-swarm-prompt")
-                        .debug_selector(|| "settings-swarm-prompt".into())
-                        .flex_none()
-                        .px_2()
-                        .py_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(Theme::global().PANEL_BG)
-                        .hover(|el| el.bg(Theme::global().TOOL_BG))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_swarm_prompt(window, cx);
-                            }),
+                        .child(
+                            div()
+                                .id("settings-open-graphvis")
+                                .debug_selector(|| "settings-open-graphvis".into())
+                                .flex_none()
+                                .px_2()
+                                .py_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(Theme::global().PANEL_BG)
+                                .hover(|el| el.bg(Theme::global().TOOL_BG))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_active_graphvis(window, cx);
+                                    }),
+                                )
+                                .child(crate::tr("Open swarm graph")),
                         )
-                        .child(crate::tr("Edit swarm routing prompt")),
-                )
-            })
-            .when(!self.single_panel, |el| {
-                el.child(
-                    div()
-                        .id("settings-machines")
-                        .debug_selector(|| "settings-machines".into())
-                        .px_2()
-                        .py_2()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .bg(Theme::global().PANEL_BG)
-                        .hover(|el| el.bg(Theme::global().TOOL_BG))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_machines(window, cx);
-                            }),
+                        .child(
+                            div()
+                                .id("settings-swarm-prompt")
+                                .debug_selector(|| "settings-swarm-prompt".into())
+                                .flex_none()
+                                .px_2()
+                                .py_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(Theme::global().PANEL_BG)
+                                .hover(|el| el.bg(Theme::global().TOOL_BG))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_swarm_prompt(window, cx);
+                                    }),
+                                )
+                                .child(crate::tr("Edit swarm routing prompt")),
                         )
-                        .child(crate::tr("Machines and default new-panel location →")),
-                )
-            })
-            .when(!self.single_panel, |el| {
-                el.child(
+                    })
+                    .when(!self.single_panel, |el| {
+                        el.child(
+                            div()
+                                .id("settings-machines")
+                                .debug_selector(|| "settings-machines".into())
+                                .px_2()
+                                .py_2()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .bg(Theme::global().PANEL_BG)
+                                .hover(|el| el.bg(Theme::global().TOOL_BG))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_machines(window, cx);
+                                    }),
+                                )
+                                .child(crate::tr("Machines and default new-panel location →")),
+                        )
+                    })
+                    .when(!self.single_panel, |el| {
+                        el.child(
+                            div()
+                                .mt_2()
+                                .text_color(Theme::global().TEXT_DIM)
+                                .child(if jcode_desktop_i18n::is_zh() {
+                                    "外观（Glass）"
+                                } else {
+                                    "Appearance (Glass)"
+                                }),
+                        )
+                        .child(self.render_wallpaper_section(cx))
+                        .child(self.render_caret_motion_section(cx))
+                    })
+            },
+        ));
+        settings = settings.child(self.settings_group_section(
+            cx,
+            "about",
+            crate::tr("About & updates"),
+            |body, cx| {
+                body.child(
                     div()
-                        .mt_2()
-                        .text_color(Theme::global().TEXT_DIM)
-                        .child(if jcode_desktop_i18n::is_zh() { "外观（Glass）" } else { "Appearance (Glass)" }),
-                )
-                .child(self.render_wallpaper_section(cx))
-                .child(self.render_caret_motion_section(cx))
-            });
-        }
-        settings = settings.child(
-            self.settings_group_header(cx, "about", crate::tr("About & updates")),
-        );
-        if self.settings_group_expanded("about") {
-            settings = settings.child(
-                div()
-                    .id("settings-updates-about")
-                    .debug_selector(|| "settings-updates-about".into())
-                    .mt_2()
-                    .px_3()
-                    .py_3()
-                    .rounded_xl()
-                    .bg(Theme::global().PANEL_BG)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(crate::ui_scale::px(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(crate::tr("Software updates & about")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("settings-about-jcode")
-                                    .debug_selector(|| "settings-about-jcode".into())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("OiiO"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(crate::ui_scale::px(10.0))
-                                    .text_color(Theme::global().TEXT_DIM)
-                                    .child(format!("v{}", crate::build_info::VERSION)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(crate::ui_scale::px(11.0))
-                            .text_color(Theme::global().TEXT_DIM)
-                            .child(crate::tr(
-                                "Powered by Jcode core · Minimal, lightweight, fast",
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("settings-update-status")
-                            .debug_selector(|| "settings-update-status".into())
-                            .text_size(crate::ui_scale::px(11.0))
-                            .text_color(settings_status_color)
-                            .child(settings_status_text),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("settings-check-updates")
-                                    .debug_selector(|| "settings-check-updates".into())
-                                    .flex_none()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(Theme::global().TOOL_BG)
-                                    .text_color(if settings_busy {
-                                        Theme::global().TEXT_DIM
-                                    } else {
-                                        Theme::global().TEXT
-                                    })
-                                    .hover(|el| el.bg(Theme::global().PANEL_BG))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if crate::updates::current().is_busy()
-                                                || crate::updates::release_status()
-                                                    == crate::updates::ReleaseStatus::Checking
-                                            {
-                                                return;
-                                            }
-                                            crate::updates::note_user_check();
-                                            crate::updates::check_release_now();
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(crate::tr("Check OiiO updates")),
-                            )
-                            .when(
-                                settings_ready
-                                    || settings_failed
-                                    || (settings_newer && !settings_source),
-                                |el| {
+                        .id("settings-updates-about")
+                        .debug_selector(|| "settings-updates-about".into())
+                        .px_3()
+                        .py_3()
+                        .rounded_lg()
+                        .bg(Theme::global().PANEL_BG)
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(crate::ui_scale::px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(crate::tr("Software updates & about")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("settings-about-jcode")
+                                        .debug_selector(|| "settings-about-jcode".into())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child("OiiO"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(crate::ui_scale::px(10.0))
+                                        .text_color(Theme::global().TEXT_DIM)
+                                        .child(format!("v{}", crate::build_info::VERSION)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(crate::ui_scale::px(11.0))
+                                .text_color(Theme::global().TEXT_DIM)
+                                .child(crate::tr(
+                                    "Powered by Jcode core · Minimal, lightweight, fast",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("settings-update-status")
+                                .debug_selector(|| "settings-update-status".into())
+                                .text_size(crate::ui_scale::px(11.0))
+                                .text_color(settings_status_color)
+                                .child(settings_status_text),
+                        )
+                        .child(
+                            div()
+                                .id("settings-oiio-update-actions")
+                                .debug_selector(|| "settings-oiio-update-actions".into())
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("settings-check-updates")
+                                        .debug_selector(|| "settings-check-updates".into())
+                                        .flex_none()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Theme::global().TOOL_BG)
+                                        .text_color(if settings_busy {
+                                            Theme::global().TEXT_DIM
+                                        } else {
+                                            Theme::global().TEXT
+                                        })
+                                        .hover(|el| el.bg(Theme::global().PANEL_BG))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if crate::updates::current().is_busy()
+                                                    || crate::updates::release_status()
+                                                        == crate::updates::ReleaseStatus::Checking
+                                                {
+                                                    return;
+                                                }
+                                                crate::updates::note_user_check();
+                                                crate::updates::check_release_now();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(crate::tr("Check OiiO updates")),
+                                )
+                                .when(
+                                    settings_ready
+                                        || settings_failed
+                                        || (settings_newer && !settings_source),
+                                    |el| {
+                                        el.child(
+                                            div()
+                                                .id("settings-apply-update")
+                                                .debug_selector(|| "settings-apply-update".into())
+                                                .flex_none()
+                                                .px_3()
+                                                .py_1()
+                                                .rounded_full()
+                                                .cursor_pointer()
+                                                .bg(Theme::global().ACCENT)
+                                                .text_color(Theme::global().BG)
+                                                .hover(|el| {
+                                                    el.bg(Theme::global().ACCENT.opacity(0.85))
+                                                })
+                                                .on_mouse_down(
+                                                    gpui::MouseButton::Left,
+                                                    cx.listener(|_, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        if matches!(
+                                                            crate::updates::current(),
+                                                            crate::updates::UpdateState::ReadyToRestart {
+                                                                ..
+                                                            }
+                                                        ) {
+                                                            crate::updates::install_now();
+                                                        } else {
+                                                            Self::check_and_apply_update();
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(if settings_ready {
+                                                    crate::tr("Restart OiiO to apply update")
+                                                } else {
+                                                    crate::tr("Update OiiO")
+                                                }),
+                                        )
+                                    },
+                                )
+                                .child(
+                                    div()
+                                        .id("settings-open-changelog")
+                                        .debug_selector(|| "settings-open-changelog".into())
+                                        .flex_none()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Theme::global().TOOL_BG)
+                                        .text_color(Theme::global().ACCENT)
+                                        .hover(|el| el.bg(Theme::global().PANEL_BG))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_changelog(&OpenChangelog, window, cx);
+                                            }),
+                                        )
+                                        .child(crate::tr("Changelog")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("settings-kernel-divider")
+                                .debug_selector(|| "settings-kernel-divider".into())
+                                .w_full()
+                                .h(px(1.0))
+                                .my_1()
+                                .bg(Theme::global().PANEL_BORDER),
+                        )
+                        .child(
+                            div()
+                                .id("settings-kernel-heading")
+                                .debug_selector(|| "settings-kernel-heading".into())
+                                .text_size(crate::ui_scale::px(12.0))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(crate::tr("Jcode kernel")),
+                        )
+                        .child(
+                            div()
+                                .id("settings-kernel-local")
+                                .debug_selector(|| "settings-kernel-local".into())
+                                .text_size(crate::ui_scale::px(11.0))
+                                .text_color(Theme::global().TEXT_DIM)
+                                .child(kernel_local_text),
+                        )
+                        .child(
+                            div()
+                                .id("settings-kernel-update-status")
+                                .debug_selector(|| "settings-kernel-update-status".into())
+                                .text_size(crate::ui_scale::px(11.0))
+                                .text_color(kernel_status_color)
+                                .child(kernel_status_text),
+                        )
+                        .child(
+                            div()
+                                .id("settings-kernel-update-actions")
+                                .debug_selector(|| "settings-kernel-update-actions".into())
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .id("settings-kernel-check")
+                                        .debug_selector(|| "settings-kernel-check".into())
+                                        .flex_none()
+                                        .px_3()
+                                        .py_1()
+                                        .rounded_full()
+                                        .cursor_pointer()
+                                        .bg(Theme::global().TOOL_BG)
+                                        .text_color(if kernel_busy {
+                                            Theme::global().TEXT_DIM
+                                        } else {
+                                            Theme::global().TEXT
+                                        })
+                                        .hover(|el| el.bg(Theme::global().PANEL_BG))
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Left,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if crate::updates::kernel_update_busy() {
+                                                    return;
+                                                }
+                                                crate::updates::check_kernel_update_now(
+                                                    &mut || cx.notify(),
+                                                );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(crate::tr("Check Jcode updates")),
+                                )
+                                .when(kernel_can_apply, |el| {
                                     el.child(
                                         div()
-                                            .id("settings-apply-update")
-                                            .debug_selector(|| "settings-apply-update".into())
+                                            .id("settings-kernel-apply")
+                                            .debug_selector(|| "settings-kernel-apply".into())
                                             .flex_none()
                                             .px_3()
                                             .py_1()
@@ -10268,150 +10596,22 @@ impl Workspace {
                                                 gpui::MouseButton::Left,
                                                 cx.listener(|_, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    if matches!(
-                                                        crate::updates::current(),
-                                                        crate::updates::UpdateState::ReadyToRestart {
-                                                            ..
-                                                        }
-                                                    ) {
-                                                        crate::updates::install_now();
-                                                    } else {
-                                                        Self::check_and_apply_update();
+                                                    if crate::updates::kernel_update_busy() {
+                                                        return;
                                                     }
+                                                    crate::updates::check_and_apply_kernel_update(
+                                                        &mut || cx.notify(),
+                                                    );
                                                     cx.notify();
                                                 }),
                                             )
-                                            .child(if settings_ready {
-                                                crate::tr("Restart OiiO to apply update")
-                                            } else {
-                                                crate::tr("Update OiiO")
-                                            }),
+                                            .child(crate::tr("Update Jcode kernel")),
                                     )
-                                },
-                            )
-                            .child(
-                                div()
-                                    .id("settings-open-changelog")
-                                    .debug_selector(|| "settings-open-changelog".into())
-                                    .flex_none()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(Theme::global().TOOL_BG)
-                                    .text_color(Theme::global().ACCENT)
-                                    .hover(|el| el.bg(Theme::global().PANEL_BG))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_changelog(&OpenChangelog, window, cx);
-                                        }),
-                                    )
-                                    .child(crate::tr("Changelog")),
-                            )
-                    .child(div()
-                        .id("settings-kernel-divider")
-                        .debug_selector(|| "settings-kernel-divider".into())
-                        .h(px(1.0))
-                        .bg(Theme::global().PANEL_BORDER))
-                    .child(
-                        div()
-                            .id("settings-kernel-heading")
-                            .debug_selector(|| "settings-kernel-heading".into())
-                            .text_size(crate::ui_scale::px(12.0))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(crate::tr("Jcode kernel")),
-                    )
-                    .child(
-                        div()
-                            .id("settings-kernel-local")
-                            .debug_selector(|| "settings-kernel-local".into())
-                            .text_size(crate::ui_scale::px(11.0))
-                            .text_color(Theme::global().TEXT_DIM)
-                            .child(kernel_local_text),
-                    )
-                    .child(
-                        div()
-                            .id("settings-kernel-update-status")
-                            .debug_selector(|| "settings-kernel-update-status".into())
-                            .text_size(crate::ui_scale::px(11.0))
-                            .text_color(kernel_status_color)
-                            .child(kernel_status_text),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .id("settings-kernel-check")
-                                    .debug_selector(|| "settings-kernel-check".into())
-                                    .flex_none()
-                                    .px_3()
-                                    .py_1()
-                                    .rounded_full()
-                                    .cursor_pointer()
-                                    .bg(Theme::global().TOOL_BG)
-                                    .text_color(if kernel_busy {
-                                        Theme::global().TEXT_DIM
-                                    } else {
-                                        Theme::global().TEXT
-                                    })
-                                    .hover(|el| el.bg(Theme::global().PANEL_BG))
-                                    .on_mouse_down(
-                                        gpui::MouseButton::Left,
-                                        cx.listener(|_, _, _, cx| {
-                                            cx.stop_propagation();
-                                            if crate::updates::kernel_update_busy() {
-                                                return;
-                                            }
-                                            crate::updates::check_kernel_update_now(
-                                                &mut || cx.notify(),
-                                            );
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(crate::tr("Check Jcode updates")),
-                            )
-                            .when(kernel_can_apply, |el| {
-                                el.child(
-                                    div()
-                                        .id("settings-kernel-apply")
-                                        .debug_selector(|| "settings-kernel-apply".into())
-                                        .flex_none()
-                                        .px_3()
-                                        .py_1()
-                                        .rounded_full()
-                                        .cursor_pointer()
-                                        .bg(Theme::global().ACCENT)
-                                        .text_color(Theme::global().BG)
-                                        .hover(|el| {
-                                            el.bg(Theme::global().ACCENT.opacity(0.85))
-                                        })
-                                        .on_mouse_down(
-                                            gpui::MouseButton::Left,
-                                            cx.listener(|_, _, _, cx| {
-                                                cx.stop_propagation();
-                                                if crate::updates::kernel_update_busy() {
-                                                    return;
-                                                }
-                                                crate::updates::check_and_apply_kernel_update(
-                                                    &mut || cx.notify(),
-                                                );
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(crate::tr("Update Jcode kernel")),
-                                )
-                            }),
-                    )
-                    ),
-            )
-;
-        }
+                                }),
+                        ),
+                )
+            },
+        ));
         settings.into_any_element()
     }
 
@@ -19322,5 +19522,259 @@ mod zoom_tests {
         assert!((after_in - 1.1).abs() < 1e-4, "zoom in gave {after_in}");
         assert_eq!(collapse_after, !prev_collapse, "collapse row toggles the setting");
         assert!((after_reset - 1.0).abs() < 1e-4, "reset gave {after_reset}");
+    }
+
+    #[gpui::test]
+    fn settings_about_stacks_oiio_and_kernel_updates_vertically(cx: &mut gpui::TestAppContext) {
+        let (workspace, vcx) = setup(cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            window.dispatch_action(Box::new(crate::ui_actions::OpenSettings), cx);
+        });
+        vcx.run_until_parked();
+        workspace.update(vcx, |w, cx| {
+            w.settings_collapsed_groups.remove("about");
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        let tools_section = vcx
+            .debug_bounds("settings-section-tools")
+            .expect("Tools settings section card paints");
+        let about_section = vcx
+            .debug_bounds("settings-section-about")
+            .expect("About settings section card paints");
+        let about_body = vcx
+            .debug_bounds("settings-section-body-about")
+            .expect("Expanded About section body paints");
+        assert!(
+            about_section.origin.y > tools_section.bottom(),
+            "expanded About card ({:?}) must have clear vertical separation below Tools card ({:?})",
+            about_section,
+            tools_section
+        );
+        assert!(
+            about_body.origin.y >= about_section.origin.y
+                && about_body.bottom() <= about_section.bottom() + px(1.0),
+            "expanded About body ({:?}) must stay contained inside its section card ({:?})",
+            about_body,
+            about_section
+        );
+
+        let oiio_actions = vcx
+            .debug_bounds("settings-oiio-update-actions")
+            .expect("OiiO update actions row paints");
+        let kernel_divider = vcx
+            .debug_bounds("settings-kernel-divider")
+            .expect("Kernel update divider paints");
+        assert!(
+            kernel_divider.origin.y >= oiio_actions.bottom() - px(1.0),
+            "kernel divider ({:?}) must render below OiiO update actions ({:?}), not beside them",
+            kernel_divider,
+            oiio_actions
+        );
+    }
+
+    #[gpui::test]
+    fn settings_delete_hidden_project_purges_sessions_and_blocks_stale_resurrection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let doomed = base.join("doomed-repo");
+        let doomed_sub = doomed.join("packages").join("app");
+        let kept = base.join("kept-repo");
+        std::fs::create_dir_all(doomed.join(".git")).unwrap();
+        std::fs::create_dir_all(&doomed_sub).unwrap();
+        std::fs::create_dir_all(kept.join(".git")).unwrap();
+
+        let doomed_key = doomed.to_string_lossy().into_owned();
+        let doomed_sub_str = doomed_sub.to_string_lossy().into_owned();
+        let kept_key = kept.to_string_lossy().into_owned();
+
+        cx.update(|cx| crate::bind_workspace_keys(cx));
+        let (bridge, commands) = harness::spawn_recording();
+        let (workspace, vcx) = cx.add_window_view(|_, cx| {
+            let mut w = Workspace::for_test(learning::Coach::new(), cx);
+            w.set_test_bridge(bridge);
+            w.pinned_working_dir = Some(doomed_sub_str.clone());
+            w
+        });
+
+        let mut root_session =
+            crate::workspace::tests::session_info("session_del_proj_root", Some("Doomed Root"));
+        root_session.working_dir = Some(doomed_key.clone());
+        let mut sub_session =
+            crate::workspace::tests::session_info("session_del_proj_sub", Some("Doomed Sub"));
+        sub_session.working_dir = Some(doomed_sub_str.clone());
+        let mut kept_session =
+            crate::workspace::tests::session_info("session_del_proj_kept", Some("Kept"));
+        kept_session.working_dir = Some(kept_key.clone());
+
+        workspace.update(vcx, |w, cx| {
+            w.sidebar_closed_sessions.extend([
+                "session_del_proj_root".into(),
+                "session_del_proj_sub".into(),
+                "session_del_proj_kept".into(),
+            ]);
+            w.apply(
+                Update::Sessions {
+                    sessions: vec![
+                        root_session.clone(),
+                        sub_session.clone(),
+                        kept_session.clone(),
+                    ],
+                },
+                cx,
+            );
+            w.set_daemon_running(HashSet::from(["session_del_proj_sub".into()]), cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        // Hide the project from the sidebar, then delete it from Settings.
+        vcx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            workspace.update(cx, |w, cx| {
+                w.remove_sidebar_project(doomed_key.clone(), window, cx);
+            });
+            window.dispatch_action(Box::new(crate::ui_actions::OpenSettings), cx);
+        });
+        vcx.run_until_parked();
+        while commands.try_recv().is_ok() {}
+
+        let hidden_idx = crate::config::hidden_projects()
+            .iter()
+            .position(|key| crate::harness::project_keys_match(key, &doomed_key))
+            .expect("doomed project appears in Settings hidden projects");
+        let delete_selector: &'static str =
+            Box::leak(format!("settings-delete-project-{hidden_idx}").into_boxed_str());
+        super::tests::click_settings_control(vcx, delete_selector);
+
+        let mut delete_cmd = None;
+        while let Ok(command) = commands.try_recv() {
+            if let Command::DeleteSessions {
+                session_ids,
+                project_key,
+            } = command
+            {
+                delete_cmd = Some((session_ids, project_key));
+            }
+        }
+        let (mut sent_ids, sent_project) = delete_cmd.expect("DeleteSessions command dispatched");
+        sent_ids.sort();
+        assert_eq!(
+            sent_ids,
+            vec![
+                "session_del_proj_root".to_string(),
+                "session_del_proj_sub".to_string(),
+            ]
+        );
+        assert_eq!(sent_project.as_deref(), Some(doomed_key.as_str()));
+        assert!(!crate::config::is_project_hidden(&doomed_key));
+
+        // Simulate a stale in-flight catalog and daemon poll arriving right after Delete.
+        workspace.update(vcx, |w, cx| {
+            assert_eq!(w.pinned_working_dir, None);
+            w.apply(
+                Update::Sessions {
+                    sessions: vec![
+                        root_session.clone(),
+                        sub_session.clone(),
+                        kept_session.clone(),
+                    ],
+                },
+                cx,
+            );
+            w.set_daemon_running(HashSet::from(["session_del_proj_sub".into()]), cx);
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        workspace.read_with(vcx, |w, _| {
+            let ids: Vec<&str> = w.sessions.iter().map(|s| s.session_id.as_str()).collect();
+            assert_eq!(ids, vec!["session_del_proj_kept"]);
+            assert!(!w.sidebar_closed_sessions.contains("session_del_proj_root"));
+            assert!(!w.sidebar_closed_sessions.contains("session_del_proj_sub"));
+            assert!(!w.daemon_running.contains_key("session_del_proj_sub"));
+        });
+    }
+
+    #[gpui::test]
+    fn settings_delete_hidden_session_purges_and_blocks_stale_resurrection(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        cx.update(|cx| crate::bind_workspace_keys(cx));
+        let (bridge, commands) = harness::spawn_recording();
+        let (workspace, vcx) = cx.add_window_view(|_, cx| {
+            let mut w = Workspace::for_test(learning::Coach::new(), cx);
+            w.set_test_bridge(bridge);
+            w
+        });
+
+        let doomed = crate::workspace::tests::session_info("session_del_single_one", Some("Doomed"));
+        let kept = crate::workspace::tests::session_info("session_del_single_keep", Some("Kept"));
+        crate::config::hide_session(&doomed.session_id).unwrap();
+
+        workspace.update(vcx, |w, cx| {
+            w.sidebar_closed_sessions
+                .extend([doomed.session_id.clone(), kept.session_id.clone()]);
+            w.apply(
+                Update::Sessions {
+                    sessions: vec![doomed.clone(), kept.clone()],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        vcx.update(|window, cx| {
+            let focus = workspace.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            window.dispatch_action(Box::new(crate::ui_actions::OpenSettings), cx);
+        });
+        vcx.run_until_parked();
+        while commands.try_recv().is_ok() {}
+
+        let hidden_idx = crate::config::hidden_sessions()
+            .iter()
+            .position(|id| id == &doomed.session_id)
+            .expect("doomed session appears in Settings hidden sessions");
+        let delete_selector: &'static str =
+            Box::leak(format!("settings-delete-session-{hidden_idx}").into_boxed_str());
+        super::tests::click_settings_control(vcx, delete_selector);
+
+        let mut delete_cmd = None;
+        while let Ok(command) = commands.try_recv() {
+            if let Command::DeleteSessions {
+                session_ids,
+                project_key,
+            } = command
+            {
+                delete_cmd = Some((session_ids, project_key));
+            }
+        }
+        assert_eq!(
+            delete_cmd,
+            Some((vec![doomed.session_id.clone()], None))
+        );
+        assert!(!crate::config::is_session_hidden(&doomed.session_id));
+
+        workspace.update(vcx, |w, cx| {
+            w.apply(
+                Update::Sessions {
+                    sessions: vec![doomed.clone(), kept.clone()],
+                },
+                cx,
+            );
+            cx.notify();
+        });
+        vcx.run_until_parked();
+
+        workspace.read_with(vcx, |w, _| {
+            let ids: Vec<&str> = w.sessions.iter().map(|s| s.session_id.as_str()).collect();
+            assert_eq!(ids, vec![kept.session_id.as_str()]);
+            assert!(!w.sidebar_closed_sessions.contains(&doomed.session_id));
+        });
     }
 }

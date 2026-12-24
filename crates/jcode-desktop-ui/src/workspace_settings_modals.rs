@@ -96,7 +96,50 @@ impl Workspace {
         !self.settings_collapsed_groups.contains(id)
     }
 
-    /// 六分组折叠头：整行圆角胶囊，点击切换展开。
+    /// 六分组卡片容器：折叠态为带清晰边框的圆角标题条；展开态以完整外框、
+    /// 标题底部分割线与柔和底色包裹整个分组内容，与上下相邻模块拉开视觉界限，
+    /// 同时兼容 Light / Dark / Glass 主题并保留全部既有 debug_selector。
+    pub(super) fn settings_group_section(
+        &self,
+        cx: &mut Context<Self>,
+        id: &'static str,
+        title: impl Into<String>,
+        build_body: impl FnOnce(gpui::Div, &mut Context<Self>) -> gpui::Div,
+    ) -> gpui::AnyElement {
+        let expanded = self.settings_group_expanded(id);
+        let theme = Theme::global();
+        let border_color = if expanded {
+            theme.INPUT_BORDER
+        } else {
+            theme.PANEL_BORDER
+        };
+        let mut section = div()
+            .id(format!("settings-section-{id}"))
+            .debug_selector(move || format!("settings-section-{id}").into())
+            .flex_none()
+            .w_full()
+            .rounded_lg()
+            .border_1()
+            .border_color(border_color)
+            .flex()
+            .flex_col()
+            .when(expanded, |el| el.my_1().bg(theme.REASONING_BG))
+            .child(self.settings_group_header(cx, id, title));
+        if expanded {
+            let body = div()
+                .debug_selector(move || format!("settings-section-body-{id}").into())
+                .w_full()
+                .p_2()
+                .flex()
+                .flex_col()
+                .gap_2();
+            section = section.child(build_body(body, cx));
+        }
+        section.into_any_element()
+    }
+
+    /// 六分组折叠头：置于分组卡片顶部，点击切换展开；展开态以底部分割线和
+    /// 主题强调色标记与下方展开内容区分。
     pub(super) fn settings_group_header(
         &self,
         cx: &mut Context<Self>,
@@ -104,6 +147,7 @@ impl Workspace {
         title: impl Into<String>,
     ) -> gpui::AnyElement {
         let expanded = self.settings_group_expanded(id);
+        let theme = Theme::global();
         div()
             .id(format!("settings-group-{id}"))
             .debug_selector(move || format!("settings-group-{id}").into())
@@ -111,15 +155,20 @@ impl Workspace {
             .w_full()
             .px_3()
             .py_2()
-            .rounded_full()
+            .when(expanded, |el| {
+                el.rounded_t_lg()
+                    .border_b_1()
+                    .border_color(theme.PANEL_BORDER)
+            })
+            .when(!expanded, |el| el.rounded_lg())
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap_2()
             .cursor_pointer()
-            .bg(Theme::global().PANEL_BG)
-            .hover(|el| el.bg(Theme::global().TOOL_BG))
+            .bg(theme.PANEL_BG)
+            .hover(|el| el.bg(theme.TOOL_BG))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -131,10 +180,42 @@ impl Workspace {
                     cx.notify();
                 }),
             )
-            .child(div().text_size(crate::ui_scale::px(12.0)).child(title.into()))
             .child(
                 div()
-                    .text_color(Theme::global().TEXT_DIM)
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(3.0))
+                            .h(px(12.0))
+                            .rounded_full()
+                            .bg(if expanded {
+                                theme.ACCENT
+                            } else {
+                                theme.PANEL_BORDER
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::ui_scale::px(12.0))
+                            .font_weight(if expanded {
+                                gpui::FontWeight::SEMIBOLD
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .child(title.into()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_color(if expanded {
+                        theme.ACCENT
+                    } else {
+                        theme.TEXT_DIM
+                    })
                     .child(if expanded { "−" } else { "+" }),
             )
             .into_any_element()
@@ -156,7 +237,7 @@ impl Workspace {
             .w_full()
             .px_3()
             .py_2()
-            .rounded_full()
+            .rounded_md()
             .flex()
             .flex_row()
             .items_center()

@@ -10,6 +10,7 @@ name = "jcode-weixin-bridge"
 path = "src/main.rs"
 
 [dependencies]
+jcode-desktop-sys.workspace = true
 jcode-sdk = { path = "../../../jcode/crates/jcode-sdk" }
 anyhow = "1"
 aes = "0.8.4"

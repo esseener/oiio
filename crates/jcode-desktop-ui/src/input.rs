@@ -270,6 +270,14 @@ pub struct PromptInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<PromptLayout>,
     last_bounds: Option<Bounds<Pixels>>,
+    /// Last caret/IME geometry pushed to the platform IME candidate window,
+    /// avoiding redundant `invalidate_character_coordinates` calls on blink ticks.
+    last_ime_coords_key: Option<(
+        Range<usize>,
+        Option<Range<usize>>,
+        Bounds<Pixels>,
+        Point<Pixels>,
+    )>,
     voice_preview: Option<String>,
     voice_preview_scroll: gpui::ScrollHandle,
     composer_bounds: paste_preview::MeasuredBounds,
@@ -381,6 +389,12 @@ struct MotionState {
     /// Example prompts picked for `seed`, with the inputs they came from.
     prompts: Option<PickedPrompts>,
     glide: Option<motion::CaretMotion>,
+    /// Whether the previous prepaint had an active IME composition.
+    was_marked: bool,
+    /// Set by `EntityInputHandler` on IME composition, commit, unmark, or
+    /// direct non-ASCII IME input so the next prepaint snaps the caret even if
+    /// composition started and committed before a paint ran.
+    ime_snap_pending: bool,
     /// Delay until the painted motion next changes. `None` once settled.
     next: Option<Duration>,
     /// Bumped on every publish. The ticker races its sleeps against a
@@ -418,6 +432,8 @@ impl Default for MotionState {
             seed,
             prompts: None,
             glide: None,
+            was_marked: false,
+            ime_snap_pending: false,
             next: None,
             generation: 0,
             waker: None,
@@ -576,11 +592,16 @@ fn start_caret_ticker(
 }
 
 /// Whether an edit lands the caret immediately instead of gliding it.
-/// An active IME composition (`marked`) snaps too: the candidate window
-/// tracks the caret, and animating through composition frames fights it.
-/// Committing clears `marked`, so committed text glides smoothly again.
-fn caret_snaps_on_edit(reduced: bool, style: crate::config::CaretStyle, marked: bool) -> bool {
-    reduced || style == crate::config::CaretStyle::Classic || marked
+/// Active IME composition, IME commit/exit (where preedit pinyin collapses
+/// into CJK text of a different width), and direct non-ASCII IME commits all
+/// snap so the caret and candidate window never drift or recoil during fast
+/// Chinese typing.
+fn caret_snaps_on_edit(
+    reduced: bool,
+    style: crate::config::CaretStyle,
+    ime_active_or_commit: bool,
+) -> bool {
+    reduced || style == crate::config::CaretStyle::Classic || ime_active_or_commit
 }
 
 fn motion_reduced(cx: &App) -> bool {
@@ -912,6 +933,7 @@ impl PromptInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            last_ime_coords_key: None,
             voice_preview: None,
             voice_preview_scroll: gpui::ScrollHandle::new(),
             composer_bounds: Default::default(),
@@ -2403,7 +2425,9 @@ impl EntityInputHandler for PromptInput {
     }
 
     fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+        if self.marked_range.take().is_some() {
+            self.motion.borrow_mut().ime_snap_pending = true;
+        }
     }
 
     fn replace_text_in_range(
@@ -2413,6 +2437,8 @@ impl EntityInputHandler for PromptInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let committed_from_ime =
+            self.marked_range.is_some() || (!new_text.is_empty() && !new_text.is_ascii());
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -2429,6 +2455,9 @@ impl EntityInputHandler for PromptInput {
         self.reset_model_groups_after_exit();
         self.selected_range = range.start + new_text.len()..range.start + new_text.len();
         self.marked_range.take();
+        if committed_from_ime {
+            self.motion.borrow_mut().ime_snap_pending = true;
+        }
         self.command_selection = 0;
         self.reveal_command(0);
         if let Some(on_change) = &self.on_change {
@@ -2477,6 +2506,7 @@ impl EntityInputHandler for PromptInput {
             })
             .unwrap_or_else(|| range.start + new_text.len()..range.start + new_text.len());
         self.selection_reversed = false;
+        self.motion.borrow_mut().ime_snap_pending = true;
 
         self.command_selection = 0;
         self.reveal_command(0);
@@ -2497,8 +2527,8 @@ impl EntityInputHandler for PromptInput {
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
         let range = self.range_from_utf16(&range_utf16);
-        let start = last_layout.position_for_index(range.start, window.line_height())?;
-        let end = last_layout.position_for_index(range.end, window.line_height())?;
+        let start = last_layout.position_for_index_clamped(range.start, window.line_height())?;
+        let end = last_layout.position_for_index_clamped(range.end, window.line_height())?;
         Some(Bounds::from_corners(
             bounds.origin + start,
             point(
@@ -2533,6 +2563,7 @@ struct PrepaintState {
     cursor_extra: Vec<PaintQuad>,
     selection: Vec<PaintQuad>,
     text_bounds: Bounds<Pixels>,
+    caret_target: Point<Pixels>,
     /// Horizontal gap between the caret and placeholder text, so the caret
     /// never overlaps the first placeholder glyph.
     text_indent: Pixels,
@@ -2802,10 +2833,15 @@ impl Element for TextElement {
             let glide = state
                 .glide
                 .get_or_insert_with(|| motion::CaretMotion::new(target, now));
-            let snap_on_edit =
-                caret_snaps_on_edit(reduced, caret_settings.style, input.marked_range.is_some());
-            if edited && snap_on_edit {
-                // Classic/reduced: typed text lands this frame, so the caret must too.
+            let is_marked = input.marked_range.is_some();
+            let ime_snap = is_marked || state.was_marked || state.ime_snap_pending;
+            state.was_marked = is_marked;
+            state.ime_snap_pending = false;
+            let snap_on_edit = caret_snaps_on_edit(reduced, caret_settings.style, ime_snap);
+            if ime_snap || (edited && snap_on_edit) {
+                // Active IME composition (including cursor movement inside
+                // preedit), IME commit/exit, or Classic/reduced edits: land
+                // the caret this frame with zero spring recoil or drift.
                 glide.snap(target, now);
             } else {
                 glide.retarget(target, line_height, now, caret_settings, reduced);
@@ -2902,6 +2938,7 @@ impl Element for TextElement {
             cursor_extra,
             selection,
             text_bounds,
+            caret_target: target,
             text_indent,
             visual_line_count,
         }
@@ -2975,6 +3012,20 @@ impl Element for TextElement {
             }
             input.last_layout = Some(line);
             input.last_bounds = Some(prepaint.text_bounds);
+            if focus_handle.is_focused(window) {
+                let ime_coords_key = (
+                    input.selected_range.clone(),
+                    input.marked_range.clone(),
+                    prepaint.text_bounds,
+                    prepaint.caret_target,
+                );
+                if input.last_ime_coords_key.as_ref() != Some(&ime_coords_key) {
+                    input.last_ime_coords_key = Some(ime_coords_key);
+                    window.invalidate_character_coordinates();
+                }
+            } else {
+                input.last_ime_coords_key = None;
+            }
             let needs_ticker = {
                 let state = input.motion.borrow();
                 state.next.is_some() && state.ticker.is_none()
@@ -3525,18 +3576,118 @@ mod tests {
     }
 
     #[test]
-    fn caret_snaps_during_ime_composition_but_glides_on_commit() {
+    fn caret_snaps_for_ime_and_classic_but_glides_on_plain_edits() {
         use crate::config::CaretStyle;
-        // Active composition: snap cleanly so IME candidate positioning
-        // never chases an animating caret.
+        // Active IME composition or commit/exit: snap cleanly so the caret
+        // never recoils across preedit->CJK width changes or chases the
+        // candidate window.
         assert!(caret_snaps_on_edit(false, CaretStyle::SpringLiquid, true));
         assert!(caret_snaps_on_edit(false, CaretStyle::SpringGlow, true));
-        // Committed text (composition cleared) glides with the spring.
+        // Plain non-IME edits still glide with the configured spring/glide style.
         assert!(!caret_snaps_on_edit(false, CaretStyle::SpringLiquid, false));
         assert!(!caret_snaps_on_edit(false, CaretStyle::SoftGlide, false));
         // Classic and reduced motion always snap regardless of IME state.
         assert!(caret_snaps_on_edit(false, CaretStyle::Classic, false));
         assert!(caret_snaps_on_edit(true, CaretStyle::SpringLiquid, false));
+    }
+
+    #[gpui::test]
+    fn chinese_ime_composition_commit_and_punctuation_snap_without_drift(cx: &mut TestAppContext) {
+        let handle = input_window(cx);
+        let settings = crate::config::CaretMotionSettings {
+            style: crate::config::CaretStyle::SpringLiquid,
+            ..crate::config::caret_motion_settings()
+        };
+        handle
+            .update(cx, |input, window, cx| {
+                window.focus(&input.focus_handle, cx);
+                input.replace_and_mark_text_in_range(None, "nihaoshijie", Some(11..11), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+
+        // Moving the cursor inside active pinyin without changing content must snap.
+        handle
+            .update(cx, |input, window, cx| {
+                input.replace_and_mark_text_in_range(None, "nihaoshijie", Some(5..5), window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |input, _, cx| {
+                let now = cx.background_executor().now();
+                let mut state = input.motion.borrow_mut();
+                let frame = state
+                    .glide
+                    .as_mut()
+                    .expect("caret motion initialized")
+                    .frame(now, settings, false);
+                assert!(
+                    !frame.animating,
+                    "cursor movement inside IME preedit must snap instead of drifting"
+                );
+                assert!(
+                    input.last_ime_coords_key.is_some(),
+                    "focused paint must track and sync IME candidate coordinates"
+                );
+            })
+            .unwrap();
+
+        // Committing CJK text collapses wide pinyin ("nihaoshijie") to narrower
+        // Hanzi ("你好世界"); caret must snap directly without spring recoil.
+        handle
+            .update(cx, |input, window, cx| {
+                let before_bounds = input.last_bounds.expect("painted bounds");
+                input.replace_text_in_range(None, "你好世界", window, cx);
+                // Even before the next paint reshapes, bounds_for_range must not fail.
+                assert!(
+                    input
+                        .bounds_for_range(4..4, before_bounds, window, cx)
+                        .is_some(),
+                    "bounds_for_range must clamp safely before next paint"
+                );
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |input, _, cx| {
+                let now = cx.background_executor().now();
+                let mut state = input.motion.borrow_mut();
+                let frame = state
+                    .glide
+                    .as_mut()
+                    .expect("caret motion initialized")
+                    .frame(now, settings, false);
+                assert!(
+                    !frame.animating,
+                    "IME commit must snap cleanly without backward spring recoil"
+                );
+            })
+            .unwrap();
+
+        // Direct full-width Chinese punctuation (sent via GCS_RESULTSTR with no
+        // prior marked_range on Windows) must also snap cleanly.
+        handle
+            .update(cx, |input, window, cx| {
+                input.replace_text_in_range(None, "，", window, cx);
+            })
+            .unwrap();
+        cx.run_until_parked();
+        handle
+            .update(cx, |input, _, cx| {
+                let now = cx.background_executor().now();
+                let mut state = input.motion.borrow_mut();
+                let frame = state
+                    .glide
+                    .as_mut()
+                    .expect("caret motion initialized")
+                    .frame(now, settings, false);
+                assert!(
+                    !frame.animating,
+                    "direct Chinese punctuation commit must snap cleanly"
+                );
+            })
+            .unwrap();
     }
 
     #[test]

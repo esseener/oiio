@@ -296,6 +296,14 @@ pub enum Command {
         session_id: String,
         saved: bool,
     },
+    /// Permanently delete sessions across daemon archive state, local disk
+    /// artifacts, SQLite metadata index, leases, and presence markers.
+    /// When `project_key` is set, also discovers any daemon- or disk-resident
+    /// sessions belonging to that project before archiving and scrubbing.
+    DeleteSessions {
+        session_ids: Vec<String>,
+        project_key: Option<String>,
+    },
     /// Retain a fork child connection and queue its first prompt after adoption.
     ForkedInternal {
         session: SessionInfo,
@@ -1043,6 +1051,7 @@ fn run_with_transports(
 ) {
     // Per-session workers, keyed by session id.
     let mut workers: HashMap<String, Sender<SessionCommand>> = HashMap::new();
+    let mut pending_deletes: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
     while let Ok(command) = commands.recv() {
         match command {
@@ -1287,6 +1296,47 @@ fn run_with_transports(
                         .expect("spawn pin worker");
                 }
             }
+            Command::DeleteSessions {
+                session_ids,
+                project_key,
+            } => {
+                pending_deletes.retain(|handle| !handle.is_finished());
+                let project_key = project_key
+                    .map(|key| key.trim().to_owned())
+                    .filter(|key| !key.is_empty());
+                let mut unique = Vec::new();
+                let mut seen = HashSet::new();
+                for session_id in session_ids {
+                    let trimmed = session_id.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                        unique.push(trimmed.to_owned());
+                    }
+                }
+                if unique.is_empty() && project_key.is_none() {
+                    continue;
+                }
+                for session_id in &unique {
+                    if let Some(worker) = workers.remove(session_id) {
+                        let _ = worker.send(SessionCommand::Stop);
+                    }
+                }
+                let updates = updates.clone();
+                let transports = transports.clone();
+                let refresh_in_flight = session_refresh_in_flight.clone();
+                let handle = std::thread::Builder::new()
+                    .name("jcode-bridge-delete".into())
+                    .spawn(move || {
+                        delete_sessions_detached(
+                            unique,
+                            project_key,
+                            updates,
+                            transports,
+                            refresh_in_flight,
+                        )
+                    })
+                    .expect("spawn delete worker");
+                pending_deletes.push(handle);
+            }
             Command::TodoState { session_id } => {
                 send_to_session_worker(
                     &mut workers,
@@ -1336,6 +1386,9 @@ fn run_with_transports(
         }
     }
     stop_session_workers(workers);
+    for handle in pending_deletes {
+        let _ = handle.join();
+    }
 }
 
 fn stop_session_workers(workers: HashMap<String, Sender<SessionCommand>>) {
@@ -1685,9 +1738,42 @@ pub fn live_sessions() -> Vec<LiveSession> {
     live_sessions_from(&home, presence)
 }
 
-fn normalize_project_path(path: &str) -> String {
-    let mut normalized = path.trim().replace('\\', "/");
+/// Canonical comparison key for a sidebar project key or local working directory.
+/// Normalizes separators, trailing slashes, Windows verbatim prefixes (`\\?\`),
+/// and Windows ASCII case while preserving remote `ssh://` path case sensitivity.
+pub fn normalize_project_key(key: &str) -> String {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let mut normalized = format!("ssh://{}", rest.replace('\\', "/"));
+        while normalized.len() > "ssh://".len() && normalized.ends_with('/') {
+            let after_scheme = &normalized["ssh://".len()..];
+            if after_scheme.find('/') == Some(after_scheme.len() - 1) {
+                break;
+            }
+            normalized.pop();
+        }
+        return normalized;
+    }
+    let mut normalized = if let Some(rest) = trimmed
+        .strip_prefix("\\\\?\\UNC\\")
+        .or_else(|| trimmed.strip_prefix("//?/UNC/"))
+    {
+        format!("//{}", rest.replace('\\', "/"))
+    } else if let Some(rest) = trimmed
+        .strip_prefix("\\\\?\\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        rest.replace('\\', "/")
+    } else {
+        trimmed.replace('\\', "/")
+    };
     while normalized.len() > 1 && normalized.ends_with('/') {
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
         normalized.pop();
     }
     #[cfg(windows)]
@@ -1695,50 +1781,297 @@ fn normalize_project_path(path: &str) -> String {
     normalized
 }
 
-/// Persisted session ids whose working directory is exactly `project_key`.
-/// Used when permanently deleting a hidden project's OiiO history without
-/// touching the directory on disk.
-pub fn session_ids_for_project(project_key: &str) -> Vec<String> {
-    let key = normalize_project_path(project_key);
-    if key.is_empty() {
-        return Vec::new();
+pub fn project_keys_match(left: &str, right: &str) -> bool {
+    let left = normalize_project_key(left);
+    let right = normalize_project_key(right);
+    !left.is_empty() && left == right
+}
+
+/// Nearest enclosing Git repository root. Linked worktrees resolve to the main
+/// checkout so every branch of one repository shares the same project key as
+/// the sidebar.
+pub fn git_root(directory: &Path) -> Option<PathBuf> {
+    for ancestor in directory.ancestors() {
+        let marker = ancestor.join(".git");
+        if marker.is_dir() {
+            return Some(ancestor.to_path_buf());
+        }
+        if marker.is_file() {
+            return Some(
+                linked_worktree_main(ancestor, &marker).unwrap_or_else(|| ancestor.to_path_buf()),
+            );
+        }
     }
+    None
+}
+
+fn linked_worktree_main(worktree: &Path, marker: &Path) -> Option<PathBuf> {
+    let contents = std::fs::read_to_string(marker).ok()?;
+    let gitdir = contents.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir = worktree.join(gitdir);
+    // Submodules have no commondir and remain their own project.
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = std::fs::canonicalize(gitdir.join(common.trim())).ok()?;
+    (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
+}
+
+/// Resolve the sidebar project key for a session id + working directory pair.
+pub fn project_key_for_session(session_id: &str, working_dir: Option<&str>) -> Option<String> {
+    let directory = working_dir.map(str::trim).filter(|dir| !dir.is_empty());
+    if let Some(host) = remote_host(session_id) {
+        return Some(format!("ssh://{host}{}", directory.unwrap_or_default()));
+    }
+    let directory = directory?;
+    let root = git_root(Path::new(directory)).unwrap_or_else(|| PathBuf::from(directory));
+    Some(root.to_string_lossy().into_owned())
+}
+
+/// Whether a session with `(session_id, working_dir)` belongs to `project_key`,
+/// matching sidebar grouping across Git roots, linked worktrees, subdirectories,
+/// removed directories, and `ssh://` remotes.
+pub fn session_belongs_to_project(
+    session_id: &str,
+    working_dir: Option<&str>,
+    project_key: &str,
+) -> bool {
+    let target = normalize_project_key(project_key);
+    if target.is_empty() {
+        return false;
+    }
+    let directory = working_dir.map(str::trim).filter(|dir| !dir.is_empty());
+    if let Some(host) = remote_host(session_id) {
+        let candidate = format!("ssh://{host}{}", directory.unwrap_or_default());
+        return normalize_project_key(&candidate) == target;
+    }
+    if target.starts_with("ssh://") {
+        return false;
+    }
+    let Some(directory) = directory else {
+        return false;
+    };
+    let dir_norm = normalize_project_key(directory);
+    if dir_norm == target {
+        return true;
+    }
+    let resolved_root = git_root(Path::new(directory))
+        .map(|root| normalize_project_key(&root.to_string_lossy()));
+    if resolved_root.as_deref() == Some(target.as_str()) {
+        return true;
+    }
+    // If the project directory no longer exists on disk (`.git` cannot be
+    // probed), sessions recorded inside subdirectories still belong to it
+    // unless they resolve to a distinct nested repository.
+    if resolved_root.is_none() {
+        let prefix = if target.ends_with('/') {
+            target.clone()
+        } else {
+            format!("{target}/")
+        };
+        if dir_norm.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Persisted session ids belonging to `project_key` across both on-disk
+/// session transcripts and the SQLite recent-session metadata index.
+pub fn session_ids_for_project(project_key: &str) -> Vec<String> {
     let Some(home) = jcode_home() else {
         return Vec::new();
     };
-    let Ok(entries) = std::fs::read_dir(home.join("sessions")) else {
+    session_ids_for_project_in(&home, project_key)
+}
+
+pub fn session_ids_for_project_in(home: &Path, project_key: &str) -> Vec<String> {
+    if normalize_project_key(project_key).is_empty() {
         return Vec::new();
-    };
-    let mut ids = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-            continue;
-        };
-        let Some(id) = name.strip_suffix(".json") else {
-            continue;
-        };
-        if id.ends_with("-plan") || id.ends_with("-goals") || id.ends_with("-review-state") {
-            continue;
-        }
-        let Some(len) = std::fs::metadata(&path).ok().map(|metadata| metadata.len()) else {
-            continue;
-        };
-        let Some(record) = read_persisted_session(&path, len) else {
-            continue;
-        };
-        if record
-            .working_dir
-            .as_deref()
-            .is_some_and(|dir| normalize_project_path(dir) == key)
-        {
-            ids.push(id.to_string());
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    if let Ok(entries) = std::fs::read_dir(home.join("sessions")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            let Some(id) = name.strip_suffix(".json") else {
+                continue;
+            };
+            if id.ends_with("-plan") || id.ends_with("-goals") || id.ends_with("-review-state") {
+                continue;
+            }
+            let Some(len) = std::fs::metadata(&path).ok().map(|metadata| metadata.len()) else {
+                continue;
+            };
+            let Some(record) = read_persisted_session(&path, len) else {
+                continue;
+            };
+            if session_belongs_to_project(id, record.working_dir.as_deref(), project_key) {
+                ids.insert(id.to_string());
+            }
         }
     }
-    ids
+    if let Ok(indexed) = jcode_base::recent_session_index::session_working_dirs_at(home) {
+        for (id, working_dir) in indexed {
+            if session_belongs_to_project(&id, working_dir.as_deref(), project_key) {
+                ids.insert(id);
+            }
+        }
+    }
+    ids.into_iter().collect()
+}
+
+fn is_safe_local_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+}
+
+fn load_archived_session_ids(home: &Path) -> HashSet<String> {
+    std::fs::read_to_string(home.join("sdk-archive.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("sessions").and_then(|v| v.as_object()).cloned())
+        .map(|entries| entries.into_iter().map(|(id, _)| id).collect())
+        .unwrap_or_default()
+}
+
+static ARCHIVE_FILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn record_archived_sessions_at(home: &Path, session_ids: &[String]) -> Result<(), String> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let _guard = ARCHIVE_FILE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let archive_path = home.join("sdk-archive.json");
+    let existing = std::fs::read_to_string(&archive_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    let mut sessions = existing
+        .as_ref()
+        .and_then(|value| value.get("sessions"))
+        .and_then(|value| value.as_object())
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|(id, at)| at.as_u64().map(|at| (id.clone(), at)))
+                .collect::<std::collections::BTreeMap<String, u64>>()
+        })
+        .unwrap_or_default();
+    let archive_after_days = existing
+        .as_ref()
+        .and_then(|value| value.get("archive_after_days"))
+        .and_then(|value| value.as_u64());
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(0);
+    for id in session_ids {
+        sessions.insert(id.clone(), now_ms);
+    }
+    std::fs::create_dir_all(home).map_err(|error| error.to_string())?;
+    let payload = serde_json::json!({
+        "sessions": sessions,
+        "archive_after_days": archive_after_days,
+    });
+    let bytes = serde_json::to_vec_pretty(&payload).map_err(|error| error.to_string())?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = home.join(format!(
+        "sdk-archive.{}.{}.tmp",
+        std::process::id(),
+        nanos
+    ));
+    std::fs::write(&tmp_path, &bytes).map_err(|error| error.to_string())?;
+    if std::fs::rename(&tmp_path, &archive_path).is_err() {
+        let write_result = std::fs::write(&archive_path, &bytes);
+        let _ = std::fs::remove_file(&tmp_path);
+        write_result.map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Remove every local on-disk trace of `session_ids` under `home`: archive
+/// tombstones in `sdk-archive.json`, transcript/backup/journal/todo/goal/plan
+/// and side-panel files, session leases, presence markers, and SQLite
+/// `recent_sessions` index rows.
+pub fn delete_session_artifacts_at(home: &Path, session_ids: &[String]) -> Result<(), String> {
+    let mut local_ids = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in session_ids {
+        let id = raw.trim();
+        if id.is_empty() || remote::is_remote(id) {
+            continue;
+        }
+        if !is_safe_local_session_id(id) {
+            return Err(format!("Invalid session id: {id}"));
+        }
+        if seen.insert(id.to_owned()) {
+            local_ids.push(id.to_owned());
+        }
+    }
+    if local_ids.is_empty() {
+        return Ok(());
+    }
+
+    // Write archive tombstones first so any concurrent or restarted catalog
+    // poll hides these ids immediately even if cleanup is interrupted.
+    if let Err(error) = record_archived_sessions_at(home, &local_ids) {
+        eprintln!("jcode desktop: failed to record deleted sessions in sdk-archive.json: {error}");
+    }
+
+    for subdir in ["sessions", "todos", "side_panel"] {
+        let dir = home.join(subdir);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let belongs = local_ids.iter().any(|id| {
+                name == format!("{id}.json")
+                    || name == format!("{id}.bak")
+                    || name == format!("{id}.jsonl")
+                    || name.starts_with(&format!("{id}."))
+                    || name.starts_with(&format!("{id}-"))
+            });
+            if !belongs {
+                continue;
+            }
+            if path.is_dir() {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    let leases_dir = home.join("session_leases");
+    let active_dir = home.join("active_pids");
+    let streaming_dir = home.join("streaming_pids");
+    let internal_dir = home.join("internal_pids");
+    for id in &local_ids {
+        let _ = std::fs::remove_file(leases_dir.join(format!("{id}.json")));
+        let _ = std::fs::remove_file(active_dir.join(id));
+        let _ = std::fs::remove_file(streaming_dir.join(id));
+        let _ = std::fs::remove_file(internal_dir.join(id));
+    }
+
+    if let Err(error) = jcode_base::recent_session_index::delete_sessions_at(home, &local_ids) {
+        eprintln!("jcode desktop: failed to remove deleted sessions from metadata index: {error}");
+    }
+
+    Ok(())
 }
 
 /// Best-effort title for a persisted session id, used by Settings to label
@@ -1764,9 +2097,12 @@ pub fn live_sessions_from(
     presence: impl IntoIterator<Item = (String, bool)>,
 ) -> Vec<LiveSession> {
     let todos_dir = home.join("todos");
+    let archived = load_archived_session_ids(home);
     let mut sessions = presence
         .into_iter()
-        .filter(|(session_id, _)| !remote::is_remote(session_id))
+        .filter(|(session_id, _)| {
+            !remote::is_remote(session_id) && !archived.contains(session_id)
+        })
         .map(|(session_id, running)| {
             let path = home.join("sessions").join(format!("{session_id}.json"));
             let record = std::fs::metadata(&path)
@@ -1985,17 +2321,7 @@ pub fn merge_persisted_sessions(
         return sessions;
     };
 
-    let archived = std::fs::read_to_string(home.join("sdk-archive.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.get("sessions").and_then(|v| v.as_object()).cloned())
-        .map(|entries| {
-            entries
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
+    let archived = load_archived_session_ids(home);
     sessions.retain(|session| !archived.contains(&session.session_id));
     // The harness list API reports attachment state, not the durable lifecycle
     // state used by the TUI picker. Read the same bounded session records so a
@@ -2238,6 +2564,141 @@ fn session_worker(
         initial_client,
         SessionTransports::default(),
     );
+}
+
+fn remote_project_host(project_key: &str) -> Option<&str> {
+    let rest = project_key.trim().strip_prefix("ssh://")?;
+    let host = rest.split_once('/').map_or(rest, |(host, _)| host).trim();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Archive sessions on the running daemon(s) BEFORE removing their local disk
+/// records (because `jcode-harness-api-server` rejects `archive_session` once
+/// `sessions/<id>.json` is already gone), then scrub every local persistence
+/// layer and refresh the sidebar catalog.
+fn delete_sessions_detached(
+    session_ids: Vec<String>,
+    project_key: Option<String>,
+    updates: UpdateSender,
+    transports: SessionTransports,
+    refresh_in_flight: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let home = jcode_home();
+    let mut shared_local_client: Option<JcodeClient> = None;
+    let mut shared_local_failed = false;
+    let mut remote_clients: HashMap<String, Option<JcodeClient>> = HashMap::new();
+
+    let mut unique = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_id = |id: String| {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            unique.push(trimmed.to_owned());
+        }
+    };
+    for id in session_ids {
+        push_id(id);
+    }
+
+    // Re-discover any disk-, SQLite-, or daemon-resident sessions belonging to
+    // the deleted project right before archiving, closing the race where a
+    // session existed in the daemon before the UI received its first catalog.
+    if let Some(project_key) = project_key.as_deref() {
+        if let Some(host) = remote_project_host(project_key) {
+            let entry = remote_clients
+                .entry(host.to_owned())
+                .or_insert_with(|| transports.remote.connect(host).ok());
+            if let Some(client) = entry.as_ref()
+                && let Ok(listed) = client.list_sessions_limited(500)
+            {
+                for session in listed {
+                    let namespaced = remote::namespace(host, &session.session_id);
+                    if session_belongs_to_project(
+                        &namespaced,
+                        session.working_dir.as_deref(),
+                        project_key,
+                    ) {
+                        push_id(namespaced);
+                    }
+                }
+            }
+        } else {
+            if let Some(home) = home.as_deref() {
+                for id in session_ids_for_project_in(home, project_key) {
+                    push_id(id);
+                }
+            }
+            if shared_local_client.is_none() && !shared_local_failed {
+                match connect("delete") {
+                    Ok(client) => shared_local_client = Some(client),
+                    Err(_) => shared_local_failed = true,
+                }
+            }
+            if let Some(client) = shared_local_client.as_ref()
+                && let Ok(listed) = client.list_sessions_limited(500)
+            {
+                for session in listed {
+                    if session_belongs_to_project(
+                        &session.session_id,
+                        session.working_dir.as_deref(),
+                        project_key,
+                    ) {
+                        push_id(session.session_id);
+                    }
+                }
+            }
+        }
+    }
+
+    for session_id in &unique {
+        let Ok(address) = remote::SessionAddress::parse(session_id) else {
+            continue;
+        };
+        let real_id = address.session_id.as_str();
+        match address.host {
+            Some(host) => {
+                let entry = remote_clients
+                    .entry(host.clone())
+                    .or_insert_with(|| transports.remote.connect(&host).ok());
+                if let Some(client) = entry.as_ref() {
+                    if let Err(error) = client.archive_session(real_id) {
+                        eprintln!(
+                            "jcode desktop: remote archive_session({session_id}) failed: {error}"
+                        );
+                    }
+                }
+            }
+            None => {
+                if transports.socket_for(real_id).is_some() {
+                    if let Ok(client) = transports.connect_local(real_id, "delete") {
+                        let _ = client.archive_session(real_id);
+                    }
+                } else {
+                    if shared_local_client.is_none() && !shared_local_failed {
+                        match connect("delete") {
+                            Ok(client) => shared_local_client = Some(client),
+                            Err(_) => shared_local_failed = true,
+                        }
+                    }
+                    if let Some(client) = shared_local_client.as_ref() {
+                        if let Err(error) = client.archive_session(real_id) {
+                            eprintln!(
+                                "jcode desktop: local archive_session({real_id}) failed: {error}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(home) = home.as_deref() {
+        if let Err(error) = delete_session_artifacts_at(home, &unique) {
+            eprintln!("jcode desktop: delete_session_artifacts_at failed: {error}");
+        }
+    }
+
+    refresh_sessions(updates, None, refresh_in_flight);
 }
 
 /// Pin or unpin a session that has no live panel. The daemon applies saves to
@@ -4015,7 +4476,7 @@ mod tests {
         assert!(last_a > last_status);
     }
 
-    fn session_info(id: &str) -> SessionInfo {
+    pub(super) fn session_info(id: &str) -> SessionInfo {
         SessionInfo {
             user_connected: false,
             session_id: id.into(),
@@ -4834,6 +5295,194 @@ mod stop_reason_routing_tests {
                 assert!(!should_detach_on_drop(active));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod project_delete_tests {
+    use super::*;
+
+    #[test]
+    fn project_matching_covers_git_roots_worktrees_subdirs_and_remotes() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(temp.path()).unwrap();
+        let repo = base.join("repo");
+        let sub = repo.join("crates").join("ui");
+        let worktree = base.join("repo-wt");
+        let nested_repo = base.join("outer").join("nested");
+        std::fs::create_dir_all(repo.join(".git/worktrees/wt")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(nested_repo.join(".git")).unwrap();
+        std::fs::write(
+            repo.join(".git/worktrees/wt/commondir"),
+            "../..\n",
+        )
+        .unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git/worktrees/wt").display()),
+        )
+        .unwrap();
+
+        let repo_key = repo.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let wt_str = worktree.to_string_lossy().into_owned();
+        let outer_key = base.join("outer").to_string_lossy().into_owned();
+        let nested_str = nested_repo.to_string_lossy().into_owned();
+
+        assert!(session_belongs_to_project("s1", Some(&repo_key), &repo_key));
+        assert!(session_belongs_to_project("s2", Some(&sub_str), &repo_key));
+        assert!(session_belongs_to_project("s3", Some(&wt_str), &repo_key));
+        // A nested standalone repository must not be attributed to its outer folder.
+        assert!(!session_belongs_to_project(
+            "s4",
+            Some(&nested_str),
+            &outer_key
+        ));
+        // Removed directory fallback still matches subdirectories.
+        let missing_root = base.join("deleted-proj");
+        let missing_sub = missing_root.join("child");
+        assert!(session_belongs_to_project(
+            "s5",
+            Some(&missing_sub.to_string_lossy()),
+            &missing_root.to_string_lossy()
+        ));
+        // Remote projects match their ssh:// key and never match local paths.
+        assert!(session_belongs_to_project(
+            "ssh://devbox/session_1",
+            Some("/srv/app/"),
+            "ssh://devbox/srv/app"
+        ));
+        assert!(!session_belongs_to_project(
+            "ssh://devbox/session_1",
+            Some("/srv/app"),
+            "/srv/app"
+        ));
+    }
+
+    #[test]
+    fn session_ids_for_project_and_delete_artifacts_prevent_resurrection() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("jcode-home");
+        let repo = std::fs::canonicalize(temp.path()).unwrap().join("proj");
+        let sub = repo.join("sub");
+        let other = std::fs::canonicalize(temp.path()).unwrap().join("other");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::create_dir_all(home.join("sessions")).unwrap();
+        std::fs::create_dir_all(home.join("todos")).unwrap();
+        std::fs::create_dir_all(home.join("side_panel")).unwrap();
+        std::fs::create_dir_all(home.join("session_leases")).unwrap();
+        std::fs::create_dir_all(home.join("active_pids")).unwrap();
+        std::fs::create_dir_all(home.join("streaming_pids")).unwrap();
+        std::fs::create_dir_all(home.join("internal_pids")).unwrap();
+
+        let repo_str = repo.to_string_lossy().into_owned();
+        let sub_str = sub.to_string_lossy().into_owned();
+        let other_str = other.to_string_lossy().into_owned();
+
+        // Write transcript for s_disk (in subdir of repo) and s_keep (in other).
+        std::fs::write(
+            home.join("sessions/s_disk.json"),
+            serde_json::json!({"working_dir": sub_str, "title": "Disk session"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(home.join("sessions/s_disk.bak"), "backup").unwrap();
+        std::fs::write(home.join("todos/s_disk.json"), "[]").unwrap();
+        std::fs::write(home.join("side_panel/s_disk-notes.md"), "note").unwrap();
+        std::fs::write(home.join("session_leases/s_disk.json"), "{}").unwrap();
+        std::fs::write(home.join("active_pids/s_disk"), "1234").unwrap();
+        std::fs::write(home.join("streaming_pids/s_disk"), "1234").unwrap();
+        std::fs::write(home.join("internal_pids/s_disk"), "").unwrap();
+
+        std::fs::write(
+            home.join("sessions/s_keep.json"),
+            serde_json::json!({"working_dir": other_str, "title": "Keep"}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("sdk-archive.json"),
+            r#"{"sessions":{"already":1},"archive_after_days":30}"#,
+        )
+        .unwrap();
+
+        // Populate SQLite recent_sessions with both s_disk and an index-only ghost s_index_only.
+        for (session_id, working_dir, updated_at_ms) in [
+            ("s_disk", sub_str.clone(), 10),
+            ("s_index_only", repo_str.clone(), 20),
+            ("s_keep", other_str.clone(), 30),
+        ] {
+            jcode_base::recent_session_index::upsert_at(
+                &home,
+                &jcode_base::recent_session_index::RecentSessionMetadata {
+                    session_id: session_id.into(),
+                    working_dir: Some(working_dir),
+                    generated_title: None,
+                    custom_title: None,
+                    todo_title: None,
+                    saved: false,
+                    save_label: None,
+                    updated_at_ms,
+                    last_active_at_ms: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let found = session_ids_for_project_in(&home, &repo_str);
+        assert_eq!(found, vec!["s_disk".to_string(), "s_index_only".to_string()]);
+
+        delete_session_artifacts_at(&home, &found).unwrap();
+
+        assert!(!home.join("sessions/s_disk.json").exists());
+        assert!(!home.join("sessions/s_disk.bak").exists());
+        assert!(!home.join("todos/s_disk.json").exists());
+        assert!(!home.join("side_panel/s_disk-notes.md").exists());
+        assert!(!home.join("session_leases/s_disk.json").exists());
+        assert!(!home.join("active_pids/s_disk").exists());
+        assert!(!home.join("streaming_pids/s_disk").exists());
+        assert!(!home.join("internal_pids/s_disk").exists());
+        assert!(home.join("sessions/s_keep.json").exists());
+
+        // Metadata index no longer reports deleted sessions.
+        let remaining_index =
+            jcode_base::recent_session_index::session_working_dirs_at(&home).unwrap();
+        assert_eq!(remaining_index, vec![("s_keep".into(), Some(other_str))]);
+
+        // Archive tombstones are recorded while preserving retention policy.
+        let archive_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("sdk-archive.json")).unwrap())
+                .unwrap();
+        assert_eq!(archive_json["archive_after_days"].as_u64(), Some(30));
+        assert!(archive_json["sessions"]["already"].as_u64().is_some());
+        assert!(archive_json["sessions"]["s_disk"].as_u64().is_some());
+        assert!(archive_json["sessions"]["s_index_only"].as_u64().is_some());
+
+        // Neither merge_persisted_sessions nor live_sessions_from revives deleted sessions,
+        // even if a stale daemon snapshot or presence list still mentions them.
+        let merged = merge_persisted_sessions(
+            vec![
+                super::tests::session_info("s_disk"),
+                super::tests::session_info("s_index_only"),
+                super::tests::session_info("s_keep"),
+            ],
+            Some(&home),
+        );
+        let merged_ids: Vec<&str> = merged.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(merged_ids, vec!["s_keep"]);
+
+        let live = live_sessions_from(
+            &home,
+            [
+                ("s_disk".to_string(), true),
+                ("s_index_only".to_string(), false),
+                ("s_keep".to_string(), false),
+            ],
+        );
+        let live_ids: Vec<&str> = live.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(live_ids, vec!["s_keep"]);
     }
 }
 

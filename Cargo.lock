@@ -4877,6 +4877,7 @@ dependencies = [
  "aes",
  "anyhow",
  "base64",
+ "jcode-desktop-sys",
  "jcode-sdk",
  "md-5",
  "rand 0.9.5",

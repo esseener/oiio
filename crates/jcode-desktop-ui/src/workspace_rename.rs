@@ -13,6 +13,15 @@ pub(super) struct Editor {
     error: Option<String>,
 }
 
+impl Editor {
+    pub(super) fn targets_any(&self, session_ids: &HashSet<String>, cx: &App) -> bool {
+        match &self.target {
+            RenameTarget::Panel(panel) => session_ids.contains(&panel.read(cx).session_id),
+            RenameTarget::SessionId(id) => session_ids.contains(id),
+        }
+    }
+}
+
 fn validated_title(title: &str) -> Result<String, &'static str> {
     let title = title.trim();
     if title.is_empty() {

@@ -426,6 +426,13 @@ impl DesktopConfig {
             normalize_caret_param(self.appearance.caret_glow_strength, DEFAULT_CARET_GLOW_STRENGTH);
         self.workspace.session_refresh_seconds =
             self.workspace.session_refresh_seconds.clamp(5, 300);
+        self.workspace.pinned_working_dir = self
+            .workspace
+            .pinned_working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+            .map(str::to_owned);
         self.workspace.default_remote_host = self
             .workspace
             .default_remote_host
@@ -437,9 +444,9 @@ impl DesktopConfig {
         self.workspace.hidden_projects =
             normalized_hidden_projects(&self.workspace.hidden_projects);
         self.workspace.hidden_sessions =
-            normalized_hidden_projects(&self.workspace.hidden_sessions);
+            normalized_string_list(&self.workspace.hidden_sessions);
         self.workspace.hidden_quota_entries =
-            normalized_hidden_projects(&self.workspace.hidden_quota_entries);
+            normalized_string_list(&self.workspace.hidden_quota_entries);
         self.workspace.quota_display_mode =
             QuotaDisplayMode::parse(self.workspace.quota_display_mode.as_str());
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 1_000_000);
@@ -705,7 +712,15 @@ pub fn project_alias(key: &str) -> Option<String> {
     let prefs = lock
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    prefs.project_aliases.get(key).cloned()
+    prefs.project_aliases.get(key).cloned().or_else(|| {
+        prefs
+            .project_aliases
+            .iter()
+            .find(|(existing, _)| {
+                jcode_desktop_harness::harness::project_keys_match(existing, key)
+            })
+            .map(|(_, alias)| alias.clone())
+    })
 }
 
 pub fn set_project_alias(key: &str, alias: Option<&str>) -> Result<(), String> {
@@ -722,13 +737,11 @@ pub fn set_project_alias(key: &str, alias: Option<&str>) -> Result<(), String> {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut next = prefs.project_aliases.clone();
-    match alias {
-        Some(alias) => {
-            next.insert(key.to_owned(), alias);
-        }
-        None => {
-            next.remove(key);
-        }
+    next.retain(|existing, _| {
+        existing != key && !jcode_desktop_harness::harness::project_keys_match(existing, key)
+    });
+    if let Some(alias) = alias {
+        next.insert(key.to_owned(), alias);
     }
     if next == prefs.project_aliases {
         return Ok(());
@@ -753,7 +766,9 @@ pub fn is_project_hidden(key: &str) -> bool {
     let prefs = lock
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    prefs.hidden_projects.iter().any(|hidden| hidden == key)
+    prefs.hidden_projects.iter().any(|hidden| {
+        hidden == key || jcode_desktop_harness::harness::project_keys_match(hidden, key)
+    })
 }
 
 pub fn hide_project(key: &str) -> Result<(), String> {
@@ -765,7 +780,9 @@ pub fn hide_project(key: &str) -> Result<(), String> {
     let mut prefs = lock
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if prefs.hidden_projects.iter().any(|hidden| hidden == key) {
+    if prefs.hidden_projects.iter().any(|hidden| {
+        hidden == key || jcode_desktop_harness::harness::project_keys_match(hidden, key)
+    }) {
         return Ok(());
     }
     let mut next = prefs.hidden_projects.clone();
@@ -786,13 +803,18 @@ pub fn unhide_project(key: &str) -> Result<(), String> {
     let mut prefs = lock
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if !prefs.hidden_projects.iter().any(|hidden| hidden == key) {
+    if !prefs.hidden_projects.iter().any(|hidden| {
+        hidden == key || jcode_desktop_harness::harness::project_keys_match(hidden, key)
+    }) {
         return Ok(());
     }
     let next: Vec<String> = prefs
         .hidden_projects
         .iter()
-        .filter(|hidden| hidden.as_str() != key)
+        .filter(|hidden| {
+            hidden.as_str() != key
+                && !jcode_desktop_harness::harness::project_keys_match(hidden, key)
+        })
         .cloned()
         .collect();
     let value = toml_inline(&next)
@@ -905,48 +927,18 @@ pub fn restore_all_hidden_sessions() -> Result<(), String> {
     Ok(())
 }
 
-/// Permanently delete a hidden session from disk: its session transcript,
-/// backups, journals, todo/goal/plan files and side-panel state. Also removes
-/// the id from `hidden_sessions` so it cannot linger in Settings.
+/// Permanently delete a hidden session from disk: archive tombstone, session
+/// transcript, backups, journals, todo/goal/plan files, side-panel state,
+/// leases, presence markers, and SQLite metadata index row. Also removes the
+/// id from `hidden_sessions` so it cannot linger in Settings.
 pub fn delete_hidden_session(session_id: &str) -> Result<(), String> {
     let id = session_id.trim();
-    if id.is_empty()
-        || id == "."
-        || id == ".."
-        || id.contains('/')
-        || id.contains('\\')
-        || id.contains("..")
-    {
+    if id.is_empty() {
         return Err("Invalid session id.".to_string());
     }
-    let home = std::env::var_os("JCODE_HOME")
-        .map(PathBuf::from)
-        .or_else(jcode_desktop_model::platform_dirs::jcode_home)
+    let home = jcode_desktop_harness::harness::jcode_home()
         .ok_or_else(|| "Could not locate Jcode home directory.".to_string())?;
-    let exact_names = [format!("{id}.json"), format!("{id}.bak"), format!("{id}.jsonl")];
-    let prefix_dot = format!("{id}.");
-    let prefix_dash = format!("{id}-");
-    for subdir in ["sessions", "todos", "side_panel"] {
-        let dir = home.join(subdir);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let belongs = exact_names.iter().any(|exact| exact == &name)
-                || name.starts_with(&prefix_dot)
-                || name.starts_with(&prefix_dash);
-            if !belongs {
-                continue;
-            }
-            if path.is_dir() {
-                let _ = fs::remove_dir_all(&path);
-            } else {
-                let _ = fs::remove_file(&path);
-            }
-        }
-    }
+    jcode_desktop_harness::harness::delete_session_artifacts_at(&home, &[id.to_owned()])?;
     unhide_session(id)?;
     Ok(())
 }
@@ -1619,6 +1611,28 @@ fn persist_pinned_working_dir_at(
     )
 }
 
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn clear_pinned_working_dir() -> std::io::Result<()> {
+    clear_pinned_working_dir_at(&path(), std::env::var_os("JCODE_DESKTOP_CONFIG").is_some())
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn clear_pinned_working_dir() -> std::io::Result<()> {
+    Ok(())
+}
+
+fn clear_pinned_working_dir_at(
+    path: &std::path::Path,
+    standalone: bool,
+) -> std::io::Result<()> {
+    remove_keys_at(
+        path,
+        standalone,
+        "workspace",
+        &["pinned_working_dir".to_owned()],
+    )
+}
+
 /// Save the default SSH target, or an empty string to explicitly select local.
 #[cfg(not(any(test, feature = "test-support")))]
 pub fn persist_default_remote_host(host: Option<&str>) -> std::io::Result<()> {
@@ -1686,13 +1700,30 @@ fn normalized_project_aliases(aliases: &BTreeMap<String, String>) -> BTreeMap<St
 }
 
 fn normalized_hidden_projects(projects: &[String]) -> Vec<String> {
-    let mut result = Vec::new();
+    let mut result: Vec<String> = Vec::new();
     for project in projects {
         let project = project.trim();
-        if project.is_empty() || result.iter().any(|hidden| hidden == project) {
+        if project.is_empty()
+            || result.iter().any(|hidden| {
+                hidden == project
+                    || jcode_desktop_harness::harness::project_keys_match(hidden, project)
+            })
+        {
             continue;
         }
         result.push(project.to_owned());
+    }
+    result
+}
+
+fn normalized_string_list(items: &[String]) -> Vec<String> {
+    let mut result = Vec::new();
+    for item in items {
+        let item = item.trim();
+        if item.is_empty() || result.iter().any(|existing| existing == item) {
+            continue;
+        }
+        result.push(item.to_owned());
     }
     result
 }
@@ -2766,6 +2797,30 @@ mod persist_tolerance_tests {
         assert!(text.starts_with(original));
         assert!(text.contains("[desktop.workspace]\npinned_working_dir = \"/tmp/project\""));
     }
+
+    #[test]
+    fn clear_pinned_working_dir_removes_entry_and_preserves_siblings() {
+        for standalone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let section = if standalone {
+                "[workspace]"
+            } else {
+                "[desktop.workspace]"
+            };
+            std::fs::write(
+                &path,
+                format!("{section}\nsidebar = true\npinned_working_dir = \"/tmp/deleted\"\n"),
+            )
+            .unwrap();
+            super::clear_pinned_working_dir_at(&path, standalone).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("pinned_working_dir"));
+            assert!(text.contains("sidebar = true"));
+            let parsed = super::parse(&text, standalone).unwrap().normalize();
+            assert_eq!(parsed.workspace.pinned_working_dir, None);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2832,6 +2887,19 @@ mod workspace_preference_tests {
             ["account:openai", "relay:magpie:chatgpt"]
         );
         assert!(!config.workspace.close_to_tray);
+
+        let normalized_paths = parse(
+            r#"
+            [workspace]
+            pinned_working_dir = "   "
+            hidden_projects = ['D:\Repo\App\', 'D:/Repo/App', 'ssh://dev/srv/app/', 'ssh://dev/srv/app']
+            "#,
+            true,
+        )
+        .unwrap()
+        .normalize();
+        assert_eq!(normalized_paths.workspace.pinned_working_dir, None);
+        assert_eq!(normalized_paths.workspace.hidden_projects.len(), 2);
     }
 
     #[test]

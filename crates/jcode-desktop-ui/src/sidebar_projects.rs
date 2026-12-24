@@ -52,6 +52,11 @@ impl State {
         self.collapsed.insert(key.to_owned(), next);
     }
 
+    pub(super) fn forget_project(&mut self, key: &str) {
+        self.collapsed
+            .retain(|existing, _| !harness::project_keys_match(existing, key));
+    }
+
     /// Focusing a session reveals its project once, and then respects manual
     /// collapse until focus moves to another session.
     pub(super) fn sync_focus(&mut self, session_id: Option<&str>, project: Option<&str>) {
@@ -172,6 +177,12 @@ pub(super) struct ProjectRenameEditor {
     error: Option<String>,
 }
 
+impl ProjectRenameEditor {
+    pub(super) fn matches_project(&self, key: &str) -> bool {
+        harness::project_keys_match(&self.key, key)
+    }
+}
+
 fn path_label(path: &str) -> String {
     let compact = compact_working_dir(path);
     if compact.starts_with("~ ") {
@@ -186,16 +197,7 @@ fn path_label(path: &str) -> String {
 /// Nearest enclosing repository. Linked worktrees resolve to the main
 /// checkout so every branch of one repository shares a project.
 pub(super) fn git_root(directory: &Path) -> Option<PathBuf> {
-    for ancestor in directory.ancestors() {
-        let marker = ancestor.join(".git");
-        if marker.is_dir() {
-            return Some(ancestor.to_path_buf());
-        }
-        if marker.is_file() {
-            return Some(linked_worktree_main(ancestor, &marker).unwrap_or(ancestor.to_path_buf()));
-        }
-    }
-    None
+    harness::git_root(directory)
 }
 
 /// Nearest enclosing checkout and its branch, read straight from `.git` so the
@@ -240,16 +242,6 @@ pub(super) fn probe_checkout(directory: &Path) -> Option<Checkout> {
         });
     }
     None
-}
-
-fn linked_worktree_main(worktree: &Path, marker: &Path) -> Option<PathBuf> {
-    let contents = std::fs::read_to_string(marker).ok()?;
-    let gitdir = contents.trim().strip_prefix("gitdir:")?.trim();
-    let gitdir = worktree.join(gitdir);
-    // Submodules have no commondir and remain their own project.
-    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
-    let common = std::fs::canonicalize(gitdir.join(common.trim())).ok()?;
-    (common.file_name()? == ".git").then(|| common.parent().map(Path::to_path_buf))?
 }
 
 impl Workspace {
@@ -860,9 +852,16 @@ impl Workspace {
                 session.working_dir = working_dir;
             }
             let (project, _) = self.sidebar_projects.project(session);
-            if project.key == key && seen.insert(session_id.clone()) {
+            if harness::project_keys_match(&project.key, &key) && seen.insert(session_id.clone()) {
                 ids.push(session_id);
             }
+        }
+        if self
+            .sidebar_hovered_project
+            .as_deref()
+            .is_some_and(|hovered| harness::project_keys_match(hovered, &key))
+        {
+            self.sidebar_hovered_project = None;
         }
         if !self.single_panel && !ids.is_empty() {
             self.close_sidebar_sessions(ids, window, cx);

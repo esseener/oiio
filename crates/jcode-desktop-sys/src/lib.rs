@@ -7,6 +7,11 @@
 
 pub use jcode_sys::*;
 
+mod process;
+pub use process::is_process_running_matching_image;
+#[cfg(windows)]
+pub use process::process_image_name_if_running;
+
 #[cfg(windows)]
 mod taskbar;
 #[cfg(windows)]
