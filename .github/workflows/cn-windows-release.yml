@@ -37,7 +37,7 @@ concurrency:
 env:
   CARGO_BUILD_RUSTC_WRAPPER: ''
   # Phase 2 只需把这一行改成 esseener/jcode 已推送的完整 40 位提交 SHA，即完成不可变锁定。
-  OIIO_PINNED_JCODE_REF: 'eb5ba33c1d5cb9712aa3c30d79e34a47f04126e7'
+  OIIO_PINNED_JCODE_REF: '071788d02d7dc26221ece5a9566f3aa03663616a'
 
 jobs:
   windows-release:
