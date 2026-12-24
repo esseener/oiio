@@ -253,6 +253,45 @@ impl CaretMotionSettings {
     }
 }
 
+/// Whether quota figures foreground the remaining share or the used share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuotaDisplayMode {
+    #[default]
+    Remaining,
+    Used,
+}
+
+impl QuotaDisplayMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Remaining => "remaining",
+            Self::Used => "used",
+        }
+    }
+
+    /// Case-insensitive parse; unknown values fall back to `Remaining`.
+    pub fn parse(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("used") {
+            Self::Used
+        } else {
+            Self::Remaining
+        }
+    }
+}
+
+impl Serialize for QuotaDisplayMode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for QuotaDisplayMode {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::parse(&value))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(default)]
 pub struct WorkspaceConfig {
@@ -281,6 +320,8 @@ pub struct WorkspaceConfig {
     pub hidden_sessions: Vec<String>,
     /// Quota pill/popover entries hidden by the user (account or relay upstream keys).
     pub hidden_quota_entries: Vec<String>,
+    /// Whether quota figures foreground remaining or used share.
+    pub quota_display_mode: QuotaDisplayMode,
     /// Close the main window to the system tray instead of exiting.
     pub close_to_tray: bool,
 }
@@ -347,6 +388,7 @@ impl Default for WorkspaceConfig {
             hidden_projects: Vec::new(),
             hidden_sessions: Vec::new(),
             hidden_quota_entries: Vec::new(),
+            quota_display_mode: QuotaDisplayMode::default(),
             close_to_tray: cfg!(target_os = "windows"),
         }
     }
@@ -398,6 +440,8 @@ impl DesktopConfig {
             normalized_hidden_projects(&self.workspace.hidden_sessions);
         self.workspace.hidden_quota_entries =
             normalized_hidden_projects(&self.workspace.hidden_quota_entries);
+        self.workspace.quota_display_mode =
+            QuotaDisplayMode::parse(self.workspace.quota_display_mode.as_str());
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 1_000_000);
         self.keybindings.normalize();
         self.wallpaper = self.wallpaper.normalize();
@@ -622,6 +666,7 @@ struct WorkspacePrefs {
     hidden_projects: Vec<String>,
     hidden_sessions: Vec<String>,
     hidden_quota_entries: Vec<String>,
+    quota_display_mode: QuotaDisplayMode,
     close_to_tray: bool,
 }
 
@@ -634,6 +679,7 @@ fn workspace_prefs() -> &'static std::sync::RwLock<WorkspacePrefs> {
             hidden_projects: workspace.hidden_projects.clone(),
             hidden_sessions: workspace.hidden_sessions.clone(),
             hidden_quota_entries: workspace.hidden_quota_entries.clone(),
+            quota_display_mode: workspace.quota_display_mode,
             close_to_tray: workspace.close_to_tray,
         })
     })
@@ -990,6 +1036,23 @@ pub fn restore_all_hidden_quota_entries() -> Result<(), String> {
         .map_err(|error| format!("Could not encode Desktop hidden quota entries: {error}"))?;
     persist_workspace_value("hidden_quota_entries", &value)?;
     prefs.hidden_quota_entries.clear();
+    Ok(())
+}
+
+pub fn quota_display_mode() -> QuotaDisplayMode {
+    snapshot_workspace_prefs().quota_display_mode
+}
+
+pub fn set_quota_display_mode(mode: QuotaDisplayMode) -> Result<(), String> {
+    let lock = workspace_prefs();
+    let mut prefs = lock
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if prefs.quota_display_mode == mode {
+        return Ok(());
+    }
+    persist_workspace_value("quota_display_mode", &format!("\"{}\"", mode.as_str()))?;
+    prefs.quota_display_mode = mode;
     Ok(())
 }
 
@@ -2715,6 +2778,7 @@ mod workspace_preference_tests {
         assert!(defaults.project_aliases.is_empty());
         assert!(defaults.hidden_projects.is_empty());
         assert!(defaults.hidden_quota_entries.is_empty());
+        assert_eq!(defaults.quota_display_mode, QuotaDisplayMode::Remaining);
         assert_eq!(defaults.close_to_tray, cfg!(target_os = "windows"));
         assert_eq!(
             DesktopConfig::default().wallpaper,
@@ -2733,6 +2797,7 @@ mod workspace_preference_tests {
             assert!(config.workspace.project_aliases.is_empty());
             assert!(config.workspace.hidden_projects.is_empty());
             assert!(config.workspace.hidden_quota_entries.is_empty());
+            assert_eq!(config.workspace.quota_display_mode, QuotaDisplayMode::Remaining);
             assert_eq!(config.workspace.close_to_tray, cfg!(target_os = "windows"));
             assert_eq!(
                 config.wallpaper,
@@ -3036,6 +3101,72 @@ mod workspace_preference_tests {
         assert!(!close_to_tray_enabled());
         assert!(!close_to_tray_from_disk());
         set_close_to_tray(cfg!(target_os = "windows")).unwrap();
+
+        set_quota_display_mode(QuotaDisplayMode::Used).unwrap();
+        assert_eq!(quota_display_mode(), QuotaDisplayMode::Used);
+        set_quota_display_mode(QuotaDisplayMode::Remaining).unwrap();
+        assert_eq!(quota_display_mode(), QuotaDisplayMode::Remaining);
+    }
+
+    #[test]
+    fn quota_display_mode_parse_normalizes_case_and_falls_back() {
+        assert_eq!(QuotaDisplayMode::default(), QuotaDisplayMode::Remaining);
+        assert_eq!(QuotaDisplayMode::Remaining.as_str(), "remaining");
+        assert_eq!(QuotaDisplayMode::Used.as_str(), "used");
+        assert_eq!(QuotaDisplayMode::parse("REMAINING"), QuotaDisplayMode::Remaining);
+        assert_eq!(QuotaDisplayMode::parse(" Used "), QuotaDisplayMode::Used);
+        assert_eq!(QuotaDisplayMode::parse("uSeD"), QuotaDisplayMode::Used);
+        assert_eq!(QuotaDisplayMode::parse("bogus"), QuotaDisplayMode::Remaining);
+        assert_eq!(QuotaDisplayMode::parse(""), QuotaDisplayMode::Remaining);
+        for (raw, expected) in [
+            ("REMAINING", QuotaDisplayMode::Remaining),
+            ("Used", QuotaDisplayMode::Used),
+            ("unknown-mode", QuotaDisplayMode::Remaining),
+        ] {
+            let config = parse(
+                &format!("[workspace]\nquota_display_mode = \"{raw}\"\n"),
+                true,
+            )
+            .unwrap()
+            .normalize();
+            assert_eq!(config.workspace.quota_display_mode, expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn quota_display_mode_persists_losslessly() {
+        for standalone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, "# keep me\nmodel = \"openai:gpt-5\"\n").unwrap();
+            persist_workspace_value_at(
+                &path,
+                standalone,
+                "quota_display_mode",
+                &format!("\"{}\"", QuotaDisplayMode::Used.as_str()),
+            )
+            .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# keep me"));
+            assert!(text.contains("model = \"openai:gpt-5\""));
+            assert_eq!(text.matches("quota_display_mode =").count(), 1);
+            let config = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(config.workspace.quota_display_mode, QuotaDisplayMode::Used);
+            persist_workspace_value_at(
+                &path,
+                standalone,
+                "quota_display_mode",
+                &format!("\"{}\"", QuotaDisplayMode::Remaining.as_str()),
+            )
+            .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("quota_display_mode =").count(), 1);
+            let config = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(
+                config.workspace.quota_display_mode,
+                QuotaDisplayMode::Remaining
+            );
+        }
     }
 
     #[test]

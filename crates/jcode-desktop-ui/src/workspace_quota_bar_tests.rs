@@ -4,11 +4,12 @@ use super::quota_bar::{
     headline_account, hidden_quota_entry_label, localize_quota_notice_with,
     localized_window_name_with, manual_refresh_busy, manual_refresh_feedback_text,
     pill_brand_and_limit, pill_brand_and_limit_detailed, quota_account_hide_key,
-    quota_pill_width_tier, quota_relay_report_hide_key, relay_brand_for_report,
+    quota_bar_fill_ratio, quota_filter_chip_text, quota_limit_detail_text, quota_mode_label, quota_pill_width_tier, quota_relay_report_hide_key, relay_brand_for_report,
     routed_magpie_account_id, short_brand, short_window_tag, unrouted_fallback_caption,
-    visible_quota_accounts,
+    visible_quota_accounts, threshold_color,
 };
 use super::*;
+use crate::config::QuotaDisplayMode;
 
 static HIDDEN_QUOTA_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -624,49 +625,49 @@ fn magpie_test_accounts() -> Vec<accounts::Account> {
 fn pill_numeric_labels_cover_width_tiers_languages_and_brands() {
     // Wide tier: brand + window + used meaning, in both languages.
     assert_eq!(
-        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 176.0, true),
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 176.0, QuotaDisplayMode::Used, true),
         "Antigravity 周 已用50%"
     );
     assert_eq!(
-        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 176.0, false),
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 176.0, QuotaDisplayMode::Used, false),
         "Antigravity Wk 50% used"
     );
     assert_eq!(
-        format_pill_numeric_label("Claude", "5 hour", 82.0, 176.0, true),
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 176.0, QuotaDisplayMode::Used, true),
         "Claude 5h 已用82%"
     );
     assert_eq!(
-        format_pill_numeric_label("Claude", "5 hour", 82.0, 176.0, false),
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 176.0, QuotaDisplayMode::Used, false),
         "Claude 5h 82% used"
     );
     assert_eq!(
-        format_pill_numeric_label("OpenAI", "Monthly window", 7.0, 176.0, true),
+        format_pill_numeric_label("OpenAI", "Monthly window", 7.0, 176.0, QuotaDisplayMode::Used, true),
         "OpenAI 月 已用7%"
     );
     assert_eq!(
-        format_pill_numeric_label("OpenAI", "Usage", 7.0, 176.0, false),
+        format_pill_numeric_label("OpenAI", "Usage", 7.0, 176.0, QuotaDisplayMode::Used, false),
         "OpenAI 7% used"
     );
     // Standard tier: Antigravity compacts to AGY, no window tag.
     assert_eq!(
-        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 98.0, true),
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 98.0, QuotaDisplayMode::Used, true),
         "AGY 用50%"
     );
     assert_eq!(
-        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 98.0, false),
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 98.0, QuotaDisplayMode::Used, false),
         "AGY 50%"
     );
     assert_eq!(
-        format_pill_numeric_label("Claude", "5 hour", 82.0, 98.0, true),
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 98.0, QuotaDisplayMode::Used, true),
         "Claude 用82%"
     );
     // Narrow tier: bare percent only.
     assert_eq!(
-        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 58.0, true),
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 58.0, QuotaDisplayMode::Used, true),
         "50%"
     );
     assert_eq!(
-        format_pill_numeric_label("OpenAI", "Monthly", 50.0, 58.0, false),
+        format_pill_numeric_label("OpenAI", "Monthly", 50.0, 58.0, QuotaDisplayMode::Used, false),
         "50%"
     );
     assert_eq!(short_window_tag("Weekly", true), "周");
@@ -705,7 +706,7 @@ fn relay_pill_brand_resolves_upstream_and_skips_hidden_reports() {
     assert_eq!(brand, "Antigravity");
     assert_eq!(limit_info, Some(("Gemini · Weekly".to_string(), 47.8)));
     assert_eq!(
-        format_pill_numeric_label(&brand, &limit_info.as_ref().unwrap().0, 47.8, 176.0, true),
+        format_pill_numeric_label(&brand, &limit_info.as_ref().unwrap().0, 47.8, 176.0, QuotaDisplayMode::Used, true),
         "Antigravity 周 已用48%"
     );
 
@@ -1294,4 +1295,95 @@ fn unrouted_fallback_names_its_upstream_and_routed_models_stay_exact() {
     let detailed = pill_brand_and_limit_detailed(&relay, Some("magpie:unknownslug/x"), &[]);
     assert!(!detailed.unrouted_fallback);
     assert_eq!(detailed.limit, None);
+}
+
+#[test]
+fn quota_bar_fill_ratio_is_remaining_charge() {
+    let cases = [
+        (0.0, 1.0),
+        (3.0, 0.97),
+        (85.0, 0.15),
+        (90.0, 0.10),
+        (100.0, 0.0),
+        (-25.0, 1.0),
+        (250.0, 0.0),
+    ];
+    for (used, expected) in cases {
+        let got = quota_bar_fill_ratio(used);
+        assert!((got - expected).abs() < 1e-6, "used={used} got={got} want={expected}");
+    }
+}
+
+#[test]
+fn pill_numeric_labels_remaining_mode_three_tiers_both_languages() {
+    let rem = QuotaDisplayMode::Remaining;
+    assert_eq!(
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 176.0, rem, true),
+        "Antigravity 周 剩50%"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 176.0, rem, false),
+        "Antigravity Wk 50% left"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 176.0, rem, true),
+        "Claude 5h 剩18%"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 176.0, rem, false),
+        "Claude 5h 18% left"
+    );
+    assert_eq!(
+        format_pill_numeric_label("OpenAI", "Usage", 7.0, 176.0, rem, false),
+        "OpenAI 93% left"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 98.0, rem, true),
+        "AGY 剩50%"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Antigravity", "Gemini · Weekly", 50.0, 98.0, rem, false),
+        "AGY 50%"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 98.0, rem, true),
+        "Claude 剩18%"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 58.0, rem, true),
+        "18%"
+    );
+    assert_eq!(
+        format_pill_numeric_label("Claude", "5 hour", 82.0, 58.0, rem, false),
+        "18%"
+    );
+}
+
+#[test]
+fn quota_detail_filter_and_mode_texts_follow_mode() {
+    let rem = QuotaDisplayMode::Remaining;
+    let used_mode = QuotaDisplayMode::Used;
+    assert_eq!(quota_limit_detail_text(85.0, rem, true), "剩 15% · 已用 85%");
+    assert_eq!(quota_limit_detail_text(85.0, rem, false), "15% left · 85% used");
+    assert_eq!(quota_limit_detail_text(85.0, used_mode, true), "已用 85% · 剩 15%");
+    assert_eq!(quota_limit_detail_text(85.0, used_mode, false), "85% used · 15% left");
+    assert_eq!(quota_filter_chip_text(85.0, rem, true), "剩 15%");
+    assert_eq!(quota_filter_chip_text(85.0, used_mode, true), "用 85%");
+    assert_eq!(quota_filter_chip_text(85.0, rem, false), "15% left");
+    assert_eq!(quota_filter_chip_text(85.0, used_mode, false), "85% used");
+    assert_eq!(quota_mode_label(85.0, rem, true), "剩 15%");
+    assert_eq!(quota_mode_label(85.0, used_mode, true), "已用 85%");
+    assert_eq!(quota_mode_label(85.0, rem, false), "15% left");
+    assert_eq!(quota_mode_label(85.0, used_mode, false), "85% used");
+}
+
+#[test]
+fn quota_threshold_color_keys_on_used_not_remaining() {
+    let theme = Theme::global();
+    assert_eq!(threshold_color(95.0, theme), theme.ERROR);
+    assert_eq!(threshold_color(90.0, theme), theme.ERROR);
+    assert_eq!(threshold_color(75.0, theme), theme.WARN);
+    assert_eq!(threshold_color(70.0, theme), theme.WARN);
+    assert_eq!(threshold_color(10.0, theme), theme.ACCENT);
+    assert_eq!(threshold_color(69.0, theme), theme.ACCENT);
 }

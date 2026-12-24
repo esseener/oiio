@@ -8,6 +8,8 @@
 //! report (marked active by the CLI with a trailing star) separately.
 use super::*;
 
+use crate::config::QuotaDisplayMode;
+
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Whether a pill click arriving right after a click-outside dismissal is
@@ -152,13 +154,86 @@ pub(super) fn quota_pill_width_tier(tab_budget: f32) -> f32 {
     }
 }
 
-fn threshold_color(used: f32, theme: &Theme) -> gpui::Rgba {
+pub(super) fn threshold_color(used: f32, theme: &Theme) -> gpui::Rgba {
     if used >= 90.0 {
         theme.ERROR
     } else if used >= 70.0 {
         theme.WARN
     } else {
         theme.ACCENT
+    }
+}
+
+/// Remaining-charge fill share for a quota bar: the colored fill is what is
+/// left, so 0% used fills the whole slot and 100% used leaves it empty.
+pub(crate) fn quota_bar_fill_ratio(used_percent: f64) -> f32 {
+    ((100.0 - used_percent.clamp(0.0, 100.0)) / 100.0) as f32
+}
+
+/// Single-value quota caption in the current display mode (35% used reads
+/// as `剩 65%` in Remaining mode).
+pub(super) fn quota_mode_label(used: f32, mode: QuotaDisplayMode, zh: bool) -> String {
+    let used = used.clamp(0.0, 100.0);
+    let remaining = 100.0 - used;
+    match mode {
+        QuotaDisplayMode::Remaining => {
+            if zh {
+                format!("剩 {remaining:.0}%")
+            } else {
+                format!("{remaining:.0}% left")
+            }
+        }
+        QuotaDisplayMode::Used => {
+            if zh {
+                format!("已用 {used:.0}%")
+            } else {
+                format!("{used:.0}% used")
+            }
+        }
+    }
+}
+
+/// Both-directions detail caption for a limit row, current mode first.
+pub(super) fn quota_limit_detail_text(used: f32, mode: QuotaDisplayMode, zh: bool) -> String {
+    let used = used.clamp(0.0, 100.0);
+    let remaining = 100.0 - used;
+    match mode {
+        QuotaDisplayMode::Remaining => {
+            if zh {
+                format!("剩 {remaining:.0}% · 已用 {used:.0}%")
+            } else {
+                format!("{remaining:.0}% left · {used:.0}% used")
+            }
+        }
+        QuotaDisplayMode::Used => {
+            if zh {
+                format!("已用 {used:.0}% · 剩 {remaining:.0}%")
+            } else {
+                format!("{used:.0}% used · {remaining:.0}% left")
+            }
+        }
+    }
+}
+
+/// Compact filter-chip caption in the current display mode.
+pub(super) fn quota_filter_chip_text(used: f32, mode: QuotaDisplayMode, zh: bool) -> String {
+    let used = used.clamp(0.0, 100.0);
+    let remaining = 100.0 - used;
+    match mode {
+        QuotaDisplayMode::Remaining => {
+            if zh {
+                format!("剩 {remaining:.0}%")
+            } else {
+                format!("{remaining:.0}% left")
+            }
+        }
+        QuotaDisplayMode::Used => {
+            if zh {
+                format!("用 {used:.0}%")
+            } else {
+                format!("{used:.0}% used")
+            }
+        }
     }
 }
 
@@ -634,27 +709,40 @@ pub(super) fn pill_brand_and_limit(
 }
 
 /// Pill caption for a numeric quota by width tier: wide shows brand, window
-/// and the used meaning; standard compacts long brands; narrow is bare %.
+/// and the mode meaning (remaining or used); standard compacts long brands;
+/// narrow is bare %.
 pub(super) fn format_pill_numeric_label(
     brand: &str,
     limit_name: &str,
     used: f32,
     width: f32,
+    mode: QuotaDisplayMode,
     zh: bool,
 ) -> String {
     let used = used.clamp(0.0, 100.0);
+    let remaining = 100.0 - used;
     if width >= 150.0 {
         let window = short_window_tag(limit_name, zh);
-        if zh {
-            if window.is_empty() {
-                format!("{brand} 已用{used:.0}%")
-            } else {
-                format!("{brand} {window} 已用{used:.0}%")
+        let meaning = match mode {
+            QuotaDisplayMode::Remaining => {
+                if zh {
+                    format!("剩{remaining:.0}%")
+                } else {
+                    format!("{remaining:.0}% left")
+                }
             }
-        } else if window.is_empty() {
-            format!("{brand} {used:.0}% used")
+            QuotaDisplayMode::Used => {
+                if zh {
+                    format!("已用{used:.0}%")
+                } else {
+                    format!("{used:.0}% used")
+                }
+            }
+        };
+        if window.is_empty() {
+            format!("{brand} {meaning}")
         } else {
-            format!("{brand} {window} {used:.0}% used")
+            format!("{brand} {window} {meaning}")
         }
     } else if width >= 90.0 {
         let compact_brand = match brand {
@@ -662,13 +750,27 @@ pub(super) fn format_pill_numeric_label(
             "OpenCode Go" => "OC Go",
             other => other,
         };
-        if zh {
-            format!("{compact_brand} 用{used:.0}%")
-        } else {
-            format!("{compact_brand} {used:.0}%")
+        match mode {
+            QuotaDisplayMode::Remaining => {
+                if zh {
+                    format!("{compact_brand} 剩{remaining:.0}%")
+                } else {
+                    format!("{compact_brand} {remaining:.0}%")
+                }
+            }
+            QuotaDisplayMode::Used => {
+                if zh {
+                    format!("{compact_brand} 用{used:.0}%")
+                } else {
+                    format!("{compact_brand} {used:.0}%")
+                }
+            }
         }
     } else {
-        format!("{used:.0}%")
+        match mode {
+            QuotaDisplayMode::Remaining => format!("{remaining:.0}%"),
+            QuotaDisplayMode::Used => format!("{used:.0}%"),
+        }
     }
 }
 
@@ -1207,11 +1309,11 @@ impl Render for QuotaTooltip {
                                         .flex_none()
                                         .font_family(theme.FONT_MONO)
                                         .text_color(threshold_color(used, &theme))
-                                        .child(if zh {
-                                            format!("已用 {used:.0}%")
-                                        } else {
-                                            format!("{used:.0}% used")
-                                        }),
+                                        .child(quota_mode_label(
+                                            used,
+                                            crate::config::quota_display_mode(),
+                                            zh,
+                                        )),
                                 ),
                         )
                         .child(
@@ -1224,7 +1326,7 @@ impl Render for QuotaTooltip {
                                 .child(
                                     div()
                                         .h_full()
-                                        .w(relative(used / 100.0))
+                                        .w(relative(quota_bar_fill_ratio(f64::from(used))))
                                         .rounded_full()
                                         .bg(threshold_color(used, &theme)),
                                 ),
@@ -1348,7 +1450,6 @@ fn mini_badge(label: String, bg: gpui::Rgba, fg: gpui::Rgba) -> gpui::AnyElement
 
 fn limit_row(limit: &accounts::UsageLimit, theme: &Theme) -> gpui::AnyElement {
     let used = limit.usage_percent.clamp(0., 100.);
-    let remaining = (100.0 - used).clamp(0.0, 100.0);
     let color = threshold_color(used, theme);
     div()
         .min_w_0()
@@ -1397,11 +1498,11 @@ fn limit_row(limit: &accounts::UsageLimit, theme: &Theme) -> gpui::AnyElement {
                         .text_size(crate::ui_scale::px(11.0))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(color)
-                        .child(if is_zh() {
-                            format!("已用 {used:.0}% · 剩 {remaining:.0}%")
-                        } else {
-                            format!("{used:.0}% used · {remaining:.0}% left")
-                        }),
+                        .child(quota_limit_detail_text(
+                            used,
+                            crate::config::quota_display_mode(),
+                            is_zh(),
+                        )),
                 ),
         )
         .child(
@@ -1414,7 +1515,7 @@ fn limit_row(limit: &accounts::UsageLimit, theme: &Theme) -> gpui::AnyElement {
                 .child(
                     div()
                         .h_full()
-                        .w(relative(used / 100.0))
+                        .w(relative(quota_bar_fill_ratio(f64::from(used))))
                         .rounded_full()
                         .bg(color),
                 ),
@@ -1836,7 +1937,14 @@ impl Workspace {
                 .as_ref()
                 .map(|(name, _)| name.as_str())
                 .unwrap_or_default();
-            let label = format_pill_numeric_label(&headline_brand, limit_name, percent, width, zh);
+            let label = format_pill_numeric_label(
+                &headline_brand,
+                limit_name,
+                percent,
+                width,
+                crate::config::quota_display_mode(),
+                zh,
+            );
             indicator.push(
                 div()
                     .debug_selector(|| "quota-monitor-pill-label".into())
@@ -2060,17 +2168,80 @@ impl Workspace {
             self.quota_bar.manual_refresh_generation,
             accounts::manual_refresh_in_flight_generation(),
         );
+        let display_mode = crate::config::quota_display_mode();
+        let mode_segment = |id: &'static str,
+                            mode: QuotaDisplayMode,
+                            label: &'static str,
+                            cx: &mut Context<Self>| {
+            let active = display_mode == mode;
+            let seg_theme = theme;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .flex_none()
+                .h(crate::ui_scale::px(20.0))
+                .px(px(6.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .bg(if active {
+                    seg_theme.ACCENT_DIM
+                } else {
+                    seg_theme.HEADER_BG
+                })
+                .text_size(crate::ui_scale::px(10.0))
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active {
+                    seg_theme.ACCENT
+                } else {
+                    seg_theme.TEXT_DIM
+                })
+                .cursor_pointer()
+                .hover(|el| el.bg(seg_theme.PANEL_BG).text_color(seg_theme.TEXT))
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |_this, _, _, cx| {
+                        cx.stop_propagation();
+                        let _ = crate::config::set_quota_display_mode(mode);
+                        cx.notify();
+                    }),
+                )
+                .child(label)
+        };
+        let mode_switch = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .rounded_full()
+            .child(mode_segment(
+                "quota-display-remaining",
+                QuotaDisplayMode::Remaining,
+                zh_text("Remaining", "剩余"),
+                cx,
+            ))
+            .child(mode_segment(
+                "quota-display-used",
+                QuotaDisplayMode::Used,
+                zh_text("Used", "已用"),
+                cx,
+            ));
         let header = div()
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
+            .gap(px(6.0))
             .px_3()
             .pt_3()
             .pb_2()
             .child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .truncate()
                     .text_size(crate::ui_scale::px(13.0))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(theme.TEXT)
@@ -2082,6 +2253,7 @@ impl Workspace {
                 theme.ACCENT,
             ))
             .child(div().flex_1().min_w_0())
+            .child(mode_switch)
             .child(
                 div()
                     .id("quota-popover-refresh")
@@ -2695,7 +2867,11 @@ impl Workspace {
                     .font_family(theme.FONT_MONO)
                     .text_size(crate::ui_scale::px(9.5))
                     .text_color(threshold_color(percent, &theme))
-                    .child(format!("{percent:.0}%"))
+                    .child(quota_filter_chip_text(
+                        percent,
+                        crate::config::quota_display_mode(),
+                        is_zh(),
+                    ))
                     .into_any_element(),
                 _ => status_dot(dot_color),
             };
