@@ -1,13 +1,13 @@
-# Jcode 桌面端（中文轻量发行版）维护者手册
+# OiiO 桌面端（中文轻量发行版）维护者手册
 
 面向维护者（头总）的一页式操作手册：同步上游、补词条、本地打包、自动发版与同事端自动更新。
 
 ## 1. 仓库结构与关键文件
 
-发行版由两个并列仓库组成，目录约定如下：
+发行版由两个并列仓库组成，推荐位于纯英文无空格路径（如 `D:\OiiO\02-code\`），目录约定如下：
 
-- `jcode-desktop/`：桌面端仓库（本仓），分支 `cn-main`。
-- `../jcode/`：引擎兄弟仓（分支 `cn-main`，在官方上游基础上仅加 2 处默认禁遥测补丁），提供 `jcode.exe` 与 `jcode-harness-api-bridge.exe`。
+- `oiio/`：OiiO 桌面端仓库（本仓，GitHub `esseener/oiio`），分支 `cn-main`。（内部 Cargo crate 仍保持 `jcode-desktop-*` 以最小化上游合并冲突）
+- `../jcode/`：Jcode 引擎兄弟仓（GitHub `esseener/jcode`，分支 `cn-main`），与 `oiio/` 同级放置以满足 `../../../jcode/crates/*` 与 `../jcode` 相对依赖，提供 `jcode.exe` 与 `jcode-harness-api-bridge.exe`。
 
 | 路径 | 作用 |
 | --- | --- |
@@ -15,32 +15,32 @@
 | `../jcode/crates/jcode-telemetry-core/src/lib.rs` | 引擎侧默认禁用遥测（双保险，即使独立运行 `jcode.exe` 也不会外发遥测） |
 | `crates/jcode-desktop-i18n/` | 中文词典与 `tr()` 运行时：`Locale`、`JCODE_DESKTOP_LANG`、`dict_core.rs` / `dict_workspace.rs` / `dict_panel.rs` / `dict_account.rs` |
 | `crates/jcode-desktop-ui-core/src/config.rs` | `[desktop.appearance] language` 读取与归一化 |
-| `crates/jcode-desktop-updater/src/release.rs` | 自动更新链路：`desktop-latest/latest.json` → 校验 → 覆盖 `jcode-desktop.exe` |
-| `packaging/windows/jcode-cn.iss` | Inno Setup 6 中文轻量安装向导（每用户免管理员、lzma2/ultra64、仅 5 个核心文件） |
-| `packaging/windows/jcode.ico` | 安装向导图标（含 16/24/32/48/64/128/256 多尺寸） |
-| `packaging/windows/jcode-desktop.exe.manifest` | 随绿色包分发的清单文件 |
+| `crates/jcode-desktop-updater/src/release.rs` | 双通道自动更新链路：`desktop-latest/latest.json`（OiiO 整包）与 `desktop-latest/jcode-latest.json`（Jcode 独立内核） |
+| `packaging/windows/jcode-cn.iss` | Inno Setup 6 中文轻量安装向导（每用户免管理员、安装到 `%LOCALAPPDATA%\Programs\oiio`） |
+| `packaging/windows/jcode.ico` | OiiO 安装向导与程序图标（含 16/24/32/48/64/128/256 多尺寸） |
+| `packaging/windows/jcode-desktop.exe.manifest` | 随绿色包分发并重命名为 `OiiO.exe.manifest` 的清单文件 |
 | `scripts/cn-sync-upstream.ps1` | 一键同步官方上游 `1jehuang/jcode-desktop` 与 `1jehuang/jcode` |
 | `scripts/cn-check-i18n.py` | 词典自检：UTF-8 字节序排序、重复 key、空译文、`tr()` 覆盖扫描 |
-| `scripts/package-windows-cn.ps1` | 本地一键构建并产出绿色包、校验清单、更新元数据与中文安装包 |
+| `scripts/package-windows-cn.ps1` | 本地一键构建并产出 OiiO 绿色包、中文安装包、Jcode 独立内核包与校验清单 |
 | `crates/jcode-weixin-bridge/` | 可选独立 Rust 微信 iLink 桥接程序（`jcode-weixin-bridge.exe`），仅随中文安装包分发，不进入绿色 zip |
 | `.github/workflows/cn-windows-release.yml` | 推送 `desktop-v*` 标签自动发版 |
 | `.github/workflows/cn-upstream-watch.yml` | 每日检查上游新版本并创建/更新追踪 Issue |
 
 ### 发行产物命名（严格固定）
 
-输出目录默认 `dist/windows-cn/`，四个产物名称不可改动：
+输出目录默认 `dist/windows-cn/`（本地打包可指定 `-OutDir` 输出到工作区 `01-安装包`），核心产物名称不可改动：
 
-1. `Jcode-<Version>-windows-x86_64.zip`：绿色包，zip 内单一顶层目录同为 `Jcode-<Version>-windows-x86_64`，仅含 5 个文件：`jcode-desktop.exe`、`jcode.exe`、`jcode-harness-api-bridge.exe`、`jcode-desktop.exe.manifest`、`Jcode.png`。
-2. `SHA256SUMS-windows`：一行 `<小写 sha256>  Jcode-<Version>-windows-x86_64.zip`。
-3. `latest.json`：`{"tag_name":"desktop-v<Version>"}`。
-4. `Jcode-<Version>-windows-x86_64-cn-setup.exe`：中文轻量安装向导。
+1. `oiio-<Version>-windows-x86_64.zip`：绿色包，zip 内单一顶层目录同为 `oiio-<Version>-windows-x86_64`，仅含 5 个文件：`OiiO.exe`、`jcode.exe`、`jcode-harness-api-bridge.exe`、`OiiO.exe.manifest`、`OiiO.png`（及内核元信息 `kernel-manifest.json`）。
+2. `oiio-<Version>-windows-x86_64-cn-setup.exe`：OiiO 中文轻量安装向导（额外附带可选 `jcode-weixin-bridge.exe`）。
+3. `jcode-kernel-windows-x86_64-<Version>.zip`：Jcode 独立内核更新包（`jcode.exe`、`jcode-harness-api-bridge.exe`、`kernel-manifest.json`）。
+4. `SHA256SUMS-windows`、`latest.json`、`jcode-latest.json`、`kernel-manifest.json`、`build-provenance.json`：校验与双通道更新元数据。
 
 ## 2. 一次性配置上游远程
 
 两个仓库都需要配置 `upstream` 远程，否则同步脚本会直接报错退出：
 
 ```powershell
-git -C jcode-desktop remote add upstream https://github.com/1jehuang/jcode-desktop.git
+git -C oiio remote add upstream https://github.com/1jehuang/jcode-desktop.git
 git -C jcode remote add upstream https://github.com/1jehuang/jcode.git
 ```
 
@@ -58,7 +58,7 @@ pwsh scripts/cn-sync-upstream.ps1 -Apply
 
 执行细节：
 
-- `jcode-desktop`：快进本地 `main` 到 `upstream/main`，当前检出分支不是 `cn-main` 时先切到 `cn-main`，再 `git merge --no-edit upstream/main`。
+- `oiio`（桌面仓）：快进本地 `main` 到 `upstream/main`，当前检出分支不是 `cn-main` 时先切到 `cn-main`，再 `git merge --no-edit upstream/main`。
 - `jcode`：快进本地 `master` 到 `upstream/master`；若存在本地 `cn-main` 分支则同步切到 `cn-main` 并执行 `git merge --no-edit upstream/master`（保留默认禁遥测补丁）。
 - 发生冲突时脚本打印冲突文件清单并退出码 1，按提示手工解决：
   1. 搜索 `<<<<<<<` / `=======` / `>>>>>>>`。
@@ -102,8 +102,8 @@ python scripts/cn-check-i18n.py --help
 # 标准构建：编译桌面端与引擎三件套，产出全部四个产物到 dist/windows-cn
 pwsh scripts/package-windows-cn.ps1
 
-# 复用官方绿色包中的 jcode.exe 与 jcode-harness-api-bridge.exe，只编译桌面端
-pwsh scripts/package-windows-cn.ps1 -ReuseEngineZip ..\Jcode-0.8.1-windows-x86_64.zip
+# 复用已有绿色包或引擎包中的 jcode.exe 与 jcode-harness-api-bridge.exe，只编译桌面端
+pwsh scripts/package-windows-cn.ps1 -ReuseEngineZip ..\oiio-0.8.3-cn.29-windows-x86_64.zip -AllowReuseEngineZip:$true
 
 # 仅重打安装包（不编译、跳过已有的桌面端产物检查会失败，需保留 target 产物）
 pwsh scripts/package-windows-cn.ps1 -SkipDesktopBuild
@@ -118,14 +118,14 @@ pwsh scripts/package-windows-cn.ps1 -SkipInstaller
 
 - staging 目录严格校验恰好 5 个文件，多一个或少一个都会失败。
 - 绿色包生成后调用 `python scripts/verify-release-package.py --target x86_64-pc-windows-msvc <zip>` 校验 PE 架构与文件完整性。
-- 安装包由 `ISCC.exe` 传入 `/DAppVersion`、`/DNumericVersion`、`/DSourceDir`、`/DOutputDir`、`/DOutputBaseFilename` 编译；安装向导默认安装到 `{localappdata}\Programs\Jcode`，`PrivilegesRequired=lowest`，目录用户可写，支持原地热更新。
+- 安装包由 `ISCC.exe` 传入 `/DAppVersion`、`/DNumericVersion`、`/DSourceDir`、`/DOutputDir`、`/DOutputBaseFilename` 编译；安装向导默认安装到 `{localappdata}\Programs\oiio`，`PrivilegesRequired=lowest`，目录用户可写，支持原地热更新。
 - `jcode-weixin-bridge.exe` 存在时脚本额外传入 `/DWeixinBridgeExe=<路径>`，安装向导将其装到 `{app}\jcode-weixin-bridge.exe`；`-SkipDesktopBuild` 下缺少该文件会告警并继续，`.iss` 也支持无该定义独立编译。
 
 ### 可选微信桥（`jcode-weixin-bridge.exe`）
 
 - 源码位于 `crates/jcode-weixin-bridge`，是独立的可选 Rust iLink 桥接程序，构建产物为 `jcode-weixin-bridge.exe`。
-- 仅随 Windows 中文安装包分发（`CloseApplicationsFilter=*.exe` 覆盖其升级/卸载关闭），**不进入 5 文件绿色 zip**，以保证上游 `verify-release-package.py` 与 `jcode-desktop-updater` 兼容。
-- 运行状态隔离在 `%USERPROFILE%\.jcode\weixin-bridge\`，与 Pi / Hermes 桥互不共享。
+- 仅随 Windows 中文安装包分发（`CloseApplicationsFilter=*.exe` 覆盖其升级/卸载关闭），**不进入绿色 zip**，以保证 `verify-release-package.py` 与 `jcode-desktop-updater` 兼容。
+- 运行状态隔离在 `%USERPROFILE%\.oiio\weixin-bridge\`，与 Pi / Hermes 桥互不共享。
 - 默认采用单所有者白名单（single-owner allowlist），在设置中启用前零运行时开销。
 
 ## 6. GitHub Actions 自动发版与同事自动更新原理
@@ -133,9 +133,9 @@ pwsh scripts/package-windows-cn.ps1 -SkipInstaller
 ### 自动发版（`.github/workflows/cn-windows-release.yml`）
 
 - 触发：推送 `desktop-v*` 标签，或在 Actions 页面手动 `workflow_dispatch`（可填 `version` 与 `jcode_ref`）。
-- 运行器：`windows-latest`，检出 `esseener/jcode-desktop` 与兄弟仓 `esseener/jcode`（默认 `cn-main` 含默认禁遥测补丁；ref 不存在时依次回退 `esseener/jcode@master`、上游 `1jehuang/jcode` 对应 ref 与 `master`）。
+- 运行器：`windows-latest`，检出 `esseener/oiio` 与兄弟仓 `esseener/jcode`（按工作流内锁定提交构建）。
 - 构建环境：`CARGO_BUILD_RUSTC_WRAPPER=""`、`Swatinem/rust-cache` 缓存两个仓库 target、复用或经 Chocolatey 安装 Inno Setup 6。
-- 步骤：运行 `python scripts/cn-check-i18n.py` 自检 → 运行 `scripts/package-windows-cn.ps1` 产出四个产物 → 创建或更新 `desktop-v<Version>` Release 并上传全部四个产物 → 创建或更新 `desktop-latest` Release 仅上传/覆盖 `latest.json`。
+- 步骤：运行 `python scripts/cn-check-i18n.py` 自检 → 运行 `scripts/package-windows-cn.ps1` 产出完整产物 → 创建或更新 `desktop-v<Version>` Release 并上传全部产物 → 创建或更新 `desktop-latest` Release 上传/覆盖 `latest.json` 与 `jcode-latest.json`。
 
 发版操作：
 
@@ -153,16 +153,16 @@ git push origin desktop-v0.8.2
 
 内置更新器（`crates/jcode-desktop-updater/src/release.rs`）的默认发布根地址为：
 
-`https://github.com/esseener/jcode-desktop/releases/download`
+`https://github.com/esseener/oiio/releases/download`
 
 更新流程：
 
 1. 请求 `<根地址>/desktop-latest/latest.json`，解析 `tag_name`，必须是规范格式 `desktop-v<semver>`。
 2. 用 semver 比较本地版本与最新版本，仅当最新版本更高时继续。
-3. 请求 `<根地址>/desktop-v<Version>/SHA256SUMS-windows` 与 `Jcode-<Version>-windows-x86_64.zip`。
-4. 校验 SHA-256 后解压到临时目录，启动新 `jcode-desktop.exe` 确认版本号，再由该进程替换安装目录中的旧文件（用户目录可写，无需管理员权限）。
+3. 请求 `<根地址>/desktop-v<Version>/SHA256SUMS-windows` 与 `oiio-<Version>-windows-x86_64.zip`。
+4. 校验 SHA-256 后解压到临时目录，启动新 `OiiO.exe` 确认版本号，再由该进程替换安装目录中的旧文件（用户目录可写，无需管理员权限）。
 
-因此 `desktop-v<Version>` 必须同时携带绿色 zip 与 `SHA256SUMS-windows`，而 `desktop-latest` 只更新 `latest.json` 即可让全部同事端发现新版本。
+因此 `desktop-v<Version>` 必须同时携带绿色 zip、内核 zip 与 `SHA256SUMS-windows`，而 `desktop-latest` 更新 `latest.json` 与 `jcode-latest.json` 即可让全部同事端发现新版本。
 
 ## 7. 上游版本追踪（`.github/workflows/cn-upstream-watch.yml`）
 
@@ -178,7 +178,7 @@ git push origin desktop-v0.8.2
 2. 配置文件 `language` 字段。
 3. 发行版默认中文。
 
-配置文件路径：`%JCODE_HOME%\config.toml`，未设置 `JCODE_HOME` 时为 `~/.jcode/config.toml`。在其中写入：
+配置文件路径：`%OIIO_HOME%\config.toml`（或 `%JCODE_HOME%\config.toml`），未设置环境变量时默认为 `~/.oiio/config.toml`。在其中写入：
 
 ```toml
 [desktop.appearance]
@@ -197,7 +197,7 @@ language = "en"
 ```powershell
 $env:JCODE_DESKTOP_LANG = "en"     # 切英文
 $env:JCODE_DESKTOP_LANG = "zh-CN"  # 切中文
-jcode-desktop.exe
+OiiO.exe
 ```
 
 可识别取值（忽略大小写与首尾空白）：中文 `zh`、`zh-cn`、`zh_cn`、`zh-hans`、`cn`、`chinese`；英文 `en`、`en-us`、`en_us`、`english`。英文模式下 `tr()` 原样返回英文 key。
@@ -208,21 +208,23 @@ jcode-desktop.exe
 
 ```text
 <根地址>/desktop-latest/latest.json
-<根地址>/desktop-v<Version>/Jcode-<Version>-windows-x86_64.zip
+<根地址>/desktop-latest/jcode-latest.json
+<根地址>/desktop-v<Version>/oiio-<Version>-windows-x86_64.zip
+<根地址>/desktop-v<Version>/jcode-kernel-windows-x86_64-<Version>.zip
 <根地址>/desktop-v<Version>/SHA256SUMS-windows
 ```
 
 示例：
 
 ```powershell
-$env:JCODE_DESKTOP_RELEASES_URL = "https://releases.example.com/jcode"
-jcode-desktop.exe
+$env:JCODE_DESKTOP_RELEASES_URL = "https://releases.example.com/oiio"
+OiiO.exe
 ```
 
 安全约束（由 `release.rs` 强制）：
 
 - 仅接受 `https://` 地址；`http://` 仅允许 `localhost` 或 `127.0.0.1`（用于本地测试）。
-- 末尾多余 `/` 会被自动去除；包含空白、缺少主机、非 http/https 协议或为空的值一律回退到默认公开渠道 `https://github.com/esseener/jcode-desktop/releases/download`。
+- 末尾多余 `/` 会被自动去除；包含空白、缺少主机、非 http/https 协议或为空的值一律回退到默认公开渠道 `https://github.com/esseener/oiio/releases/download`。
 
 ## 10. 发版前检查清单
 

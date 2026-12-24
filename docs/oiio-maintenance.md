@@ -4,8 +4,8 @@ OiiO 桌面壳由 **Jcode** 内核驱动（极简、轻量、高效），基于�
 
 ## 仓库职责
 
-- `../jcode`：内核（CLI、server、共享 crates）。`origin` 为个人 fork，`upstream` 为 `1jehuang/jcode`。
-- `jcode-desktop`（本仓库）：oiio 桌面端。通过 `../../../jcode/crates/*` path 依赖内核 crates，运行期启动 `jcode.exe` 与 `jcode-harness-api-bridge.exe`。
+- `../jcode`：内核（CLI、server、共享 crates）。`origin` 为 `esseener/jcode`，`upstream` 为 `1jehuang/jcode`。
+- `oiio`（本仓库，原本地目录名 `jcode-desktop`，GitHub `esseener/oiio`）：OiiO 桌面端。通过 `../../../jcode/crates/*` path 依赖内核 crates，运行期启动 `jcode.exe` 与 `jcode-harness-api-bridge.exe`。
 
 ## 内核更新流程
 
@@ -14,8 +14,8 @@ OiiO 桌面壳由 **Jcode** 内核驱动（极简、轻量、高效），基于�
    git -C "..\jcode" fetch upstream
    git -C "..\jcode" merge upstream/master
    ```
-2. 若桌面编译报错，按上游新 API 调整 `jcode-desktop` 中的调用点（破坏性变更只在此处适配，不改内核公开行为）。
-3. 在 `jcode-desktop` 编译验证与测试：
+2. 若桌面编译报错，按上游新 API 调整 `oiio` 桌面仓中的调用点（破坏性变更只在此处适配，不改内核公开行为）。
+3. 在 `oiio` 桌面仓编译验证与测试：
    ```powershell
    cargo check --config "build.rustc-wrapper=''" --manifest-path Cargo.toml -p jcode-desktop-ui
    ```
