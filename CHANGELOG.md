@@ -1,5 +1,22 @@
 ## What's new
 
+### Unreleased
+
+- Click a node or line in a Mermaid flowchart to highlight connections, copy a label, or zoom in without leaving the conversation. Labels wrap to fit narrow panels.
+
+### Jcode Desktop 0.9.0
+
+#### Fixes
+
+- Waiting for a background task or worker no longer adds red “Auto-poke skipped” errors to your chat. Run `/poke` to see a brief status. Sign-in requests and other blockers still appear.
+
+#### Highlights
+
+- Run `/desktop` in a connected Jcode terminal to open the same live conversation in Desktop, even before it’s saved. Prompts, replies, and follow-up instructions appear in both windows.
+- If Desktop loses its connection to the terminal’s server, it waits to reconnect instead of opening a copy of the chat. Unsent prompts stay in the window.
+
+## Previous releases
+
 ### Jcode Desktop 0.8.2
 
 #### Fixes
@@ -13,8 +30,6 @@
 #### Improvements
 
 - The pinned task list shows your goal and progress in a compact view. You can select and copy the goal text.
-
-## Previous releases
 
 ### Jcode Desktop 0.8.1
 
