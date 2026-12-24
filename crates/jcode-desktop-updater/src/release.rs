@@ -21,9 +21,13 @@ pub const OIIO_RELEASES_MIRRORS_ENV: &str = "OIIO_RELEASES_MIRRORS";
 /// Legacy name kept for backwards compatibility.
 pub const RELEASES_MIRRORS_ENV: &str = "JCODE_DESKTOP_RELEASES_MIRRORS";
 
-/// Metadata check budget: fail unreachable channels promptly.
-pub const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-pub const METADATA_TIMEOUT: Duration = Duration::from_secs(12);
+/// Metadata check budget:放宽连接/总超时，给慢速网络与镜像留足余量。
+pub const METADATA_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(25);
+/// 每个候选 URL 的元数据请求最大尝试次数（指数退避，仅可重试错误重试）。
+pub const METADATA_MAX_ATTEMPTS: u32 = 3;
+/// 元数据重试基础退避，实际退避为 base * 2^attempt。
+pub const METADATA_RETRY_BASE_DELAY: Duration = Duration::from_millis(400);
 /// Asset download budget.
 pub const DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
@@ -144,9 +148,41 @@ pub fn parse_version(text: &str) -> Result<Version> {
     Ok(version)
 }
 
+/// `-cn.<num>` 中文通道编号，如 `0.8.3-cn.28` 返回 `Some(28)`；其它预发布返回 `None`。
+pub fn cn_channel_number(version: &Version) -> Option<u64> {
+    let head = version.pre.as_str().split('.').collect::<Vec<_>>();
+    if head.len() == 2 && head[0].eq_ignore_ascii_case("cn") {
+        head[1].parse::<u64>().ok()
+    } else {
+        None
+    }
+}
+
 /// Whether `latest` should replace `running`. Build metadata never counts.
+///
+/// `-cn.<num>` 中文通道门禁：当前为 `-cn.<num>` 时仅接受同通道 `-cn.<num>`
+/// 版本（再由 SemVer 数值比较决定先后），同 base 稳定版 `0.8.3` 不得误判为
+/// 覆盖 `0.8.3-cn.28`。
 pub fn is_newer(latest: &Version, running: &Version) -> bool {
+    if cn_channel_number(running).is_some() && cn_channel_number(latest).is_none() {
+        return false;
+    }
     latest.cmp_precedence(running).is_gt()
+}
+
+/// 指数退避：attempt 0 -> base，1 -> 2*base，2 -> 4*base（封顶 8s）。
+pub fn metadata_retry_delay(attempt: u32) -> Duration {
+    let factor = 1u64.checked_shl(attempt.min(5)).unwrap_or(32);
+    (METADATA_RETRY_BASE_DELAY * factor as u32).min(Duration::from_secs(8))
+}
+
+/// 仅 5xx（及网络/超时/连接类错误）可重试；403/429 限流与其它 4xx 不盲刷。
+pub fn is_retryable_http_status(status: u16) -> bool {
+    (500..=599).contains(&status)
+}
+
+pub fn is_rate_limited_http_status(status: u16) -> bool {
+    matches!(status, 403 | 429)
 }
 
 fn parse_metadata(bytes: &[u8]) -> Result<Version> {
@@ -212,28 +248,101 @@ pub fn latest() -> Result<Version> {
     }
 }
 
+struct FetchAttemptError {
+    error: anyhow::Error,
+    retryable: bool,
+}
+
 fn fetch(client: &reqwest::blocking::Client, url: &str) -> Result<Version> {
-    let response = client
-        .get(url)
-        .send()
-        .context("Checking latest desktop release")?
-        .error_for_status()
-        .context("Latest desktop release request failed")?;
+    fetch_with_retry(client, url, &mut |delay| std::thread::sleep(delay))
+}
+
+fn fetch_with_retry(
+    client: &reqwest::blocking::Client,
+    url: &str,
+    sleep: &mut dyn FnMut(Duration),
+) -> Result<Version> {
+    let mut last: Option<anyhow::Error> = None;
+    for attempt in 0..METADATA_MAX_ATTEMPTS {
+        match fetch_attempt(client, url) {
+            Ok(version) => return Ok(version),
+            Err(FetchAttemptError {
+                error,
+                retryable,
+            }) => {
+                let exhausted = attempt + 1 >= METADATA_MAX_ATTEMPTS;
+                last = Some(error);
+                if !retryable || exhausted {
+                    break;
+                }
+                sleep(metadata_retry_delay(attempt));
+            }
+        }
+    }
+    match last {
+        Some(error) => Err(error),
+        None => bail!("No release candidate URLs configured"),
+    }
+}
+
+fn fetch_attempt(
+    client: &reqwest::blocking::Client,
+    url: &str,
+) -> std::result::Result<Version, FetchAttemptError> {
+    let fail = |error: anyhow::Error, retryable: bool| FetchAttemptError { error, retryable };
+    let response = match client.get(url).send() {
+        Ok(response) => response,
+        Err(error) => {
+            // 连接/超时/网络类错误可重试；请求本身非法（如 URL 错误）不重试。
+            let retryable = error.is_timeout() || error.is_connect() || error.is_request();
+            return Err(fail(
+                anyhow::Error::from(error).context("Checking latest desktop release"),
+                retryable,
+            ));
+        }
+    };
+    let status = response.status().as_u16();
+    if is_rate_limited_http_status(status) {
+        return Err(fail(
+            anyhow::anyhow!(
+                "Latest desktop release request was rate limited (HTTP {status}); server限流，请稍后重试，不会盲目重试"
+            ),
+            false,
+        ));
+    }
+    if is_retryable_http_status(status) {
+        return Err(fail(
+            anyhow::anyhow!("Latest desktop release request failed: HTTP {status}"),
+            true,
+        ));
+    }
+    if !response.status().is_success() {
+        return Err(fail(
+            anyhow::anyhow!("Latest desktop release request failed: HTTP {status}"),
+            false,
+        ));
+    }
     const LIMIT: u64 = 1024 * 1024;
-    ensure!(
-        response.content_length().is_none_or(|size| size <= LIMIT),
-        "Release metadata exceeds safety size limit"
-    );
+    if response.content_length().is_some_and(|size| size > LIMIT) {
+        return Err(fail(
+            anyhow::anyhow!("Release metadata exceeds safety size limit"),
+            false,
+        ));
+    }
     let mut bytes = Vec::new();
-    response
-        .take(LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .context("Reading latest desktop release")?;
-    ensure!(
-        bytes.len() as u64 <= LIMIT,
-        "Release metadata exceeds safety size limit"
-    );
-    parse_metadata(&bytes)
+    if let Err(error) = response.take(LIMIT + 1).read_to_end(&mut bytes) {
+        return Err(fail(
+            anyhow::Error::from(error).context("Reading latest desktop release"),
+            true,
+        ));
+    }
+    if bytes.len() as u64 > LIMIT {
+        return Err(fail(
+            anyhow::anyhow!("Release metadata exceeds safety size limit"),
+            false,
+        ));
+    }
+    parse_metadata(&bytes).map_err(|error| fail(error, false))
 }
 
 /// The published package for one operating system and architecture.
@@ -435,6 +544,14 @@ mod tests {
         // Prefixed spellings parse to the same version.
         assert_eq!(v("desktop-v0.8.3-cn.25"), v("0.8.3-cn.25"));
         assert_eq!(v("v0.8.3-cn.25"), v("0.8.3-cn.25"));
+        assert!(is_newer(&v("0.8.3-cn.28"), &v("0.8.3-cn.27")));
+        assert!(is_newer(&v("0.8.3-cn.10"), &v("0.8.3-cn.9")));
+        // -cn 通道门禁：同 base 稳定版不得覆盖 cn 当前版本。
+        assert!(!is_newer(&v("0.8.3"), &v("0.8.3-cn.28")));
+        assert!(!is_newer(&v("0.8.3"), &v("0.8.3-cn.9")));
+        assert_eq!(cn_channel_number(&v("0.8.3-cn.28")), Some(28));
+        assert_eq!(cn_channel_number(&v("0.8.3")), None);
+        assert_eq!(cn_channel_number(&v("0.8.3-beta.1")), None);
         // Canonical CN tags round-trip through metadata parsing.
         assert_eq!(
             parse_metadata(br#"{"tag_name":"desktop-v0.8.3-cn.25"}"#).unwrap(),
@@ -513,9 +630,10 @@ mod tests {
             resolve_releases_base_url_pair(Some(""), None),
             PUBLIC_RELEASES
         );
-        // Tuned timeouts fail unreachable channels promptly.
-        assert_eq!(METADATA_CONNECT_TIMEOUT, Duration::from_secs(8));
-        assert_eq!(METADATA_TIMEOUT, Duration::from_secs(12));
+        // Tuned timeouts: 放宽后的连接/总超时。
+        assert_eq!(METADATA_CONNECT_TIMEOUT, Duration::from_secs(12));
+        assert_eq!(METADATA_TIMEOUT, Duration::from_secs(25));
+        assert_eq!(METADATA_MAX_ATTEMPTS, 3);
         assert_eq!(DOWNLOAD_CONNECT_TIMEOUT, Duration::from_secs(10));
         assert_eq!(DOWNLOAD_TIMEOUT, Duration::from_secs(600));
     }
@@ -577,6 +695,99 @@ mod tests {
             candidate_releases_base_urls_from(Some("http://127.0.0.1:8787/r"), primary.clone()),
             vec![primary.clone(), "http://127.0.0.1:8787/r".to_string()]
         );
+    }
+
+    #[test]
+    fn retry_classification_and_backoff_are_bounded() {
+        for status in [500u16, 502, 503, 599] {
+            assert!(is_retryable_http_status(status), "{status}");
+        }
+        for status in [200u16, 400, 403, 404, 429] {
+            assert!(!is_retryable_http_status(status), "{status}");
+        }
+        assert!(is_rate_limited_http_status(403));
+        assert!(is_rate_limited_http_status(429));
+        assert!(!is_rate_limited_http_status(503));
+        assert_eq!(metadata_retry_delay(0), Duration::from_millis(400));
+        assert_eq!(metadata_retry_delay(1), Duration::from_millis(800));
+        assert_eq!(metadata_retry_delay(2), Duration::from_millis(1600));
+        assert!(metadata_retry_delay(9) <= Duration::from_secs(8));
+    }
+
+    fn serve_sequence(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::thread::JoinHandle<()>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/latest.json", listener.local_addr().unwrap());
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        let worker = std::thread::spawn(move || {
+            let started = std::time::Instant::now();
+            let mut last_served: Option<std::time::Instant> = None;
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                        let mut request = [0u8; 4096];
+                        let _ = stream.read(&mut request);
+                        let index = seen.fetch_add(1, Ordering::SeqCst);
+                        let (status, body) = responses[index.min(responses.len() - 1)];
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        last_served = Some(std::time::Instant::now());
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if started.elapsed() > Duration::from_secs(5) {
+                            break;
+                        }
+                        if last_served.is_some_and(|at| at.elapsed() > Duration::from_millis(350)) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (url, count, worker)
+    }
+
+    #[test]
+    fn metadata_retry_recovers_from_5xx_and_never_retries_rate_limits() {
+        use std::sync::atomic::Ordering;
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(2))
+            .build()
+            .unwrap();
+        // 503 后恢复 200：共 2 次请求。
+        let (url, count, worker) = serve_sequence(vec![
+            ("503 Unavailable", "busy"),
+            ("200 OK", r#"{"tag_name":"desktop-v0.8.3-cn.28"}"#),
+        ]);
+        let version = fetch_with_retry(&client, &url, &mut |_| {}).unwrap();
+        assert_eq!(version, Version::parse("0.8.3-cn.28").unwrap());
+        worker.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 2);
+        // 429：只请求 1 次且错误明确提到限流。
+        let (url, count, worker) =
+            serve_sequence(vec![("429 Too Many Requests", "slow down")]);
+        let error = fetch_with_retry(&client, &url, &mut |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("429"), "{error:#}");
+        assert!(format!("{error:#}").contains("rate limited"), "{error:#}");
+        worker.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        // 403 同样不盲刷。
+        let (url, count, worker) = serve_sequence(vec![("403 Forbidden", "no")]);
+        let error = fetch_with_retry(&client, &url, &mut |_| {}).unwrap_err();
+        assert!(format!("{error:#}").contains("403"), "{error:#}");
+        worker.join().unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 1);
     }
 
     #[test]

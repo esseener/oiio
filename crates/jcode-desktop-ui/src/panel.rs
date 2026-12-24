@@ -5781,7 +5781,7 @@ impl Render for Panel {
         if self.input.entity_id() != self.input_handles_owner {
             self.refresh_input_handles(cx);
         }
-        crate::taskbar::set_panel_busy(window, cx.entity_id(), self.is_busy());
+        crate::taskbar::set_panel_busy(window, cx.entity_id(), self.is_taskbar_busy());
         self.sync_text_scale_generation();
         if std::mem::take(&mut self.focus_pending) {
             self.focus_input(window, cx);

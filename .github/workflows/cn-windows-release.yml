@@ -6,8 +6,11 @@ name: CN Windows Release
 #   - jcode 引擎只从 esseener/jcode 的锁定 ref 检出，检出失败即失败，绝不回退到其他仓库或分支；
 #   - 发版前必须通过 i18n 词典检查与发布包校验器单测两道门禁；
 #   - 发布说明与 build-provenance.json 会记录 oiio 与 jcode 两个仓库的提交 SHA。
-# 产物：绿色 zip、SHA256SUMS-windows、latest.json、build-provenance.json、中文安装向导 -cn-setup.exe。
-# 发布后同步更新 desktop-latest Release 的 latest.json，供内置 jcode-desktop-updater 原地更新。
+# 产物：绿色 zip、SHA256SUMS-windows、latest.json、build-provenance.json、中文安装向导 -cn-setup.exe、
+#       Jcode 内核独立通道 zip（jcode-kernel-windows-x86_64-<version>.zip）、jcode-latest.json、kernel-manifest.json。
+# 发布流程：先建草稿 Release 并上传全部资产，全部成功后才正式发布（--draft=false）；
+# 发布后同步更新 desktop-latest Release 的 latest.json 与 jcode-latest.json，供内置更新器拉取，
+# 并回读远端两份元数据校验 tag_name 必须等于本次 desktop-v<version>。
 
 on:
   push:
@@ -212,8 +215,11 @@ jobs:
           path: |
             dist/windows-cn/oiio-${{ steps.version.outputs.version }}-windows-x86_64.zip
             dist/windows-cn/oiio-${{ steps.version.outputs.version }}-windows-x86_64-cn-setup.exe
+            dist/windows-cn/jcode-kernel-windows-x86_64-${{ steps.version.outputs.version }}.zip
             dist/windows-cn/SHA256SUMS-windows
             dist/windows-cn/latest.json
+            dist/windows-cn/jcode-latest.json
+            dist/windows-cn/kernel-manifest.json
             dist/windows-cn/build-provenance.json
           if-no-files-found: error
 
@@ -232,24 +238,28 @@ jobs:
           $assets = @(
             "dist/windows-cn/oiio-$env:VERSION-windows-x86_64.zip",
             "dist/windows-cn/oiio-$env:VERSION-windows-x86_64-cn-setup.exe",
+            "dist/windows-cn/jcode-kernel-windows-x86_64-$env:VERSION.zip",
             "dist/windows-cn/SHA256SUMS-windows",
             "dist/windows-cn/latest.json",
+            "dist/windows-cn/jcode-latest.json",
+            "dist/windows-cn/kernel-manifest.json",
             "dist/windows-cn/build-provenance.json"
           )
           $title = "OiiO 桌面端（中文版）$env:VERSION"
+          # 先建草稿（不带资产），资产全部上传成功后才正式发布：
+          # 任一步失败都停留在草稿，绝不产生半成品公开 Release。
           gh release view $tag --json tagName *> $null
           if ($LASTEXITCODE -ne 0) {
             if ("${{ github.ref }}" -like 'refs/tags/*') {
-              gh release create $tag @assets --title $title --generate-notes --verify-tag
+              gh release create $tag --draft --title $title --generate-notes --verify-tag
             } else {
-              gh release create $tag @assets --title $title --generate-notes --target "$env:GITHUB_SHA"
+              gh release create $tag --draft --title $title --generate-notes --target "$env:GITHUB_SHA"
             }
-            if ($LASTEXITCODE -ne 0) { throw "创建 Release 失败：$tag" }
-          } else {
-            gh release upload $tag @assets --clobber
-            if ($LASTEXITCODE -ne 0) { throw "上传 Release 资产失败：$tag" }
+            if ($LASTEXITCODE -ne 0) { throw "创建草稿 Release 失败：$tag" }
           }
-          Write-Host "已发布 Release：$tag"
+          gh release upload $tag @assets --clobber
+          if ($LASTEXITCODE -ne 0) { throw "上传 Release 资产失败：$tag" }
+          Write-Host "资产已全部上传到草稿 Release：$tag"
           # 把两个仓库的精确 SHA 追加到发布说明（幂等：重复运行时先剥离旧的溯源小节再重写）。
           $existingBody = gh release view $tag --json body --jq .body
           if ($LASTEXITCODE -ne 0) { throw "读取 Release 说明失败：$tag" }
@@ -271,24 +281,49 @@ jobs:
           [System.IO.File]::WriteAllText($notesPath, ($existingBody.TrimEnd() + "`n`n" + $provenanceNotes + "`n"))
           gh release edit $tag --notes-file $notesPath
           if ($LASTEXITCODE -ne 0) { throw "把构建溯源写入 Release 说明失败：$tag" }
+          # 资产与溯源说明都就绪后才正式发布草稿。
+          gh release edit $tag --draft=false
+          if ($LASTEXITCODE -ne 0) { throw "正式发布 Release 失败：$tag" }
+          Write-Host "已发布 Release：$tag"
 
-      - name: Publish desktop-latest metadata (latest.json)
+      - name: Publish desktop-latest metadata (latest.json + jcode-latest.json)
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           $ErrorActionPreference = 'Continue'
           $tag = 'desktop-latest'
-          $meta = 'dist/windows-cn/latest.json'
-          $notes = '内置自动更新器（jcode-desktop-updater）读取的最新版本元数据：desktop-latest/latest.json。'
+          $expectedTag = "desktop-v$env:VERSION"
+          $metaFiles = @('dist/windows-cn/latest.json', 'dist/windows-cn/jcode-latest.json')
+          $notes = '内置自动更新器（jcode-desktop-updater）读取的最新版本元数据：desktop-latest/latest.json（OiiO 通道）与 desktop-latest/jcode-latest.json（Jcode 内核通道）。'
           gh release view $tag --json tagName *> $null
           if ($LASTEXITCODE -ne 0) {
-            gh release create $tag $meta --title 'OiiO 最新版本元数据' --notes $notes --latest=false
+            gh release create $tag @metaFiles --title 'OiiO 最新版本元数据' --notes $notes --latest=false
             if ($LASTEXITCODE -ne 0) { throw '创建 desktop-latest Release 失败' }
           } else {
-            gh release upload $tag $meta --clobber
-            if ($LASTEXITCODE -ne 0) { throw '更新 desktop-latest/latest.json 失败' }
+            gh release upload $tag @metaFiles --clobber
+            if ($LASTEXITCODE -ne 0) { throw '更新 desktop-latest 元数据失败' }
           }
           Write-Host 'desktop-latest/latest.json 内容：'
-          Get-Content $meta
+          Get-Content 'dist/windows-cn/latest.json'
+          Write-Host 'desktop-latest/jcode-latest.json 内容：'
+          Get-Content 'dist/windows-cn/jcode-latest.json'
+          # 回读远端两份元数据并校验 tag_name（CDN 同步可能延迟，重试 5 次）。
+          $verifyDir = Join-Path $env:RUNNER_TEMP 'desktop-latest-verify'
+          $verified = $false
+          foreach ($attempt in 1..5) {
+            if (Test-Path -LiteralPath $verifyDir) { Remove-Item -LiteralPath $verifyDir -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $verifyDir | Out-Null
+            gh release download $tag --pattern 'latest.json' --pattern 'jcode-latest.json' --dir $verifyDir --clobber
+            if ($LASTEXITCODE -eq 0) {
+              $remoteLatest = Get-Content (Join-Path $verifyDir 'latest.json') -Raw | ConvertFrom-Json
+              $remoteJcode = Get-Content (Join-Path $verifyDir 'jcode-latest.json') -Raw | ConvertFrom-Json
+              Write-Host "远端校验：latest.json tag_name=$($remoteLatest.tag_name)；jcode-latest.json tag_name=$($remoteJcode.tag_name)；期望=$expectedTag"
+              if ($remoteLatest.tag_name -eq $expectedTag -and $remoteJcode.tag_name -eq $expectedTag) { $verified = $true; break }
+            }
+            if ($attempt -lt 5) { Write-Host '远端元数据尚未同步，10 秒后重试...'; Start-Sleep -Seconds 10 }
+          }
+          if (-not $verified) { throw "远端 desktop-latest 两份元数据的 tag_name 均应等于 $expectedTag，校验失败" }
+          Write-Host 'desktop-latest 双通道元数据远端校验通过。'

@@ -12,6 +12,10 @@ gpui::actions!(panel_voice, [ToggleVoice]);
 /// focused panel and one of the other open sessions (see docs/jev-actions.md).
 pub(crate) const JEV_ROUTING: bool = false;
 
+// Production ctrl-shift-v / ToggleVoice (ChatPanel) is owned by
+// window_shortcuts (toggle-voice); this helper remains only for tests that
+// bind the voice chord without installing the full workspace keymap.
+#[cfg(test)]
 pub(crate) fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys([gpui::KeyBinding::new(
         "ctrl-shift-v",

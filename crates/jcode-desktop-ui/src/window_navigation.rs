@@ -15,6 +15,12 @@ impl Workspace {
             {
                 return;
             }
+            if workspace
+                .read_with(cx, |ws, _| ws.settings_modal.is_some())
+                .unwrap_or(false)
+            {
+                return;
+            }
             let _ = workspace.update(cx, |this, cx| {
                 if this.single_panel {
                     return;

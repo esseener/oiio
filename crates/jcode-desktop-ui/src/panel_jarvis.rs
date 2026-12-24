@@ -14,13 +14,8 @@ use std::sync::atomic::AtomicBool;
 
 gpui::actions!(panel_jarvis, [ToggleJarvis]);
 
-pub(crate) fn bind_keys(cx: &mut gpui::App) {
-    cx.bind_keys([gpui::KeyBinding::new(
-        "ctrl-shift-j",
-        ToggleJarvis,
-        Some("ChatPanel"),
-    )]);
-}
+// ctrl-shift-j / ToggleJarvis is owned by window_shortcuts (toggle-jarvis,
+// ChatPanel context); no production bind_keys remains here.
 
 /// Spoken replies are a short summary, not a full read-out of code or logs.
 const MAX_SPOKEN_CHARS: usize = 600;

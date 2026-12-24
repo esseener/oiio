@@ -264,6 +264,7 @@ impl Workspace {
     fn render_version_pill(
         &mut self,
         width: f32,
+        id_suffix: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let release = updates::release_status();
@@ -280,7 +281,7 @@ impl Workspace {
             };
             let content = if tone == Tone::Busy {
                 let ticker = self.version_pulse.get(
-                    "check",
+                    &format!("check{id_suffix}"),
                     crate::pulse_text::Kind::PulseText {
                         text: text.into(),
                         period: crate::pulse_text::TOOL_PULSE_PERIOD,
@@ -293,8 +294,8 @@ impl Workspace {
                 div().child(text).into_any_element()
             };
             div()
-                .id("workspace-version-check")
-                .debug_selector(|| "workspace-version-check".into())
+                .id(format!("workspace-version-check{id_suffix}"))
+                .debug_selector(|| format!("workspace-version-check{id_suffix}"))
                 .flex_none()
                 .text_color(color)
                 .font_family(theme.FONT_MONO)
@@ -338,8 +339,8 @@ impl Workspace {
             },
         };
         div()
-            .id("workspace-version")
-            .debug_selector(|| "workspace-version".into())
+            .id(format!("workspace-version{id_suffix}"))
+            .debug_selector(|| format!("workspace-version{id_suffix}"))
             .w(px(width - 4.0))
             .h(crate::ui_scale::px(18.0))
             .rounded_full()
@@ -389,8 +390,8 @@ impl Workspace {
             })
             .child(
                 div()
-                    .id("workspace-build")
-                    .debug_selector(|| "workspace-build".into())
+                    .id(format!("workspace-build{id_suffix}"))
+                    .debug_selector(|| format!("workspace-build{id_suffix}"))
                     .min_w_0()
                     .flex_1()
                     .truncate()
@@ -404,8 +405,8 @@ impl Workspace {
             .when_some(action, |el, action| {
                 el.child(
                     div()
-                        .id("workspace-update-button")
-                        .debug_selector(|| "workspace-update-button".into())
+                        .id(format!("workspace-update-button{id_suffix}"))
+                        .debug_selector(|| format!("workspace-update-button{id_suffix}"))
                         .flex_none()
                         .px_1()
                         .h(crate::ui_scale::px(16.0))
@@ -438,7 +439,20 @@ impl Workspace {
             .h(px(height))
             .flex()
             .items_center()
-            .child(self.render_version_pill(width, cx))
+            .child(self.render_version_pill(width, "", cx))
+            .into_any_element()
+    }
+
+    /// OiiO 更新胶囊的唯一渲染入口：主界面与单面板共用同一实现，
+    /// 保证视觉合规一致（`rounded_full` 全圆角、无状态点、无红色边框）、
+    /// 文案与点击语义一致（点击走 `check_and_apply_update`）。
+    /// 胶囊实例使用独立元素 id 后缀，避免与头部 pill 同帧共存时
+    /// ElementId 冲突导致点击失效。
+    pub(super) fn render_oiio_update_capsule(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        self.render_version_pill(pill_width(), "-capsule", cx)
             .into_any_element()
     }
 
@@ -447,7 +461,7 @@ impl Workspace {
         width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        self.render_version_pill(width, cx)
+        self.render_version_pill(width, "", cx)
             .absolute()
             .right(px(8.0))
             .bottom(px(3.0))

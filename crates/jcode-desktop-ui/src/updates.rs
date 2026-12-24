@@ -53,6 +53,50 @@ fn release_state() -> &'static Mutex<ReleaseStatus> {
     }
 }
 
+/// 只读发布状态的 TTL：终态结果超过此时长后自动过期，下次渲染检查时重查，
+/// 打破“只查一次永不刷新”。Checking/Source 不过期。
+pub const RELEASE_STATUS_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+fn release_checked_at() -> &'static Mutex<Option<std::time::Instant>> {
+    #[cfg(test)]
+    return per_test_thread!(Option<std::time::Instant>, None);
+    #[cfg(not(test))]
+    {
+        static CHECKED_AT: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
+        CHECKED_AT.get_or_init(|| Mutex::new(None))
+    }
+}
+
+fn note_release_checked() {
+    *release_checked_at()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = Some(std::time::Instant::now());
+}
+
+fn clear_release_checked_at() {
+    *release_checked_at()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+}
+
+/// 上次终态检查完成时间（无则为 None）。
+pub fn release_status_checked_at() -> Option<std::time::Instant> {
+    *release_checked_at()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// 当前终态发布状态是否已超过 TTL、应重新检查。
+pub fn release_status_is_stale() -> bool {
+    if !matches!(
+        release_status(),
+        ReleaseStatus::Current { .. } | ReleaseStatus::Newer { .. } | ReleaseStatus::Error { .. }
+    ) {
+        return false;
+    }
+    release_status_checked_at().is_some_and(|at| at.elapsed() >= RELEASE_STATUS_TTL)
+}
+
 pub fn release_status() -> ReleaseStatus {
     release_state()
         .lock()
@@ -64,6 +108,7 @@ fn store_release_status(next: ReleaseStatus) {
     *release_state()
         .lock()
         .unwrap_or_else(|error| error.into_inner()) = next;
+    note_release_checked();
     note_change();
 }
 
@@ -198,8 +243,9 @@ fn source_build() -> bool {
 
 fn compare_release(running: &str, latest: semver::Version) -> anyhow::Result<ReleaseStatus> {
     let running = semver::Version::parse(running)?;
-    // Build metadata does not affect SemVer precedence.
-    Ok(if latest.cmp_precedence(&running).is_gt() {
+    // Build metadata does not affect SemVer precedence. `-cn.<num>` 通道由
+    // updater 的 is_newer 门禁处理：同 base 稳定版不覆盖 cn 当前版本。
+    Ok(if jcode_desktop_updater::is_newer(&latest, &running) {
         ReleaseStatus::Newer {
             version: latest.to_string(),
         }
@@ -231,6 +277,10 @@ fn fixture_release_status(value: &str) -> ReleaseStatus {
 /// This never invokes request_now, Sparkle, an installer, or a source rebuild.
 /// UI rendering observes completion via release_status, with no host ABI changes.
 pub fn ensure_release_check() {
+    // TTL 过期：终态结果超过 30 分钟自动失效并重查，不再只查一次。
+    if release_status_is_stale() {
+        recheck_release();
+    }
     let mut state = release_state()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -242,6 +292,7 @@ pub fn ensure_release_check() {
         // automatic-update acceptance test, which opts in to the live channel.
         if std::env::var_os("JCODE_DESKTOP_LIVE_UPDATE_TEST").is_some() && packaged::supported() {
             *state = ReleaseStatus::Checking;
+            note_release_checked();
             drop(state);
             report_active();
             packaged::schedule();
@@ -251,6 +302,7 @@ pub fn ensure_release_check() {
             &std::env::var("JCODE_DESKTOP_SCREENSHOT_RELEASE_STATUS")
                 .unwrap_or_else(|_| "source".into()),
         );
+        note_release_checked();
         drop(state);
         // Preview the inline result of clicking the version pill.
         if std::env::var_os("JCODE_DESKTOP_SCREENSHOT_UPDATE_CLICKED").is_some() {
@@ -262,16 +314,19 @@ pub fn ensure_release_check() {
         *state = ReleaseStatus::Current {
             latest: env!("JCODE_DESKTOP_VERSION").to_string(),
         };
+        note_release_checked();
         return;
     }
     // Render tests run from Cargo test executables, not a packaged release.
     // Never let a unit test start external network work.
     if cfg!(test) || source_build() {
         *state = ReleaseStatus::Source;
+        note_release_checked();
         return;
     }
     *state = ReleaseStatus::Checking;
     drop(state);
+    note_release_checked();
     note_change();
     report_active();
     // Packaged builds without Sparkle download updates on their own, the same
@@ -296,6 +351,7 @@ pub fn check_release_now() {
         if cfg!(test) {
             // Never touch the network from tests.
             *state = ReleaseStatus::Checking;
+            note_release_checked();
             drop(state);
             note_change();
             return;
@@ -306,6 +362,7 @@ pub fn check_release_now() {
                 &std::env::var("JCODE_DESKTOP_SCREENSHOT_RELEASE_STATUS")
                     .unwrap_or_else(|_| "current".into()),
             );
+            note_release_checked();
             drop(state);
             note_change();
             return;
@@ -314,6 +371,7 @@ pub fn check_release_now() {
             *state = ReleaseStatus::Current {
                 latest: env!("JCODE_DESKTOP_VERSION").to_string(),
             };
+            note_release_checked();
             drop(state);
             note_change();
             return;
@@ -376,6 +434,7 @@ pub fn recheck_release() {
         .unwrap_or_else(|error| error.into_inner());
     if *state != ReleaseStatus::Checking {
         *state = ReleaseStatus::Unknown;
+        clear_release_checked_at();
     }
 }
 
@@ -553,7 +612,14 @@ pub fn request_now() -> UpdateRequest {
     let previous = {
         let mut state = state().lock().unwrap_or_else(|error| error.into_inner());
         match &*state {
-            UpdateState::Checking => return UpdateRequest::AlreadyChecking,
+            UpdateState::Checking => {
+                // 后台/手动检查进行中又收到点击：标记 pending，不丢弃用户点击。
+                #[cfg(not(test))]
+                if packaged::supported() {
+                    packaged::note_pending_manual_request();
+                }
+                return UpdateRequest::AlreadyChecking;
+            }
             UpdateState::Available { .. } => return UpdateRequest::Downloading,
             UpdateState::ReadyToRestart { .. } => {
                 drop(state);
@@ -589,6 +655,273 @@ pub fn request_now() -> UpdateRequest {
 /// Returns whether an installer was actually available to call.
 pub fn install_now() -> bool {
     call_action(&INSTALL_NOW) || (!cfg!(test) && packaged::install_now())
+}
+
+// ---------------------------------------------------------------------------
+// Jcode 内核独立更新（第二通道；绝不调用上游 `jcode update`）
+// ---------------------------------------------------------------------------
+
+/// 内核更新状态（与 OiiO 桌面更新 `UpdateState` 独立）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum KernelUpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    Applied,
+    ReadyToRestart,
+    Failed(String),
+}
+
+/// 内核本地/远端版本快照，供设置页渲染第二组版本与按钮。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct KernelUpdateSnapshot {
+    pub local_version: String,
+    pub local_commit: String,
+    pub remote_version: String,
+    pub remote_commit: String,
+    pub remote_tag_name: String,
+    pub status: KernelUpdateStatus,
+}
+
+struct KernelShared {
+    snapshot: KernelUpdateSnapshot,
+    local_detected: bool,
+    detecting_local: bool,
+    checking: bool,
+    downloading: bool,
+}
+
+impl Default for KernelShared {
+    fn default() -> Self {
+        Self {
+            snapshot: KernelUpdateSnapshot::default(),
+            local_detected: false,
+            detecting_local: false,
+            checking: false,
+            downloading: false,
+        }
+    }
+}
+
+fn kernel_shared() -> &'static Mutex<KernelShared> {
+    #[cfg(test)]
+    return per_test_thread!(KernelShared, KernelShared::default());
+    #[cfg(not(test))]
+    {
+        static SHARED: OnceLock<Mutex<KernelShared>> = OnceLock::new();
+        SHARED.get_or_init(|| Mutex::new(KernelShared::default()))
+    }
+}
+
+fn with_kernel_shared<T>(f: impl FnOnce(&mut KernelShared) -> T) -> T {
+    let mut shared = kernel_shared()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    f(&mut shared)
+}
+
+/// 当前内核更新快照（本地版本/commit、远端版本/commit/tag 与状态）。
+pub fn kernel_update_snapshot() -> KernelUpdateSnapshot {
+    with_kernel_shared(|shared| shared.snapshot.clone())
+}
+
+/// 内核探测/检查/下载是否正在进行（UI 可据此禁用按钮）。
+pub fn kernel_update_busy() -> bool {
+    with_kernel_shared(|s| s.detecting_local || s.checking || s.downloading)
+}
+
+fn set_kernel_local(local: &jcode_desktop_updater::LocalKernelVersion) {
+    with_kernel_shared(|shared| {
+        shared.local_detected = true;
+        if !local.version.is_empty() {
+            shared.snapshot.local_version = local.version.clone();
+        }
+        if !local.commit.is_empty() {
+            shared.snapshot.local_commit = local.commit.clone();
+        }
+    });
+}
+
+fn set_kernel_remote(remote: &jcode_desktop_updater::KernelReleaseInfo) {
+    with_kernel_shared(|shared| {
+        shared.snapshot.remote_version = remote.version.clone();
+        shared.snapshot.remote_commit = remote.commit.clone();
+        shared.snapshot.remote_tag_name = remote.tag_name.clone();
+    });
+}
+
+fn finish_kernel(status: KernelUpdateStatus) {
+    with_kernel_shared(|shared| {
+        shared.detecting_local = false;
+        shared.checking = false;
+        shared.downloading = false;
+        shared.snapshot.status = status;
+    });
+}
+
+/// 内核失败的温和短句原因（限流/网络/不可写/校验等分类）。
+pub fn gentle_kernel_failure_message(detail: &str) -> String {
+    packaged::gentle_failure_reason(detail)
+}
+
+fn spawn_kernel_worker(name: &str, work: impl FnOnce() + Send + 'static) {
+    if let Err(error) = std::thread::Builder::new().name(name.into()).spawn(work) {
+        finish_kernel(KernelUpdateStatus::Failed(format!(
+            "无法启动内核更新程序：{error}"
+        )));
+    }
+}
+
+/// 首次需要时在后台探测本地内核版本（清单优先，其次 `jcode --version`）。
+/// `notify` 在调用线程同步回调一次以便调用方（UI）安排重绘；后台线程
+/// 完成后仅更新快照，渲染路径读取 `kernel_update_snapshot()`。
+pub fn ensure_local_kernel_detected(notify: &mut dyn FnMut()) {
+    let should_spawn = with_kernel_shared(|shared| {
+        if shared.local_detected || shared.detecting_local {
+            return false;
+        }
+        shared.detecting_local = true;
+        if shared.snapshot.status == KernelUpdateStatus::Idle {
+            shared.snapshot.status = KernelUpdateStatus::Checking;
+        }
+        true
+    });
+    if !should_spawn {
+        return;
+    }
+    notify();
+    spawn_kernel_worker("desktop-kernel-detect", || {
+        if let Some(local) = jcode_desktop_updater::detect_local_kernel_version() {
+            set_kernel_local(&local);
+        }
+        with_kernel_shared(|shared| {
+            shared.detecting_local = false;
+            shared.local_detected = true;
+            if shared.snapshot.status == KernelUpdateStatus::Checking
+                && !shared.checking
+                && !shared.downloading
+            {
+                shared.snapshot.status = KernelUpdateStatus::Idle;
+            }
+        });
+    });
+}
+
+/// 只检查远端内核元数据并填充快照（不下载）：状态 `Checking` ->
+/// `Available` / `UpToDate` / `Failed(原因)`。
+pub fn check_kernel_update_now(notify: &mut dyn FnMut()) {
+    let should_spawn = with_kernel_shared(|shared| {
+        if shared.checking || shared.downloading {
+            return false;
+        }
+        shared.checking = true;
+        shared.snapshot.status = KernelUpdateStatus::Checking;
+        true
+    });
+    if !should_spawn {
+        return;
+    }
+    notify();
+    spawn_kernel_worker("desktop-kernel-check", || {
+        let local = jcode_desktop_updater::detect_local_kernel_version()
+            .unwrap_or_default();
+        set_kernel_local(&local);
+        match jcode_desktop_updater::fetch_latest_kernel() {
+            Ok(remote) => {
+                let available = jcode_desktop_updater::is_kernel_update_available(&local, &remote);
+                set_kernel_remote(&remote);
+                finish_kernel(if available {
+                    KernelUpdateStatus::Available
+                } else {
+                    KernelUpdateStatus::UpToDate
+                });
+            }
+            Err(error) => finish_kernel(KernelUpdateStatus::Failed(
+                gentle_kernel_failure_message(&format!("{error:#}")),
+            )),
+        }
+    });
+}
+
+/// 检查并（有新版时）下载、校验、应用内核更新：状态 `Downloading` ->
+/// `Applied`（原地替换）/ `ReadyToRestart`（被锁暂存，重启后切换）/
+/// `UpToDate` / `Failed(原因)`。
+pub fn check_and_apply_kernel_update(notify: &mut dyn FnMut()) {
+    let should_spawn = with_kernel_shared(|shared| {
+        if shared.checking || shared.downloading || shared.detecting_local {
+            return false;
+        }
+        shared.checking = true;
+        shared.downloading = true;
+        shared.snapshot.status = KernelUpdateStatus::Downloading;
+        true
+    });
+    if !should_spawn {
+        return;
+    }
+    notify();
+    spawn_kernel_worker("desktop-kernel-update", || {
+        let local = jcode_desktop_updater::detect_local_kernel_version()
+            .unwrap_or_default();
+        set_kernel_local(&local);
+        let remote = match jcode_desktop_updater::fetch_latest_kernel() {
+            Ok(remote) => remote,
+            Err(error) => {
+                finish_kernel(KernelUpdateStatus::Failed(
+                    gentle_kernel_failure_message(&format!("{error:#}")),
+                ));
+                return;
+            }
+        };
+        set_kernel_remote(&remote);
+        if !jcode_desktop_updater::is_kernel_update_available(&local, &remote) {
+            finish_kernel(KernelUpdateStatus::UpToDate);
+            return;
+        }
+        match jcode_desktop_updater::download_and_apply_kernel_update() {
+            Ok(jcode_desktop_updater::KernelApplyOutcome::UpToDate) => {
+                finish_kernel(KernelUpdateStatus::UpToDate);
+            }
+            Ok(jcode_desktop_updater::KernelApplyOutcome::Applied {
+                version,
+                commit,
+            }) => {
+                with_kernel_shared(|shared| {
+                    if !version.is_empty() {
+                        shared.snapshot.remote_version = version;
+                    }
+                    if !commit.is_empty() {
+                        shared.snapshot.remote_commit = commit;
+                    }
+                });
+                if let Some(fresh) = jcode_desktop_updater::detect_local_kernel_version() {
+                    set_kernel_local(&fresh);
+                }
+                finish_kernel(KernelUpdateStatus::Applied);
+            }
+            Ok(jcode_desktop_updater::KernelApplyOutcome::StagedForRestart {
+                version,
+                commit,
+                ..
+            }) => {
+                with_kernel_shared(|shared| {
+                    if !version.is_empty() {
+                        shared.snapshot.remote_version = version;
+                    }
+                    if !commit.is_empty() {
+                        shared.snapshot.remote_commit = commit;
+                    }
+                });
+                finish_kernel(KernelUpdateStatus::ReadyToRestart);
+            }
+            Err(error) => finish_kernel(KernelUpdateStatus::Failed(
+                gentle_kernel_failure_message(&format!("{error:#}")),
+            )),
+        }
+    });
 }
 
 #[cfg(test)]
@@ -630,7 +963,7 @@ mod tests {
             ("0.8.3-cn.100", "0.8.3-cn.25", false),
             ("0.8.3-cn.100", "0.8.4-cn.1", true),
             ("0.8.4-cn.1", "0.8.3-cn.100", false),
-            ("0.8.3-cn.24", "0.8.3", true),
+            ("0.8.3-cn.24", "0.8.3", false),
             ("0.8.3", "0.8.3-cn.24", false),
         ] {
             let status = compare_release(running, semver::Version::parse(latest).unwrap()).unwrap();
@@ -910,6 +1243,69 @@ mod tests {
 
         INSTALL_NOW.store(std::ptr::null_mut(), Ordering::Release);
         CHECK_NOW.store(std::ptr::null_mut(), Ordering::Release);
+        set(UpdateState::Idle);
+    }
+
+    #[test]
+    fn release_status_ttl_expires_terminal_results_and_rechecks() {
+        let _guard = test_lock();
+        set_release_status(ReleaseStatus::Current {
+            latest: "9.9.9".into(),
+        });
+        assert!(!release_status_is_stale());
+        let backdated = std::time::Instant::now()
+            .checked_sub(RELEASE_STATUS_TTL + std::time::Duration::from_secs(60));
+        let Some(backdated) = backdated else {
+            return;
+        };
+        *release_checked_at()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(backdated);
+        assert!(release_status_is_stale());
+        // 过期后 ensure 应触发重查（测试构建重置为 Source）。
+        ensure_release_check();
+        assert_eq!(release_status(), ReleaseStatus::Source);
+        set_release_status(ReleaseStatus::Unknown);
+    }
+
+    #[test]
+    fn kernel_snapshot_defaults_fill_and_failure_is_gentle() {
+        let _guard = test_lock();
+        let snapshot = kernel_update_snapshot();
+        assert_eq!(snapshot.status, KernelUpdateStatus::Idle);
+        assert!(snapshot.local_version.is_empty());
+        assert!(snapshot.remote_tag_name.is_empty());
+        let mut notified = 0u32;
+        ensure_local_kernel_detected(&mut || notified += 1);
+        assert_eq!(notified, 1);
+        // 探测中/已探测时不重复启动、不重复通知。
+        ensure_local_kernel_detected(&mut || notified += 1);
+        assert_eq!(notified, 1);
+        set_kernel_remote(&jcode_desktop_updater::KernelReleaseInfo {
+            tag_name: "desktop-v0.8.3-cn.28".into(),
+            oiio_version: "0.8.3-cn.28".into(),
+            version: "0.8.3".into(),
+            commit: "abc1234".into(),
+            protocol_version: "1".into(),
+            asset_name: "jcode-kernel-windows-x86_64-0.8.3-cn.28.zip".into(),
+            download_url: "https://example.invalid/jcode.zip".into(),
+            sha256: "0".repeat(64),
+            size: 1,
+        });
+        let snapshot = kernel_update_snapshot();
+        assert_eq!(snapshot.remote_tag_name, "desktop-v0.8.3-cn.28");
+        assert_eq!(snapshot.remote_commit, "abc1234");
+        finish_kernel(KernelUpdateStatus::Failed(
+            gentle_kernel_failure_message("HTTP 429 rate limited"),
+        ));
+        match kernel_update_snapshot().status {
+            KernelUpdateStatus::Failed(message) => assert!(message.contains("限流")),
+            other => panic!("expected Failed, got {other:?}"),
+        }
+        // 清理本测试线程内核态，避免影响同线程后续用例。
+        *kernel_shared()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = KernelShared::default();
         set(UpdateState::Idle);
     }
 }

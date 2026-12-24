@@ -238,6 +238,16 @@ impl Workspace {
             .when(self.rename_editor.is_some(), |root| {
                 root.child(self.render_rename_editor(cx))
             })
+            // 与主界面共用同一更新胶囊入口（全圆角、无状态点）：
+            // 绝对定位于顶部右侧，不占布局、不改变面板表面尺寸。
+            .child(
+                div()
+                    .debug_selector(|| "single-panel-oiio-update-capsule".into())
+                    .absolute()
+                    .right(px(10.0))
+                    .top(px(inset + 3.0))
+                    .child(self.render_oiio_update_capsule(cx)),
+            )
             .when_some(self.render_single_panel_quota_pill(window, cx), |root, pill| {
                 root.child(pill)
             })

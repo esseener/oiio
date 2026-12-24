@@ -83,6 +83,10 @@ class VerifyReleasePackageTests(unittest.TestCase):
                 result = self.run_verify(self.archive(root, target), target)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_windows_installer_includes_kernel_manifest(self):
+        iss = (ROOT / "packaging/windows/jcode-cn.iss").read_text(encoding="utf-8")
+        self.assertIn('Source: "{#SourceDir}\\kernel-manifest.json"; DestDir: "{app}"; Flags: ignoreversion', iss)
+
     def test_every_binary_architecture_is_checked(self):
         for targets in (LINUX_TARGETS, WINDOWS_TARGETS):
             for target, wrong in (targets, targets[::-1]):

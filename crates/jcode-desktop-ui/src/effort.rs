@@ -365,15 +365,32 @@ fn display_chord(chord: &str) -> String {
 /// the left panel on macOS) is skipped rather than stolen.
 pub(crate) fn bind_keys(cx: &mut App) {
     let keys = EffortKeys::from_config();
+    // Unbind previously installed effort chords (same configured chords and
+    // contexts) before taken()/rebind, so reassertion never stacks duplicates
+    // and a stale chord freed by a window rebind is not misread as taken.
+    let mut unbinds = Vec::new();
+    for (chords, name) in [
+        (&keys.increase, gpui::Action::name(&IncreaseEffort)),
+        (&keys.decrease, gpui::Action::name(&DecreaseEffort)),
+    ] {
+        for chord in chords.iter() {
+            for context in ["ChatPanel", "PromptInput"] {
+                unbinds.push(KeyBinding::new(chord.as_str(), gpui::Unbind(name.into()), Some(context)));
+            }
+        }
+    }
+    if !unbinds.is_empty() {
+        cx.bind_keys(unbinds);
+    }
     let taken = |chord: &str, cx: &App| {
         let Ok(keystroke) = Keystroke::parse(chord) else {
             return true;
         };
-        cx.key_bindings()
+        !cx.key_bindings()
             .borrow()
-            .all_bindings_for_input(&[keystroke])
-            .iter()
-            .any(|binding| binding.predicate().is_none())
+            .bindings_for_input(&[keystroke], &[])
+            .0
+            .is_empty()
     };
     let mut bindings = Vec::new();
     for (chords, increase) in [(&keys.increase, true), (&keys.decrease, false)] {
@@ -581,5 +598,31 @@ mod tests {
             "empty falls back to the platform default"
         );
         assert!(EffortKeys::parse("alt+right", "alt+left").label().is_some());
+    }
+
+    #[gpui::test]
+    fn repeated_rebind_never_duplicates_effort_bindings(cx: &mut gpui::TestAppContext) {
+        // Unbind must use the fully-namespaced action name or GPUI's
+        // binding_is_unbound never matches the previously installed chords.
+        assert_eq!(gpui::Action::name(&IncreaseEffort), "effort::IncreaseEffort");
+        assert_eq!(gpui::Action::name(&DecreaseEffort), "effort::DecreaseEffort");
+        let counts = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| {
+                let keymap = cx.key_bindings();
+                let keymap = keymap.borrow();
+                (
+                    keymap.bindings_for_action(&IncreaseEffort).count(),
+                    keymap.bindings_for_action(&DecreaseEffort).count(),
+                )
+            })
+        };
+        cx.update(|cx| bind_keys(cx));
+        let (inc, dec) = counts(cx);
+        assert!(inc > 0 && dec > 0, "default effort chords bound: {inc}/{dec}");
+        for _ in 0..3 {
+            cx.update(|cx| bind_keys(cx));
+        }
+        cx.update(|cx| crate::reassert_component_keys(cx));
+        assert_eq!(counts(cx), (inc, dec), "reassert must Unbind old chords, not stack duplicates");
     }
 }

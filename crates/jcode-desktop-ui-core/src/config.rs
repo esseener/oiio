@@ -26,6 +26,9 @@ pub struct DesktopConfig {
     pub voice: VoiceConfig,
     pub display: DisplayConfig,
     pub wallpaper: crate::wallpaper::WallpaperConfig,
+    /// User-customized window shortcuts (`[desktop.keybindings]`).
+    #[serde(default)]
+    pub keybindings: KeybindingsConfig,
 }
 
 /// Background microphone access and physical input devices require explicit opt-in.
@@ -44,6 +47,47 @@ pub struct VoiceConfig {
 #[serde(default)]
 pub struct SoundsConfig {
     pub enabled: bool,
+}
+
+/// User-customized window shortcuts, flattened as `id = keystroke` pairs
+/// under `[desktop.keybindings]`. An absent id, an empty value, or
+/// `"default"` means the built-in default applies. `"none"` / `"unbound"`
+/// disables that shortcut entirely (used when a recorded chord replaces the
+/// binding that previously owned it).
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct KeybindingsConfig {
+    #[serde(flatten)]
+    pub overrides: BTreeMap<String, String>,
+}
+
+impl KeybindingsConfig {
+    /// Raw override for `id`, if any entry exists for it.
+    pub fn raw_override(&self, id: &str) -> Option<&str> {
+        self.overrides.get(id).map(|value| value.trim())
+    }
+
+    /// Whether `id` carries a real customization (a chord, or an explicit
+    /// disable). Empty and `"default"` entries do not count.
+    pub fn is_customized(&self, id: &str) -> bool {
+        matches!(self.raw_override(id), Some(value) if !value.is_empty() && !value.eq_ignore_ascii_case("default"))
+    }
+
+    pub fn customized_count(&self) -> usize {
+        self.overrides
+            .keys()
+            .filter(|id| self.is_customized(id))
+            .count()
+    }
+
+    /// Drop empty keys and empty/`"default"` values so the in-memory map only
+    /// holds real customizations after `normalize`.
+    fn normalize(&mut self) {
+        self.overrides.retain(|id, value| {
+            let value = value.trim();
+            !id.trim().is_empty() && !value.is_empty() && !value.eq_ignore_ascii_case("default")
+        });
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -257,6 +301,7 @@ impl Default for DesktopConfig {
             voice: VoiceConfig::default(),
             display: DisplayConfig::default(),
             wallpaper: crate::wallpaper::WallpaperConfig::default(),
+            keybindings: KeybindingsConfig::default(),
         }
     }
 }
@@ -354,6 +399,7 @@ impl DesktopConfig {
         self.workspace.hidden_quota_entries =
             normalized_hidden_projects(&self.workspace.hidden_quota_entries);
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 1_000_000);
+        self.keybindings.normalize();
         self.wallpaper = self.wallpaper.normalize();
         self
     }
@@ -1772,6 +1818,188 @@ fn persist_values_at(
     fs::rename(temporary, path)
 }
 
+/// Remove `keys` from one section with the same comment-preserving,
+/// atomic-write discipline as `persist_values_at`. An empty `keys` slice
+/// clears every entry in the section. Values are single-line strings in
+/// practice, but a hand-edited multiline value is removed whole by spanning
+/// to the next key or section via the parsed value span.
+fn remove_keys_at(
+    path: &std::path::Path,
+    standalone: bool,
+    section_name: &str,
+    keys: &[String],
+) -> std::io::Result<()> {
+    let section_path = if standalone {
+        section_name.to_owned()
+    } else {
+        format!("desktop.{section_name}")
+    };
+    let section = format!("[{section_path}]");
+    let mut text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let tolerated_duplicate = match parse(&text, standalone) {
+        Ok(_) => false,
+        Err(error) if is_duplicate_table(&error) => true,
+        Err(error) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let Some(start) = lines.iter().position(|line| {
+        line.split('#')
+            .next()
+            .is_some_and(|value| value.trim() == section)
+    }) else {
+        return Ok(());
+    };
+    let mut end = lines[start + 1..]
+        .iter()
+        .position(|line| line.trim_start().starts_with('['))
+        .map_or(lines.len(), |offset| start + 1 + offset);
+    let mut index = start + 1;
+    while index < end {
+        let is_target = lines[index]
+            .split_once('=')
+            .is_some_and(|(candidate, _)| {
+                let candidate = candidate.trim();
+                keys.iter().any(|key| candidate == key.as_str()) || keys.is_empty()
+            });
+        if !is_target {
+            index += 1;
+            continue;
+        }
+        // Drop the whole entry: from its key line through the parsed value
+        // span, then the rest of that physical line (trailing comment goes
+        // with the entry, matching how a key deletion reads in TOML).
+        let tail = lines[index..end].join("\n");
+        let key = lines[index]
+            .split_once('=')
+            .map(|(candidate, _)| candidate.trim().to_owned())
+            .unwrap_or_default();
+        let span_end_line = match toml::from_str::<BTreeMap<String, toml::Spanned<toml::Value>>>(
+            &tail,
+        ) {
+            Ok(values) => values
+                .get(&key)
+                .map(|value| value.span())
+                .filter(|span| span.end <= tail.len())
+                .map(|span| index + tail[..span.end].matches('\n').count()),
+            Err(_) => None,
+        };
+        let remove_to = match span_end_line {
+            Some(last) if last >= index && last < end => last + 1,
+            _ => index + 1,
+        };
+        lines.drain(index..remove_to);
+        end -= remove_to - index;
+        if index >= end {
+            break;
+        }
+    }
+    text = lines.join("\n");
+    text.push('\n');
+    match parse(&text, standalone) {
+        Ok(_) => {}
+        Err(error)
+            if tolerated_duplicate
+                && is_duplicate_table(&error)
+                && parse(&desktop_sections(&text, standalone), standalone).is_ok() => {}
+        Err(error) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("toml.tmp");
+    fs::write(&temporary, text)?;
+    fs::rename(temporary, path)
+}
+
+/// Quote a keystroke string as a TOML basic string.
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn persist_keybinding_override_at(
+    path: &std::path::Path,
+    standalone: bool,
+    id: &str,
+    value: Option<&str>,
+) -> std::io::Result<()> {
+    match value {
+        Some(value) => persist_value_at(
+            path,
+            standalone,
+            "keybindings",
+            id,
+            &toml_basic_string(value),
+        ),
+        None => remove_keys_at(path, standalone, "keybindings", &[id.to_owned()]),
+    }
+}
+
+fn persist_reset_all_keybindings_at(
+    path: &std::path::Path,
+    standalone: bool,
+) -> std::io::Result<()> {
+    remove_keys_at(path, standalone, "keybindings", &[])
+}
+
+/// Freshly load the keybindings section from disk. The cached `get()` config
+/// is loaded once, so hot rebinds must read the file again after a persist.
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn load_keybindings() -> KeybindingsConfig {
+    let mut config = load_config();
+    config.keybindings.normalize();
+    config.keybindings
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn load_keybindings() -> KeybindingsConfig {
+    get().keybindings.clone()
+}
+
+/// Persist one window-shortcut override. `None` removes the entry, restoring
+/// the built-in default. `"none"`/`"unbound"` disables the shortcut.
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn persist_keybinding_override(id: &str, value: Option<&str>) -> std::io::Result<()> {
+    let path = path();
+    let standalone = std::env::var_os("JCODE_DESKTOP_CONFIG").is_some();
+    persist_keybinding_override_at(&path, standalone, id, value)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn persist_keybinding_override(_id: &str, _value: Option<&str>) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Remove every window-shortcut override, restoring all built-in defaults.
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn persist_reset_all_keybindings() -> std::io::Result<()> {
+    let path = path();
+    let standalone = std::env::var_os("JCODE_DESKTOP_CONFIG").is_some();
+    persist_reset_all_keybindings_at(&path, standalone)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn persist_reset_all_keybindings() -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(any(test, feature = "test-support")))]
 pub fn persist_sounds_enabled(enabled: bool) -> std::io::Result<()> {
     persist_sounds_enabled_at(
@@ -2989,6 +3217,76 @@ mod workspace_preference_tests {
             assert_eq!(config.appearance.caret_trail_strength, 0.40);
             assert_eq!(config.appearance.caret_glow_strength, 0.10);
             assert!(config.appearance.reduce_motion);
+        }
+    }
+
+    #[test]
+    fn keybindings_legacy_config_without_section_defaults_empty() {
+        // Old config files have no [desktop.keybindings] section at all.
+        let legacy = "[desktop.display]\ncollapse_process = false\n";
+        let config = parse(legacy, false).unwrap().normalize();
+        assert!(config.keybindings.overrides.is_empty());
+        assert_eq!(config.keybindings.customized_count(), 0);
+        // Standalone form (used by isolated test files) also defaults.
+        let standalone = parse("[display]\ncollapse_process = false\n", true)
+            .unwrap()
+            .normalize();
+        assert!(standalone.keybindings.overrides.is_empty());
+    }
+
+    #[test]
+    fn keybindings_roundtrip_custom_disable_and_default() {
+        let text = "[desktop.keybindings]\nnew-session = \"ctrl-alt-n\" # mine\nclose-panel = \"none\"\nzoom-in = \"default\"\nquit-app = \"\"\n";
+        let config = parse(text, false).unwrap().normalize();
+        assert_eq!(
+            config.keybindings.raw_override("new-session"),
+            Some("ctrl-alt-n")
+        );
+        assert!(config.keybindings.is_customized("new-session"));
+        assert!(config.keybindings.is_customized("close-panel"));
+        assert!(!config.keybindings.is_customized("zoom-in"));
+        assert!(!config.keybindings.is_customized("quit-app"));
+        assert!(!config.keybindings.is_customized("missing"));
+        assert_eq!(config.keybindings.customized_count(), 2);
+    }
+
+    #[test]
+    fn keybindings_persist_preserves_comments_and_resets() {
+        for standalone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, "# keep me\nmodel = \"openai:gpt-5\"\n").unwrap();
+            persist_keybinding_override_at(&path, standalone, "new-session", Some("ctrl-alt-n"))
+                .unwrap();
+            persist_keybinding_override_at(&path, standalone, "close-panel", Some("none"))
+                .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# keep me"), "{text}");
+            assert!(text.contains("new-session = \"ctrl-alt-n\""), "{text}");
+            let config = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(config.keybindings.customized_count(), 2);
+
+            // Re-saving replaces in place instead of duplicating the key.
+            persist_keybinding_override_at(&path, standalone, "new-session", Some("ctrl-n"))
+                .unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert_eq!(text.matches("new-session =").count(), 1, "{text}");
+
+            // Resetting one binding removes only its entry.
+            persist_keybinding_override_at(&path, standalone, "new-session", None).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("new-session"), "{text}");
+            assert!(text.contains("# keep me"), "{text}");
+            let config = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(config.keybindings.raw_override("close-panel"), Some("none"));
+
+            // Reset-all clears the whole section but leaves the rest intact.
+            persist_reset_all_keybindings_at(&path, standalone).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("close-panel"), "{text}");
+            assert!(text.contains("# keep me"), "{text}");
+            let config = parse(&text, standalone).unwrap().normalize();
+            assert!(config.keybindings.overrides.is_empty());
         }
     }
 }

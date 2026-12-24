@@ -360,6 +360,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_modal.is_some() {
+            return;
+        }
         // The kernel-filtered listener supplies both edges even after focus
         // moves elsewhere. Do not start a second local capture for this press.
         #[cfg(target_os = "linux")]

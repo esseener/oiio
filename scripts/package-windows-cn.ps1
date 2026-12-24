@@ -7,6 +7,14 @@
 #   3. latest.json                                        自动更新元数据 {"tag_name":"desktop-v<Version>"}
 #   4. build-provenance.json                              构建溯源（oiio/jcode 提交 SHA、jcode.exe --version 输出、引擎来源）
 #   5. oiio-<Version>-windows-x86_64-cn-setup.exe         中文轻量安装向导（Inno Setup，另含可选 jcode-weixin-bridge.exe）
+#   6. jcode-kernel-windows-x86_64-<Version>.zip          Jcode 内核独立更新包（jcode.exe + 桥 + kernel-manifest.json）
+#   7. jcode-latest.json                                  内核通道元数据（tag_name/commit/version/sha256/size…）
+#   8. kernel-manifest.json                               内核清单（随安装包 stage 与内核 zip 分发；更新器应用后回写安装目录）
+#
+# 注意：绿色包仍严格只含 5 个文件（verify-release-package.py 与更新器白名单契约），
+# kernel-manifest.json 不进绿色包 zip，而在绿色包生成后拷入安装包 stage，
+# 内核独立更新成功后由更新器回写到安装目录；jcode-latest.json 发布时放到
+# desktop-latest/ 目录供内核更新器拉取。
 #
 # 注意：绿色包严格只含 5 个文件（OiiO.exe、OiiO.exe.manifest、OiiO.png、
 # jcode.exe、jcode-harness-api-bridge.exe），绝不包含 jcode-weixin-bridge.exe；
@@ -279,6 +287,66 @@ $latestPath = Join-Path $OutDir 'latest.json'
 $latestJson = '{"tag_name":"desktop-v' + $Version + '"}' + "`n"
 [System.IO.File]::WriteAllText($latestPath, $latestJson, $Utf8NoBom)
 
+# ---- 5b. Jcode 内核独立通道：内核 zip + kernel-manifest.json + jcode-latest.json ----
+# 内核元数据要求可信 commit（7-40 位十六进制且含数字）：优先溯源 SHA，
+# 其次从 jcode.exe --version 输出中提取；都没有则报错，绝不产出无效元数据。
+$kernelCommit = $null
+if ($jcodeCommit -match '^[0-9a-fA-F]{7,40}$' -and $jcodeCommit -match '\d') { $kernelCommit = $jcodeCommit.ToLowerInvariant() }
+if (-not $kernelCommit) {
+    $commitMatch = [regex]::Match($jcodeVersionOutput, '\b[0-9a-fA-F]{7,40}\b')
+    if ($commitMatch.Success -and $commitMatch.Value -match '\d') { $kernelCommit = $commitMatch.Value.ToLowerInvariant() }
+}
+if (-not $kernelCommit) {
+    throw "无法确定 jcode 内核提交 SHA（溯源=$jcodeCommit，--version=$jcodeVersionLine）：内核元数据要求可信 commit，拒绝生成 jcode-latest.json。请在 esseener/jcode 锁定提交上构建，或传入 -ExpectedJcodeCommit。"
+}
+$kernelVersionMatch = [regex]::Match($jcodeVersionLine, '\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?')
+$kernelVersion = if ($kernelVersionMatch.Success) { $kernelVersionMatch.Value } else { $Version }
+$kernelAssetName = "jcode-kernel-windows-$Arch-$Version.zip"
+$kernelStageName = "jcode-kernel-windows-$Arch-$Version"
+$kernelStage = Join-Path $OutDir $kernelStageName
+if (Test-Path -LiteralPath $kernelStage) { Remove-Item -LiteralPath $kernelStage -Recurse -Force }
+New-Item -ItemType Directory -Force -Path $kernelStage | Out-Null
+Copy-Item -LiteralPath (Join-Path $stage 'jcode.exe') -Destination (Join-Path $kernelStage 'jcode.exe')
+Copy-Item -LiteralPath (Join-Path $stage 'jcode-harness-api-bridge.exe') -Destination (Join-Path $kernelStage 'jcode-harness-api-bridge.exe')
+# 两趟打包：zip 内的 kernel-manifest.json 不可能自包含本 zip 的最终哈希，
+# 故先打无清单 zip 得到中间哈希写入内层清单再重打；权威校验值以最后一个
+# zip 的哈希为准，写入 jcode-latest.json 与 OutDir 的 kernel-manifest.json
+# （更新器下载后也以远端元数据重写安装目录清单，内层哈希不参与校验）。
+$kernelZipPath = Join-Path $OutDir $kernelAssetName
+if (Test-Path -LiteralPath $kernelZipPath) { Remove-Item -LiteralPath $kernelZipPath -Force }
+Compress-Archive -LiteralPath $kernelStage -DestinationPath $kernelZipPath -CompressionLevel Optimal
+$kernelZipHash = (Get-FileHash -LiteralPath $kernelZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$kernelZipSize = (Get-Item -LiteralPath $kernelZipPath).Length
+$kernelInfo = [ordered]@{
+    tag_name = "desktop-v$Version"
+    oiio_version = $Version
+    version = $kernelVersion
+    commit = $kernelCommit
+    protocol_version = '1'
+    asset_name = $kernelAssetName
+    download_url = "https://github.com/esseener/oiio/releases/download/desktop-v$Version/$kernelAssetName"
+    sha256 = $kernelZipHash
+    size = $kernelZipSize
+}
+$kernelManifestPath = Join-Path $OutDir 'kernel-manifest.json'
+[System.IO.File]::WriteAllText($kernelManifestPath, (($kernelInfo | ConvertTo-Json -Depth 5) + "`n"), $Utf8NoBom)
+Copy-Item -LiteralPath $kernelManifestPath -Destination (Join-Path $kernelStage 'kernel-manifest.json')
+Remove-Item -LiteralPath $kernelZipPath -Force
+Compress-Archive -LiteralPath $kernelStage -DestinationPath $kernelZipPath -CompressionLevel Optimal
+$kernelZipHash = (Get-FileHash -LiteralPath $kernelZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+$kernelZipSize = (Get-Item -LiteralPath $kernelZipPath).Length
+$kernelInfo.sha256 = $kernelZipHash
+$kernelInfo.size = $kernelZipSize
+$kernelInfoJson = ($kernelInfo | ConvertTo-Json -Depth 5) + "`n"
+[System.IO.File]::WriteAllText($kernelManifestPath, $kernelInfoJson, $Utf8NoBom)
+Copy-Item -LiteralPath $kernelManifestPath -Destination (Join-Path $kernelStage 'kernel-manifest.json') -Force
+$jcodeLatestPath = Join-Path $OutDir 'jcode-latest.json'
+[System.IO.File]::WriteAllText($jcodeLatestPath, $kernelInfoJson, $Utf8NoBom)
+# SHA256SUMS-windows 同时覆盖 OiiO 绿色包与内核 zip（更新器按文件名取行）。
+[System.IO.File]::WriteAllText($sumsPath, "$zipHash  $zipName`n$kernelZipHash  $kernelAssetName`n", $Utf8NoBom)
+Write-Host "内核通道：$kernelAssetName（commit=$kernelCommit version=$kernelVersion sha256=$kernelZipHash）"
+Write-Host "内核元数据：$jcodeLatestPath；清单：$kernelManifestPath"
+
 $provenancePath = Join-Path $OutDir 'build-provenance.json'
 $provenance = [ordered]@{
     oiio_version = $Version
@@ -293,6 +361,10 @@ $provenance = [ordered]@{
     target = $Target
     zip_name = $zipName
     zip_sha256 = $zipHash
+    kernel_asset_name = $kernelAssetName
+    kernel_zip_sha256 = $kernelZipHash
+    kernel_commit = $kernelCommit
+    kernel_version = $kernelVersion
 }
 [System.IO.File]::WriteAllText($provenancePath, (($provenance | ConvertTo-Json -Depth 5) + "`n"), $Utf8NoBom)
 Write-Host "构建溯源：$provenancePath（oiio=$oiioCommit jcode=$jcodeCommit engine_source=$engineSource）"
@@ -301,6 +373,8 @@ Write-Host "构建溯源：$provenancePath（oiio=$oiioCommit jcode=$jcodeCommit
 $setupName = "oiio-$Version-windows-$Arch-cn-setup.exe"
 $setupPath = Join-Path $OutDir $setupName
 if (-not $SkipInstaller) {
+    # 安装包 stage 携带内核清单：安装后本地内核版本探测可直接读清单。
+    Copy-Item -LiteralPath $kernelManifestPath -Destination (Join-Path $stage 'kernel-manifest.json') -Force
     Write-Host '[4/5] 编译 Inno Setup 中文安装包（lzma2/ultra64，耗时约 1-2 分钟）...'
     $iscc = Find-Iscc
     if (-not $iscc) {
@@ -333,6 +407,9 @@ Write-Host '[5/5] ===== 打包完成 ====='
 Write-Host ("绿色包    ：{0}（{1}）" -f $zipPath, (Format-Mb $zipPath))
 Write-Host ("SHA256SUM ：{0}（{1}）" -f $sumsPath, (Format-Mb $sumsPath))
 Write-Host ("latest.json：{0}（{1}）" -f $latestPath, (Format-Mb $latestPath))
+Write-Host ("内核 zip  ：{0}（{1}）" -f $kernelZipPath, (Format-Mb $kernelZipPath))
+Write-Host ("jcode-latest.json：{0}（{1}）" -f $jcodeLatestPath, (Format-Mb $jcodeLatestPath))
+Write-Host ("内核清单  ：{0}（{1}）" -f $kernelManifestPath, (Format-Mb $kernelManifestPath))
 if ($weixinBridgePresent) {
     Write-Host ("微信桥    ：{0}（{1}）" -f $weixinBridgeExe, (Format-Mb $weixinBridgeExe))
 } else {
@@ -346,6 +423,7 @@ if (Test-Path -LiteralPath $setupPath) {
 Write-Host ("绿色包校验：通过（verify-release-package.py --target {0}）" -f $Target)
 Write-Host ("SHA256    ：{0}  {1}" -f $zipHash, $zipName)
 Write-Host ("自动更新  ：tag_name = desktop-v{0}" -f $Version)
+Write-Host ("内核更新  ：tag_name = desktop-v{0}，commit = {1}，sha256 = {2}" -f $Version, $kernelCommit, $kernelZipHash)
 Write-Host ("构建溯源  ：{0}" -f $provenancePath)
 Write-Host ("OiiO 提交 ：{0}" -f $oiioCommit)
 Write-Host ("jcode 提交：{0}（来源：{1}）" -f $jcodeCommit, $engineSource)

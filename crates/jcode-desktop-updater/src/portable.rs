@@ -42,6 +42,18 @@ pub(crate) fn original_name(name: &str) -> Option<&str> {
         .map(|(index, _)| &name[..index])
 }
 
+/// 安装目录不可写时的温和可操作诊断（`None` 表示可写）。
+/// 典型误装位置是 `Program Files` 等系统目录，普通用户无写权限。
+pub(crate) fn writable_diagnosis(dir: &Path) -> Option<String> {
+    if writable(dir) {
+        return None;
+    }
+    Some(format!(
+        "OiiO's folder {} is not writable (安装目录不可写). If it is under Program Files or another system folder, move OiiO to a folder you own (for example %LOCALAPPDATA%\\Programs or your Desktop), then try updating again",
+        dir.display()
+    ))
+}
+
 impl Portable {
     pub fn detect(target: &Target, executable: &Path) -> Result<Self> {
         let name = executable
@@ -71,8 +83,11 @@ impl Portable {
         }
         ensure!(
             writable(&dir),
-            "OiiO's folder {} is not writable. Move the OiiO folder somewhere you own, then update again",
-            dir.display()
+            "{}",
+            writable_diagnosis(&dir).unwrap_or_else(|| format!(
+                "OiiO's folder {} is not writable. Move the OiiO folder somewhere you own, then update again",
+                dir.display()
+            ))
         );
         Ok(Self { dir })
     }
@@ -489,6 +504,16 @@ mod tests {
         assert!(Portable::detect(&target, &lower).is_ok());
         let aside = dir.join("oiio.exe.OIIO-OLD-123");
         assert!(Portable::detect(&target, &aside).is_ok());
+    }
+
+    #[test]
+    fn writable_diagnosis_names_program_files_remedy() {
+        let root = tempfile::tempdir().unwrap();
+        assert_eq!(writable_diagnosis(root.path()), None);
+        let missing = root.path().join("does-not-exist").join("sub");
+        let diagnosis = writable_diagnosis(&missing).expect("missing dir is not writable");
+        assert!(diagnosis.contains("not writable"), "{diagnosis}");
+        assert!(diagnosis.contains("Program Files"), "{diagnosis}");
     }
 
     #[test]

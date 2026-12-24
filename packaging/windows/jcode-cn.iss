@@ -104,6 +104,7 @@ Source: "{#SourceDir}\jcode.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\jcode-harness-api-bridge.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\OiiO.exe.manifest"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\OiiO.png"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\kernel-manifest.json"; DestDir: "{app}"; Flags: ignoreversion
 ; 可选的微信 iLink 桥接程序：按需在设置中启用，未启用时零运行时开销。
 ; 未传入 /DWeixinBridgeExe 时自动跳过，.iss 仍可独立编译。
 #ifdef WeixinBridgeExe

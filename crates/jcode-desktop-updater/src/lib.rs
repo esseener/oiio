@@ -25,15 +25,34 @@ use std::{
 };
 
 pub mod archive;
+pub mod kernel;
 #[cfg(target_os = "linux")]
 mod managed;
 mod portable;
 pub mod release;
 
-pub use release::{
-    OIIO_RELEASES_MIRRORS_ENV, OIIO_RELEASES_URL_ENV, RELEASES_MIRRORS_ENV, RELEASES_URL_ENV,
-    Target, candidate_releases_base_urls, is_newer, latest, parse_version,
+pub use kernel::{
+    KERNEL_MANIFEST_FILE, KERNEL_STAGED_DIR, KernelApplyOutcome, KernelReleaseInfo,
+    LocalKernelVersion, OIIO_JCODE_RELEASES_URL_ENV, apply_kernel_archive_in,
+    apply_staged_kernel_update_if_present, apply_staged_kernel_update_in,
+    candidate_kernel_latest_urls, candidate_kernel_latest_urls_from, current_kernel_dir,
+    detect_local_kernel_version, detect_local_kernel_version_in,
+    download_and_apply_kernel_update, download_and_apply_kernel_update_in, fetch_latest_kernel,
+    is_kernel_update_available, kernel_executable_name, parse_kernel_version_output,
+    probe_local_kernel_version, sha256_hex, verify_sha256, verify_sha256_file,
 };
+pub use release::{
+    METADATA_CONNECT_TIMEOUT, METADATA_MAX_ATTEMPTS, METADATA_RETRY_BASE_DELAY, METADATA_TIMEOUT,
+    OIIO_RELEASES_MIRRORS_ENV, OIIO_RELEASES_URL_ENV, RELEASES_MIRRORS_ENV, RELEASES_URL_ENV,
+    Target, candidate_releases_base_urls, cn_channel_number, is_newer,
+    is_rate_limited_http_status, is_retryable_http_status, latest, metadata_retry_delay,
+    parse_version,
+};
+
+/// 安装目录不可写时的温和可操作诊断（`None` 表示可写或无法定位目录）。
+pub fn install_dir_writable_diagnosis(dir: &Path) -> Option<String> {
+    portable::writable_diagnosis(dir)
+}
 
 /// How this copy of Jcode Desktop was installed, as a telemetry-safe token.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

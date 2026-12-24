@@ -41,6 +41,13 @@ pub(crate) fn report(
     );
 }
 
+/// 启动早期切入暂存的 Jcode 内核更新（由宿主 `main` 在拉起任何子进程前调用）。
+/// 宿主包未直接依赖 updater，故经此处转发，签名与 updater 内核引擎一致。
+pub fn apply_staged_kernel_update_if_present()
+-> anyhow::Result<Option<jcode_desktop_updater::KernelApplyOutcome>> {
+    jcode_desktop_updater::apply_staged_kernel_update_if_present()
+}
+
 /// `jcode-desktop --update`: update this installation, print the result, and
 /// exit. Returns the process exit code, or `None` for every other launch.
 pub fn run_update_command_if_requested() -> Option<i32> {

@@ -48,6 +48,7 @@ pub mod update_entry;
 mod update_notes;
 mod updates;
 mod window_caption;
+mod window_shortcuts;
 mod workspace;
 
 // The GPUI-free harness bridge and its transports live in their own crate so
@@ -74,7 +75,7 @@ pub(crate) use jcode_desktop_i18n::{tr, tr_owned, tr_str};
 pub(crate) use jcode_desktop_voice::global_voice_input;
 pub(crate) use jcode_desktop_voice::{global_voice_overlay, global_voice_session};
 
-use gpui::{App, KeyBinding, Window};
+use gpui::{App, Window};
 
 /// Advertise this generation's display version through the harness crate,
 /// which has no access to the UI build script's metadata.
@@ -118,15 +119,7 @@ pub fn build_version() -> String {
     format!("{} ({})", build_info::version(), build_info::revision())
 }
 
-use workspace::{
-    ClosePanel, CycleTheme, CycleWidth, FocusDown, FocusFirst, FocusLast, FocusLeft, FocusPrevious,
-    FocusRight, FocusUp, ForkPanel, MaximizeWidth, MovePanelDown, MovePanelLeft, MovePanelRight,
-    MovePanelToFirst, MovePanelToLast, MovePanelUp, NewHelpSession, NewPanel,
-    NewPanelInPinnedDirectory, NewTerminal, NextWallpaper, OpenFolder, OpenGmail,
-    OpenOrchestration, OpenTodoist, PrevWallpaper, Quit, ResetZoom, ToggleHints, ToggleOverview,
-    ToggleShowcase, ToggleSidebar, ToggleWallpaper, WidthPreset1, WidthPreset2, WidthPreset3,
-    WidthPreset4, Workspace, ZoomIn, ZoomOut,
-};
+use workspace::{Quit, Workspace};
 
 // GPUI appends bindings to an app-global vector. Opening another window must
 // not append the same bindings again. A newly loaded UI image still gets to
@@ -169,153 +162,34 @@ fn opening_more_windows_does_not_grow_the_app_keymap(cx: &mut gpui::TestAppConte
 
 /// The workspace keymap. Extracted so tests can dispatch through exactly the
 /// bindings the user presses, rather than a second copy that could drift.
+///
+/// Window shortcuts are installed from the single source of truth in
+/// `window_shortcuts` (honoring `[desktop.keybindings]` overrides). Terminal
+/// and panel-local bindings are not window shortcuts and stay untouched.
 pub fn bind_workspace_keys(cx: &mut App) {
     if !install_bindings(cx, true) {
         return;
     }
+    let config = config::load_keybindings();
+    window_shortcuts::install_window_shortcuts(cx, &config);
     terminal::bind_keys(cx);
-    panel::voice::bind_keys(cx);
-    panel::jarvis::bind_keys(cx);
     panel::shortcuts::bind_keys(cx);
-    cx.bind_keys([
-        // Canonical Jcode TUI workspace bindings. On niri these are normally
-        // intercepted by the compositor, so Super aliases remain below.
-        // On macOS ScrollWM owns Opt+H/J/K/L for its own column and workspace
-        // motions, so these would never reach us; Cmd+H/J/K/L covers us there.
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("alt-h", FocusLeft, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("alt-l", FocusRight, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("alt-j", FocusDown, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("alt-k", FocusUp, None),
-        KeyBinding::new("super-h", FocusLeft, None),
-        KeyBinding::new("super-l", FocusRight, None),
-        KeyBinding::new("super-j", FocusDown, None),
-        KeyBinding::new("super-k", FocusUp, None),
-        KeyBinding::new("super-left", FocusLeft, None),
-        KeyBinding::new("super-right", FocusRight, None),
-        KeyBinding::new("super-down", FocusDown, None),
-        KeyBinding::new("super-up", FocusUp, None),
-        // niri focus-column-first / focus-column-last (Mod+Home/End).
-        KeyBinding::new("super-home", FocusFirst, None),
-        KeyBinding::new("super-end", FocusLast, None),
-        KeyBinding::new("super-u", FocusFirst, None),
-        KeyBinding::new("super-p", FocusLast, None),
-        KeyBinding::new("super-shift-h", MovePanelLeft, None),
-        KeyBinding::new("super-shift-l", MovePanelRight, None),
-        KeyBinding::new("super-shift-k", MovePanelUp, None),
-        KeyBinding::new("super-shift-j", MovePanelDown, None),
-        KeyBinding::new("super-shift-home", MovePanelToFirst, None),
-        KeyBinding::new("super-shift-end", MovePanelToLast, None),
-        KeyBinding::new("super-n", NewPanel, None),
-        KeyBinding::new("super-space", ForkPanel, None),
-        KeyBinding::new("super-t", NewTerminal, None),
-        KeyBinding::new("super-shift-g", OpenGmail, None),
-        KeyBinding::new("super-shift-d", OpenTodoist, None),
-        KeyBinding::new("super-shift-a", OpenOrchestration, None),
-        // Enter and ; use the configured fixed favorite. ' explicitly uses
-        // home. Super+T remains the terminal shortcut.
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("super-enter", NewPanelInPinnedDirectory, None),
-        // Non-Super alias for global-shortcut helpers that intercept Enter.
-        KeyBinding::new("ctrl-alt-enter", NewPanelInPinnedDirectory, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("super-;", NewPanelInPinnedDirectory, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("super-'", NewPanel, None),
-        // Cmd/Super+Q closes the focused panel on every platform. Quitting the
-        // app lives on Cmd+Shift+Q so the common chord does the common thing.
-        KeyBinding::new("super-q", ClosePanel, None),
-        // Global shortcut helpers must not forward Ctrl+W: the composer uses
-        // it to delete a word. Keep panel dismissal on a distinct alias.
-        KeyBinding::new("ctrl-shift-w", ClosePanel, None),
-        // niri: Alt+Tab is focus-window-previous, Mod+Tab is the overview.
-        KeyBinding::new("super-tab", FocusPrevious, None),
-        KeyBinding::new("ctrl-tab", FocusRight, None),
-        KeyBinding::new("ctrl-shift-tab", FocusLeft, None),
-        KeyBinding::new("ctrl-pageup", FocusLeft, None),
-        KeyBinding::new("ctrl-pagedown", FocusRight, None),
-        // ScrollWM owns Ctrl+Opt+Left/Right for its own window focus on macOS,
-        // so binding them here would advertise a shortcut that never arrives.
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-left", FocusLeft, None),
-        #[cfg(not(target_os = "macos"))]
-        KeyBinding::new("ctrl-alt-right", FocusRight, None),
-        KeyBinding::new("ctrl-alt-up", FocusUp, None),
-        KeyBinding::new("ctrl-alt-down", FocusDown, None),
-        KeyBinding::new("super-shift-tab", ToggleOverview, None),
-        KeyBinding::new("super-o", ToggleOverview, None),
-        KeyBinding::new("super-/", ToggleHints, None),
-        KeyBinding::new("f1", ToggleHints, None),
-        KeyBinding::new("f2", workspace::RenameSession, None),
-        KeyBinding::new("alt-9", workspace::ToggleOnboardingSimulator, None),
-        KeyBinding::new("super-shift-s", ToggleShowcase, None),
-        KeyBinding::new("super-shift-t", CycleTheme, None),
-        KeyBinding::new("alt-shift-w", ToggleWallpaper, None),
-        KeyBinding::new("alt-shift-left", PrevWallpaper, None),
-        KeyBinding::new("alt-shift-right", NextWallpaper, None),
-        KeyBinding::new("alt-r", workspace::OpenResume, None),
-        KeyBinding::new("ctrl-shift-e", ToggleSidebar, None),
-        KeyBinding::new("ctrl-b", ToggleSidebar, None),
-        KeyBinding::new("super-b", ToggleSidebar, None),
-        KeyBinding::new("super-shift-/", NewHelpSession, None),
-        // niri switch-preset-column-width / maximize-column.
-        KeyBinding::new("super-r", CycleWidth, None),
-        KeyBinding::new("super-f", MaximizeWidth, None),
-        KeyBinding::new("super-1", WidthPreset1, None),
-        KeyBinding::new("super-2", WidthPreset2, None),
-        KeyBinding::new("super-3", WidthPreset3, None),
-        KeyBinding::new("super-4", WidthPreset4, None),
-        KeyBinding::new("super-shift-q", Quit, None),
-        KeyBinding::new("ctrl-shift-n", NewPanel, None),
-        KeyBinding::new("ctrl-t", NewPanel, None),
-        KeyBinding::new("ctrl-o", OpenFolder, None),
-        KeyBinding::new("ctrl-=", ZoomIn, None),
-        KeyBinding::new("ctrl-+", ZoomIn, None),
-        KeyBinding::new("ctrl--", ZoomOut, None),
-        KeyBinding::new("ctrl-0", ResetZoom, None),
-    ]);
+}
 
-    // GPUI names the native macOS Command modifier `cmd`. Keep these explicit
-    // instead of relying on Super translation so the app feels native when it
-    // is launched from Finder.
-    #[cfg(target_os = "macos")]
-    cx.bind_keys([
-        KeyBinding::new("cmd-left", FocusLeft, None),
-        KeyBinding::new("cmd-right", FocusRight, None),
-        KeyBinding::new("cmd-down", FocusDown, None),
-        KeyBinding::new("cmd-up", FocusUp, None),
-        KeyBinding::new("cmd-shift-left", MovePanelLeft, None),
-        KeyBinding::new("cmd-shift-right", MovePanelRight, None),
-        KeyBinding::new("cmd-shift-up", MovePanelUp, None),
-        KeyBinding::new("cmd-shift-down", MovePanelDown, None),
-        KeyBinding::new("cmd-n", NewPanel, None),
-        KeyBinding::new("cmd-space", ForkPanel, None),
-        // Cmd+T is the terminal shortcut, matching the cross-platform
-        // `super-t` binding above. Binding it to NewPanel here shadowed that
-        // binding, so macOS opened a session panel instead of a terminal.
-        KeyBinding::new("cmd-t", NewTerminal, None),
-        KeyBinding::new("cmd-shift-g", OpenGmail, None),
-        KeyBinding::new("cmd-shift-t", CycleTheme, None),
-        KeyBinding::new("cmd-shift-d", OpenTodoist, None),
-        KeyBinding::new("cmd-shift-a", OpenOrchestration, None),
-        KeyBinding::new("cmd-enter", NewPanelInPinnedDirectory, None),
-        KeyBinding::new("cmd-;", NewPanelInPinnedDirectory, None),
-        KeyBinding::new("cmd-'", NewPanel, None),
-        KeyBinding::new("cmd-w", ClosePanel, None),
-        KeyBinding::new("cmd-q", ClosePanel, None),
-        KeyBinding::new("cmd-o", ToggleOverview, None),
-        KeyBinding::new("cmd-shift-o", OpenFolder, None),
-        KeyBinding::new("cmd-b", ToggleSidebar, None),
-        KeyBinding::new("cmd-/", ToggleHints, None),
-        KeyBinding::new("cmd-shift-q", Quit, None),
-        KeyBinding::new("cmd-=", ZoomIn, None),
-        KeyBinding::new("cmd-+", ZoomIn, None),
-        KeyBinding::new("cmd--", ZoomOut, None),
-        KeyBinding::new("cmd-0", ResetZoom, None),
-    ]);
+/// Re-assert sub-context component keys after window shortcut (re)binding so
+/// their binding index always outranks global window bindings. Never clears
+/// the whole keymap (host Ctrl+R/F6 bindings in main.rs must survive).
+pub(crate) fn reassert_component_keys(cx: &mut App) {
+    terminal::bind_keys(cx);
+    panel::shortcuts::bind_keys(cx);
+    input::bind_component_keys(cx);
+}
+
+/// Re-apply window shortcuts from the persisted config without touching
+/// host bindings (Ctrl+R/F6) or non-window bindings. Called after the user
+/// edits a shortcut in Settings so the change takes effect immediately.
+pub fn rebind_workspace_keys(cx: &mut App) {
+    window_shortcuts::rebind_workspace_keys(cx);
 }
 
 use jcode_desktop_api::{

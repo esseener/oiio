@@ -113,6 +113,12 @@ pub fn bind_keys(cx: &mut App) {
     if !crate::install_bindings(cx, false) {
         return;
     }
+    bind_component_keys(cx);
+}
+
+/// Component bindings without the one-shot install gate, for initial bind
+/// and for reassertion after window-shortcut rebinds.
+pub(crate) fn bind_component_keys(cx: &mut App) {
     crate::text_selection::bind_keys(cx);
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, Some("PromptInput")),

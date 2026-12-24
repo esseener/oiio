@@ -84,6 +84,14 @@ impl Panel {
             && (self.swarm_active_workers > 0 || self.has_running_swarm_tool())
     }
 
+    /// Windows 任务栏动态进度专用忙碌判定：主会话自身活动，或子智能体
+    /// 正在编排运行（活跃 worker / 运行中的 swarm 工具）。与 `is_busy()`
+    /// 的原有语义（仅主会话本回合活动）刻意分离，避免主模型等待时
+    /// 任务栏动画提前消失；全部结束时两者同为 false，动画立即清除。
+    pub(crate) fn is_taskbar_busy(&self) -> bool {
+        self.activity_active() || self.is_swarm_orchestrating()
+    }
+
     pub(crate) fn set_swarm_runtime_status(
         &mut self,
         active_workers: usize,
@@ -657,5 +665,56 @@ mod tests {
             assert!(panel.toggle_swarm_mode(cx));
         });
         assert_eq!(sent_efforts(&commands), ["swarm", "high"]);
+    }
+
+    /// 任务栏进度必须跟随子智能体：主会话 idle 但 worker / swarm 工具
+    /// 运行中仍保持 busy；全部结束后立即归零。`is_busy()` 语义不变。
+    #[gpui::test]
+    fn taskbar_busy_tracks_subagents_while_main_session_is_idle(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (panel, vcx, _commands) = setup(cx, "openai", "gpt-5.6-sol", Some("high"));
+        panel.update(vcx, |panel, cx| {
+            // 全 idle：两者皆 false。
+            assert!(!panel.is_busy());
+            assert!(!panel.is_taskbar_busy());
+
+            // 主会话忙碌：两者皆 true。
+            panel.status = "thinking".into();
+            assert!(panel.is_busy());
+            assert!(panel.is_taskbar_busy());
+            panel.status = "idle".into();
+            assert!(!panel.is_busy());
+            assert!(!panel.is_taskbar_busy());
+
+            // 主会话 idle、子智能体 worker 运行中：is_busy 不变，
+            // 任务栏保持 busy。
+            panel.set_swarm_runtime_status(2, 3, true, 3, "xhigh", cx);
+            assert!(panel.is_swarm_orchestrating());
+            assert!(!panel.is_busy(), "is_busy keeps main-session semantics");
+            assert!(panel.is_taskbar_busy());
+
+            // worker 计数归零但 swarm 工具仍在运行：继续 busy。
+            panel.set_swarm_runtime_status(0, 3, true, 3, "xhigh", cx);
+            panel.items.push(Item::Tool {
+                call_id: "taskbar-swarm-call".into(),
+                name: "swarm".into(),
+                input: "{}".into(),
+                output: String::new(),
+                done: false,
+                error: None,
+            });
+            assert!(!panel.is_busy());
+            assert!(panel.is_taskbar_busy());
+
+            // 全部结束：立即归零。
+            if let Some(Item::Tool { done, .. }) = panel.items.iter_mut().last() {
+                *done = true;
+            }
+            panel.set_swarm_runtime_status(0, 0, true, 3, "xhigh", cx);
+            assert!(!panel.is_swarm_orchestrating());
+            assert!(!panel.is_busy());
+            assert!(!panel.is_taskbar_busy());
+        });
     }
 }

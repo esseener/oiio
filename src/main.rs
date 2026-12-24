@@ -699,6 +699,11 @@ fn main() {
             );
         }
     };
+    // 内核暂存更新必须在拉起任何子进程（重启 worker、跳转安装、桥进程）前切入。
+    // 失败只记录日志并保留暂存供下次启动重试，绝不阻断本次启动。
+    if let Err(error) = jcode_desktop_ui::update_entry::apply_staged_kernel_update_if_present() {
+        eprintln!("staged jcode kernel update could not be applied at startup: {error:#}");
+    }
     if let Some(code) = jcode_desktop_ui::run_restart_worker_if_requested() {
         std::process::exit(code);
     }
