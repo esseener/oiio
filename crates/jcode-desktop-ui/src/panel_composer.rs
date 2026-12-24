@@ -80,10 +80,9 @@ impl Panel {
         let busy = !self.is_pending_session()
             && (!matches!(self.status.as_str(), "idle" | "connected" | "")
                 || self.activity_active());
-        let has_draft = {
-            let input = self.input.read(cx);
-            !input.content.trim().is_empty() || !input.snapshot().attachments.is_empty()
-        };
+        // Read only the coarse chrome entity: reading the input itself here
+        // would make every keystroke rebuild the whole Panel.
+        let has_draft = self.input_chrome.read(cx).has_draft;
         let screenshot_mode = crate::config::display().screenshot_mode;
         let account_label = if screenshot_mode {
             crate::tr("Account hidden").to_string()

@@ -15,6 +15,335 @@ static REFRESHING: AtomicBool = AtomicBool::new(false);
 static FORCE_REFRESH: AtomicBool = AtomicBool::new(false);
 static LAST_UPDATED_UNIX_MS: AtomicU64 = AtomicU64::new(0);
 
+/// Per-relay summary of one forced Magpie refresh, from the kernel's
+/// `providers[].magpie_refresh` object (`jcode usage --json` with
+/// `JCODE_USAGE_FORCE_REFRESH=1`). The same summary object is repeated on
+/// every account entry produced by that relay, so consumers must aggregate
+/// by `relay`, never by summing entries.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MagpieRefreshSummary {
+    /// Normalized relay key (`extra_info` `Magpie relay`, lowercased, or the
+    /// relay account id assigned during `merge_usage`).
+    pub relay: String,
+    pub attempted: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    /// Present on any incomplete refresh: `failed > 0`, the refetch after a
+    /// successful POST failed (`failed` may still be 0 then), or the
+    /// terminal 0/0/0 row when `force_refresh` found no refreshable target.
+    pub error: Option<String>,
+    /// RFC3339 UTC; present only on a fully successful refetch. Cleared
+    /// when the post-POST refetch fails, even if `succeeded > 0`.
+    pub refreshed_at: Option<String>,
+}
+
+impl MagpieRefreshSummary {
+    /// True only for a fully successful relay refresh: something refreshed,
+    /// no error was reported, and the refetch timestamp is present. A
+    /// POST that succeeded but whose refetch failed (`error` set,
+    /// `refreshed_at` cleared, `failed` possibly 0) is not authoritative.
+    pub fn is_authoritative(&self) -> bool {
+        self.succeeded > 0 && self.error.is_none() && self.refreshed_at.is_some()
+    }
+
+    fn parse(relay: String, value: &serde_json::Value) -> Option<Self> {
+        let attempted = value.get("attempted").and_then(|v| v.as_u64()).unwrap_or(0);
+        let succeeded = value.get("succeeded").and_then(|v| v.as_u64()).unwrap_or(0);
+        let failed = value.get("failed").and_then(|v| v.as_u64()).unwrap_or(0);
+        let error = value
+            .get("error")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        // A bare 0/0/0 row (background poll) carries no information and is
+        // dropped. But the kernel's terminal row for `force_refresh` with
+        // no refreshable target is also 0/0/0 — with `error` set. That row
+        // must survive so the outcome classifies as Failed with the
+        // kernel's own error text instead of a fabricated success.
+        if attempted == 0 && succeeded == 0 && failed == 0 && error.is_none() {
+            return None;
+        }
+        Some(Self {
+            relay,
+            attempted,
+            succeeded,
+            failed,
+            error,
+            refreshed_at: value
+                .get("refreshed_at")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned),
+        })
+    }
+}
+
+/// Outcome class of the most recent manual (forced) refresh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManualRefreshOutcomeKind {
+    /// Every attempted Magpie account refreshed, or (legacy/non-Magpie) the
+    /// usage command completed successfully.
+    Succeeded,
+    PartiallyFailed,
+    Failed,
+}
+
+/// Recorded result of one completed manual refresh generation. Totals are
+/// summed across distinct relays only (each relay counted once).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManualRefreshOutcome {
+    pub generation: u64,
+    pub completed_unix_ms: u64,
+    pub kind: ManualRefreshOutcomeKind,
+    /// True when at least one relay carried `magpie_refresh`.
+    pub has_magpie_summary: bool,
+    pub attempted: u64,
+    pub succeeded: u64,
+    pub failed: u64,
+    pub error: Option<String>,
+    /// Latest `refreshed_at` among deduped relay summaries, when any succeeded.
+    pub refreshed_at: Option<String>,
+}
+
+/// Evidence from one forced fetch used to classify a manual refresh whose
+/// `magpie_refresh` summaries are empty (legacy binary, or configured
+/// Magpie relay that produced no usable summary). Without this evidence an
+/// empty-summary fetch would be misreported as a successful refresh.
+#[derive(Debug, Clone, Default)]
+pub struct ManualRefreshEvidence {
+    /// The usage/auth command itself failed.
+    pub command_error: Option<String>,
+    /// First per-report usage error seen in this fetch, when any.
+    pub report_error: Option<String>,
+    /// A Magpie relay is configured (relay account/report present, or a
+    /// Magpie-looking named provider in config).
+    pub has_configured_magpie: bool,
+    /// At least one Magpie relay report carried actual quota windows (or a
+    /// balance) without an error.
+    pub has_valid_magpie_window: bool,
+}
+
+/// Generation-tracked manual refresh lifecycle. A generation is accepted
+/// only while none is in flight (double-click safe), and only completion of
+/// that exact generation clears the busy state, so an earlier background
+/// snapshot can never end a later manual refresh early.
+#[derive(Debug, Default)]
+pub struct ManualRefreshState {
+    next_generation: u64,
+    in_flight: Option<u64>,
+    last_outcome: Option<ManualRefreshOutcome>,
+}
+
+impl ManualRefreshState {
+    pub const fn new() -> Self {
+        Self {
+            next_generation: 0,
+            in_flight: None,
+            last_outcome: None,
+        }
+    }
+
+    /// Begin a new manual refresh. Returns its generation, or `None` when a
+    /// manual refresh is already in flight.
+    pub fn begin(&mut self) -> Option<u64> {
+        if self.in_flight.is_some() {
+            return None;
+        }
+        self.next_generation = self.next_generation.saturating_add(1).max(1);
+        self.in_flight = Some(self.next_generation);
+        Some(self.next_generation)
+    }
+
+    pub fn in_flight_generation(&self) -> Option<u64> {
+        self.in_flight
+    }
+
+    pub fn last_outcome(&self) -> Option<&ManualRefreshOutcome> {
+        self.last_outcome.as_ref()
+    }
+
+    /// Complete `generation` with the deduped relay summaries of its fetch.
+    /// Legacy-compatible entry point: an empty summary list with no command
+    /// error is classified as a (legacy) success. The poller uses
+    /// [`Self::complete_with_evidence`] so a zero-summary fetch from a
+    /// configured Magpie relay cannot masquerade as success.
+    /// Returns the recorded outcome, or `None` when `generation` is not the
+    /// in-flight generation (stale completion is ignored).
+    pub fn complete(
+        &mut self,
+        generation: u64,
+        completed_unix_ms: u64,
+        summaries: &[MagpieRefreshSummary],
+        command_error: Option<String>,
+    ) -> Option<ManualRefreshOutcome> {
+        self.complete_with_evidence(
+            generation,
+            completed_unix_ms,
+            summaries,
+            ManualRefreshEvidence {
+                command_error,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// Complete `generation` with relay summaries plus fetch evidence.
+    /// A summary with `error.is_some()` counts as incomplete even when
+    /// `failed == 0` (POST succeeded but the refetch failed): the outcome
+    /// is `PartiallyFailed` when anything succeeded, else `Failed`.
+    pub fn complete_with_evidence(
+        &mut self,
+        generation: u64,
+        completed_unix_ms: u64,
+        summaries: &[MagpieRefreshSummary],
+        evidence: ManualRefreshEvidence,
+    ) -> Option<ManualRefreshOutcome> {
+        if self.in_flight != Some(generation) {
+            return None;
+        }
+        let mut deduped: Vec<&MagpieRefreshSummary> = Vec::new();
+        for summary in summaries {
+            if !deduped.iter().any(|seen| seen.relay == summary.relay) {
+                deduped.push(summary);
+            }
+        }
+        let attempted: u64 = deduped.iter().map(|s| s.attempted).sum();
+        let succeeded: u64 = deduped.iter().map(|s| s.succeeded).sum();
+        let failed: u64 = deduped.iter().map(|s| s.failed).sum();
+        let non_empty = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
+        let command_error = non_empty(evidence.command_error);
+        let report_error = non_empty(evidence.report_error);
+        let any_summary_error = deduped.iter().any(|s| s.error.is_some());
+        let mut error = command_error
+            .clone()
+            .or_else(|| {
+                deduped
+                    .iter()
+                    .find_map(|summary| summary.error.clone())
+            })
+            .or_else(|| report_error.clone());
+        let refreshed_at = deduped
+            .iter()
+            .filter(|summary| summary.error.is_none())
+            .filter(|summary| summary.succeeded > 0)
+            .filter_map(|summary| summary.refreshed_at.clone())
+            .max();
+        let kind = if deduped.is_empty() {
+            if command_error.is_some() || report_error.is_some() {
+                ManualRefreshOutcomeKind::Failed
+            } else if evidence.has_configured_magpie && !evidence.has_valid_magpie_window {
+                if error.is_none() {
+                    // 面向用户的胶囊文案会直接展示该错误，保持简短技术描述，
+                    // 与命令级失败文案同风格。
+                    error = Some("no usable Magpie quota data returned".to_string());
+                }
+                ManualRefreshOutcomeKind::Failed
+            } else {
+                // 旧版 `jcode.exe` 兼容：未配置 Magpie，或已有无报错的
+                // 实际额度窗口报告且命令成功。
+                ManualRefreshOutcomeKind::Succeeded
+            }
+        } else if failed == 0 && !any_summary_error && command_error.is_none() {
+            ManualRefreshOutcomeKind::Succeeded
+        } else if succeeded > 0 && command_error.is_none() {
+            ManualRefreshOutcomeKind::PartiallyFailed
+        } else {
+            ManualRefreshOutcomeKind::Failed
+        };
+        let outcome = ManualRefreshOutcome {
+            generation,
+            completed_unix_ms,
+            kind,
+            has_magpie_summary: !deduped.is_empty(),
+            attempted,
+            succeeded,
+            failed,
+            error,
+            refreshed_at,
+        };
+        self.in_flight = None;
+        self.last_outcome = Some(outcome.clone());
+        Some(outcome)
+    }
+}
+
+static MANUAL_REFRESH: Mutex<ManualRefreshState> = Mutex::new(ManualRefreshState::new());
+
+fn manual_refresh_lock() -> std::sync::MutexGuard<'static, ManualRefreshState> {
+    MANUAL_REFRESH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Generation of the manual refresh currently in flight, if any.
+pub fn manual_refresh_in_flight_generation() -> Option<u64> {
+    manual_refresh_lock().in_flight_generation()
+}
+
+/// Whether a manual (forced) refresh is currently in flight.
+pub fn is_manual_refresh_in_flight() -> bool {
+    manual_refresh_in_flight_generation().is_some()
+}
+
+/// Recorded outcome of the most recently completed manual refresh, if any.
+pub fn last_manual_refresh_outcome() -> Option<ManualRefreshOutcome> {
+    manual_refresh_lock().last_outcome().cloned()
+}
+
+/// Test support: complete a begun generation without the poller thread, so
+/// UI tests that click Refresh do not leak an in-flight generation into
+/// later tests in the same process.
+#[cfg(feature = "test-support")]
+pub fn complete_manual_refresh_for_tests(
+    generation: u64,
+    summaries: &[MagpieRefreshSummary],
+    command_error: Option<String>,
+) -> Option<ManualRefreshOutcome> {
+    manual_refresh_lock().complete(generation, now_unix_ms(), summaries, command_error)
+}
+
+/// 镜像内核 `profile_name_looks_like_magpie`：名称本身或任一非字母数字
+/// 分隔的词段等于 `magpie`。
+fn provider_name_looks_like_magpie(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "magpie"
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| part == "magpie")
+}
+
+/// 镜像内核 `url_looks_like_magpie`：主机或路径含 magpie，或环回地址
+/// 使用默认端口 3425。
+fn base_url_looks_like_magpie(base_url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(base_url.trim()) else {
+        return false;
+    };
+    let host = parsed
+        .host_str()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    if host.contains("magpie") {
+        return true;
+    }
+    if parsed.path().to_ascii_lowercase().contains("/magpie") {
+        return true;
+    }
+    matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1" | "[::1]")
+        && parsed.port() == Some(3425)
+}
+
+/// 配置里是否声明了 Magpie 形态的具名供应商（内核的端点判定未对外
+/// 导出，桌面端按同一规则镜像）。`Config::load()` 的环境变量覆盖只
+/// 作用于默认供应商/模型字段，不改变 `providers` 表本身。
+fn config_has_magpie_provider() -> bool {
+    let config = jcode_base::config::Config::load();
+    config.providers.iter().any(|(name, provider)| {
+        provider_name_looks_like_magpie(name) || base_url_looks_like_magpie(&provider.base_url)
+    })
+}
+
 /// Sets `REFRESHING` on creation and clears it on drop, including panic
 /// unwind, so a failed or panicking fetch can never leave the UI stuck in
 /// the refreshing state. The flag is passed in so tests can exercise the
@@ -65,9 +394,16 @@ pub fn request_refresh() {
 
 /// Wake account feeds for an explicit user Refresh click, asking `jcode usage`
 /// to force-refresh deferred relay caches (such as Magpie `agy-cli`).
-pub fn request_force_refresh() {
+///
+/// Returns the accepted refresh generation, or `None` when a manual refresh
+/// is already in flight (the click is ignored instead of queueing a second
+/// concurrent forced fetch). The generation completes only when the poller
+/// finishes the forced fetch it triggered; see [`ManualRefreshState`].
+pub fn request_force_refresh() -> Option<u64> {
+    let generation = manual_refresh_lock().begin()?;
     FORCE_REFRESH.store(true, Ordering::SeqCst);
     request_refresh();
+    Some(generation)
 }
 
 /// One supported provider, as reported by the CLI's canonical auth report.
@@ -887,6 +1223,15 @@ impl Poller {
     }
 }
 
+/// Whether a fetched snapshot must not replace the published one: a manual
+/// (forced) refresh whose usage command failed yields only limit-less
+/// auth-only rows, which would blank the quota figures on screen. Keeping
+/// the previously published snapshot is the truthful fallback; the failure
+/// still reaches the user through the manual-refresh outcome/feedback.
+fn should_suppress_publish(manual_generation: Option<u64>, usage_error: Option<&str>) -> bool {
+    manual_generation.is_some() && usage_error.is_some()
+}
+
 fn shared_poller() -> &'static Poller {
     static POLLER: OnceLock<Poller> = OnceLock::new();
     POLLER.get_or_init(|| {
@@ -896,13 +1241,62 @@ fn shared_poller() -> &'static Poller {
                 loop {
                     let generation = *AUTH_REFRESH.0.lock().unwrap();
                     let force_refresh = FORCE_REFRESH.swap(false, Ordering::SeqCst);
+                    let manual_generation = if force_refresh {
+                        manual_refresh_in_flight_generation()
+                    } else {
+                        None
+                    };
                     let fetched = {
                         let _refreshing = RefreshingGuard::new(&REFRESHING);
                         fetch_with_options(force_refresh)
                     };
-                    if let Some(accounts) = fetched {
-                        LAST_UPDATED_UNIX_MS.store(now_unix_ms(), Ordering::SeqCst);
-                        shared_poller().publish(accounts);
+                    if let Some(manual_generation) = manual_generation {
+                        let command_error = fetched.usage_error.clone().or_else(|| {
+                            (fetched.accounts.is_none())
+                                .then(|| "account fetch failed".to_string())
+                        });
+                        // Zero-summary evidence: relays merged into the
+                        // snapshot plus Magpie-looking providers in config.
+                        // Without it, an empty `magpie_refresh` list from a
+                        // configured Magpie relay would read as success.
+                        let mut evidence = ManualRefreshEvidence {
+                            command_error,
+                            ..Default::default()
+                        };
+                        if let Some(accounts) = fetched.accounts.as_ref() {
+                            let magpie_reports: Vec<&UsageReport> = accounts
+                                .iter()
+                                .flat_map(|account| account.usage_reports.iter())
+                                .filter(|report| report.is_magpie_relay())
+                                .collect();
+                            evidence.has_configured_magpie = !magpie_reports.is_empty();
+                            evidence.report_error =
+                                magpie_reports.iter().find_map(|report| report.usage_error());
+                            evidence.has_valid_magpie_window = magpie_reports.iter().any(|report| {
+                                report.usage_error().is_none() && !report.limits.is_empty()
+                            });
+                        }
+                        evidence.has_configured_magpie =
+                            evidence.has_configured_magpie || config_has_magpie_provider();
+                        manual_refresh_lock().complete_with_evidence(
+                            manual_generation,
+                            now_unix_ms(),
+                            &fetched.magpie_refreshes,
+                            evidence,
+                        );
+                    }
+                    if let Some(accounts) = fetched.accounts {
+                        // A failed forced fetch keeps the previously published
+                        // snapshot on screen instead of replacing it with the
+                        // limit-less auth-only rows.
+                        let suppress_publish = should_suppress_publish(
+                            manual_generation,
+                            fetched.usage_error.as_deref(),
+                        );
+                        if !suppress_publish {
+                            LAST_UPDATED_UNIX_MS.store(now_unix_ms(), Ordering::SeqCst);
+                            shared_poller().publish(accounts);
+                        }
                     }
                     let _ = AUTH_REFRESH.1.wait_timeout_while(
                         AUTH_REFRESH.0.lock().unwrap(),
@@ -920,7 +1314,26 @@ fn shared_poller() -> &'static Poller {
 }
 
 pub fn fetch() -> Option<Vec<Account>> {
-    fetch_with_options(false)
+    fetch_with_options(false).accounts
+}
+
+/// One poll's result: the merged snapshot (when the auth command succeeded),
+/// the deduped per-relay Magpie refresh summaries from a forced usage fetch,
+/// and the usage command's failure reason when it did not succeed.
+struct FetchOutcome {
+    accounts: Option<Vec<Account>>,
+    magpie_refreshes: Vec<MagpieRefreshSummary>,
+    usage_error: Option<String>,
+}
+
+impl FetchOutcome {
+    fn failed(usage_error: String) -> Self {
+        Self {
+            accounts: None,
+            magpie_refreshes: Vec::new(),
+            usage_error: Some(usage_error),
+        }
+    }
 }
 
 /// Bound on each `jcode` subprocess below. These commands can reach provider
@@ -995,14 +1408,22 @@ fn output_with_timeout(
     }
 }
 
-fn fetch_with_options(force_refresh: bool) -> Option<Vec<Account>> {
+fn fetch_with_options(force_refresh: bool) -> FetchOutcome {
     let mut auth_cmd = std::process::Command::new(crate::platform::companion_executable("jcode"));
     crate::platform::no_console_window(&mut auth_cmd).args(["auth", "status", "--json"]);
-    let output = output_with_timeout(&mut auth_cmd, ACCOUNT_COMMAND_TIMEOUT).ok()?;
+    let output = match output_with_timeout(&mut auth_cmd, ACCOUNT_COMMAND_TIMEOUT) {
+        Ok(output) => output,
+        Err(error) => return FetchOutcome::failed(format!("jcode auth status failed: {error}")),
+    };
     if !output.status.success() {
-        return None;
+        return FetchOutcome::failed(format!(
+            "jcode auth status exited with {}",
+            output.status
+        ));
     }
-    let mut accounts = parse(&String::from_utf8_lossy(&output.stdout))?;
+    let Some(mut accounts) = parse(&String::from_utf8_lossy(&output.stdout)) else {
+        return FetchOutcome::failed("jcode auth status returned unreadable output".into());
+    };
     let mut usage_cmd = std::process::Command::new(
         crate::platform::companion_executable("jcode"),
     );
@@ -1010,13 +1431,26 @@ fn fetch_with_options(force_refresh: bool) -> Option<Vec<Account>> {
     if force_refresh {
         usage_cmd.env("JCODE_USAGE_FORCE_REFRESH", "1");
     }
-    if let Ok(output) = output_with_timeout(&mut usage_cmd, ACCOUNT_COMMAND_TIMEOUT)
-        && output.status.success()
-    {
-        merge_usage(&mut accounts, &String::from_utf8_lossy(&output.stdout));
+    let mut magpie_refreshes = Vec::new();
+    let mut usage_error = None;
+    match output_with_timeout(&mut usage_cmd, ACCOUNT_COMMAND_TIMEOUT) {
+        Ok(output) if output.status.success() => {
+            magpie_refreshes =
+                merge_usage(&mut accounts, &String::from_utf8_lossy(&output.stdout));
+        }
+        Ok(output) => {
+            usage_error = Some(format!("jcode usage exited with {}", output.status));
+        }
+        Err(error) => {
+            usage_error = Some(format!("jcode usage failed: {error}"));
+        }
     }
-    merge_local_usage(&mut accounts);
-    Some(accounts)
+    merge_local_usage(&mut accounts, &magpie_refreshes, force_refresh);
+    FetchOutcome {
+        accounts: Some(accounts),
+        magpie_refreshes,
+        usage_error,
+    }
 }
 
 /// Parse the complete CLI catalog, with connected providers first.
@@ -1051,7 +1485,7 @@ pub fn parse(json: &str) -> Option<Vec<Account>> {
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn merge_usage_for_tests(accounts: &mut Vec<Account>, json: &str) {
-    merge_usage(accounts, json)
+    let _ = merge_usage(accounts, json);
 }
 
 fn pretty_magpie_display_name(profile: &str) -> String {
@@ -1095,15 +1529,18 @@ fn prune_stale_relay_duplicates(account: &mut Account) {
 /// The usage schema predates stable provider ids, so names are normalized here.
 /// Upstream reports emitted by Magpie relays stay isolated under dedicated
 /// quota-only relay accounts so they never collide with direct OAuth logins.
-fn merge_usage(accounts: &mut Vec<Account>, json: &str) {
+fn merge_usage(accounts: &mut Vec<Account>, json: &str) -> Vec<MagpieRefreshSummary> {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
-        return;
+        return Vec::new();
     };
     let Some(providers) = value.get("providers").and_then(|value| value.as_array()) else {
-        return;
+        return Vec::new();
     };
 
     let mut touched_relay_ids: Vec<String> = Vec::new();
+    // One summary per relay: the kernel repeats the same object on every
+    // entry that relay produced, so later duplicates are dropped here.
+    let mut refresh_summaries: Vec<MagpieRefreshSummary> = Vec::new();
     for provider in providers {
         let Some(provider_name) = provider
             .get("provider_name")
@@ -1111,6 +1548,7 @@ fn merge_usage(accounts: &mut Vec<Account>, json: &str) {
         else {
             continue;
         };
+        let magpie_refresh_raw = provider.get("magpie_refresh").cloned();
         let extra_info: Vec<(String, String)> = provider
             .get("extra_info")
             .and_then(|value| value.as_array())
@@ -1196,11 +1634,32 @@ fn merge_usage(accounts: &mut Vec<Account>, json: &str) {
                 });
             }
             if !touched_relay_ids.contains(&relay_id) {
-                touched_relay_ids.push(relay_id);
+                touched_relay_ids.push(relay_id.clone());
+            }
+            if let Some(raw) = &magpie_refresh_raw {
+                if let Some(summary) = MagpieRefreshSummary::parse(relay_id.clone(), raw) {
+                    if !refresh_summaries
+                        .iter()
+                        .any(|seen| seen.relay == summary.relay)
+                    {
+                        refresh_summaries.push(summary);
+                    }
+                }
             }
             continue;
         }
 
+        if let Some(raw) = &magpie_refresh_raw {
+            let relay_key = provider_name.trim().to_ascii_lowercase();
+            if let Some(summary) = MagpieRefreshSummary::parse(relay_key, raw) {
+                if !refresh_summaries
+                    .iter()
+                    .any(|seen| seen.relay == summary.relay)
+                {
+                    refresh_summaries.push(summary);
+                }
+            }
+        }
         let Some(account) = accounts.iter_mut().find(|account| {
             !account.is_relay_quota_only() && usage_provider_matches(account, provider_name)
         }) else {
@@ -1236,6 +1695,7 @@ fn merge_usage(accounts: &mut Vec<Account>, json: &str) {
         }
         accounts.sort_by_key(|account| !account.available());
     }
+    refresh_summaries
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1494,11 +1954,11 @@ fn local_usage_report(
 /// Antigravity and OpenCode Go accounts. The Magpie relay's older cached
 /// snapshots are replaced so the quota monitor shows one truthful row per
 /// provider. Missing or unreadable caches leave the CLI data untouched.
-fn merge_local_usage(accounts: &mut Vec<Account>) {
+fn merge_local_usage(accounts: &mut Vec<Account>, refresh_summaries: &[MagpieRefreshSummary], force_refresh: bool) {
     let Some(cache_dir) = t3_cache_dir() else {
         return;
     };
-    merge_local_usage_from(accounts, &cache_dir, now_unix_ms());
+    merge_local_usage_from(accounts, &cache_dir, now_unix_ms(), refresh_summaries, force_refresh);
 }
 
 /// Parse `jcode usage` relative snapshot labels (`just now`, `12m ago`,
@@ -1538,8 +1998,12 @@ fn parse_relative_age_ms(label: &str) -> Option<u64> {
 
 /// Freshest age (ms) among live Magpie relay reports for `slugs`. A report
 /// without a cached-snapshot label came straight from the live CLI fetch
-/// in this poll, so its age is zero.
-fn relay_upstream_age_ms(accounts: &[Account], slugs: &[&str]) -> Option<u64> {
+/// in this poll, so its age is zero — except on a forced refresh, where a
+/// failed refetch can leave kernel cached-fallback reports whose `as_of`
+/// is optional; there a missing label means unknown age and must never be
+/// misjudged as freshest (age 0) over a newer T3 cache snapshot. Truly
+/// refreshed forced data is protected by `relay_refresh_is_authoritative`.
+fn relay_upstream_age_ms(accounts: &[Account], slugs: &[&str], force_refresh: bool) -> Option<u64> {
     let mut best: Option<u64> = None;
     for account in accounts.iter().filter(|a| a.is_relay_quota_only()) {
         for report in &account.usage_reports {
@@ -1552,8 +2016,10 @@ fn relay_upstream_age_ms(accounts: &[Account], slugs: &[&str]) -> Option<u64> {
                 continue;
             }
             let age = match report.cached_snapshot() {
-                // No cached-snapshot label: straight from the live CLI
-                // fetch in this poll, so truly fresh.
+                // No label on a forced refresh: age unknown (see above),
+                // never treated as 0. On a normal poll the report was just
+                // live-fetched by the CLI in this poll, so it is fresh.
+                None if force_refresh => continue,
                 None => 0,
                 // A label exists but does not parse: age is unknown, so
                 // never misjudge it fresher than a dated snapshot.
@@ -1590,12 +2056,65 @@ fn relay_upstream_is_fresher(
     slugs: &[&str],
     checked_at: Option<&str>,
     now_ms: u64,
+    force_refresh: bool,
 ) -> bool {
-    relay_upstream_age_ms(accounts, slugs)
+    relay_upstream_age_ms(accounts, slugs, force_refresh)
         .is_some_and(|age| age <= t3_checked_age_ms(checked_at, now_ms))
 }
 
-fn merge_local_usage_from(accounts: &mut Vec<Account>, cache_dir: &Path, now_ms: u64) {
+/// True when a relay upstream in this very fetch was really pulled from
+/// Magpie (an authoritative `magpie_refresh` summary for its relay:
+/// `succeeded > 0`, no error, refetch timestamp present). Such a snapshot
+/// is authoritative: a T3 local cache whose `checkedAt` happens to be newer
+/// must never overwrite or strip it, whatever the timestamps say. A POST
+/// that succeeded but whose refetch failed is not authoritative.
+fn relay_refresh_is_authoritative(
+    accounts: &[Account],
+    slugs: &[&str],
+    refresh_summaries: &[MagpieRefreshSummary],
+) -> bool {
+    if !refresh_summaries
+        .iter()
+        .any(|summary| summary.is_authoritative())
+    {
+        return false;
+    }
+    for account in accounts.iter().filter(|a| a.is_relay_quota_only()) {
+        for report in &account.usage_reports {
+            let Some(slug) = report.magpie_provider_slug() else {
+                continue;
+            };
+            if !slugs.contains(&slug.trim().to_ascii_lowercase().as_str())
+                || (report.limits.is_empty() && report.balance_summary().is_none())
+            {
+                continue;
+            }
+            let profile = report
+                .magpie_relay_profile()
+                .map(|value| value.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let relay_keys = [
+                account.id.clone(),
+                profile.clone(),
+                format!("magpie:{profile}"),
+            ];
+            if refresh_summaries.iter().any(|summary| {
+                summary.is_authoritative() && relay_keys.contains(&summary.relay)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn merge_local_usage_from(
+    accounts: &mut Vec<Account>,
+    cache_dir: &Path,
+    now_ms: u64,
+    refresh_summaries: &[MagpieRefreshSummary],
+    force_refresh: bool,
+) {
     let antigravity = read_t3_usage_limits(&cache_dir.join("antigravity.json"));
     let opencode = read_t3_usage_limits(&cache_dir.join("opencode.json"));
     let antigravity_limits = antigravity
@@ -1614,12 +2133,18 @@ fn merge_local_usage_from(accounts: &mut Vec<Account>, cache_dir: &Path, now_ms:
     if has_live_antigravity {
         strip_relay_upstreams(accounts, &["agy-cli", "agy", "antigravity"]);
     } else if antigravity_limits.is_some()
-        && relay_upstream_is_fresher(
+        && (relay_refresh_is_authoritative(
             accounts,
             &["agy-cli", "agy", "antigravity"],
-            antigravity.as_ref().and_then(|usage| usage.checked_at.as_deref()),
-            now_ms,
+            refresh_summaries,
         )
+            || relay_upstream_is_fresher(
+                accounts,
+                &["agy-cli", "agy", "antigravity"],
+                antigravity.as_ref().and_then(|usage| usage.checked_at.as_deref()),
+                now_ms,
+                force_refresh,
+            ))
     {
         // Live Magpie/CLI upstream quota is fresher than the T3 snapshot:
         // keep the relay upstream and do not create/overwrite a dedicated
@@ -1652,12 +2177,18 @@ fn merge_local_usage_from(accounts: &mut Vec<Account>, cache_dir: &Path, now_ms:
     if has_live_opencode {
         strip_relay_upstreams(accounts, &["opencode-go", "opencode"]);
     } else if opencode_limits.is_some()
-        && relay_upstream_is_fresher(
+        && (relay_refresh_is_authoritative(
             accounts,
             &["opencode-go", "opencode"],
-            opencode.as_ref().and_then(|usage| usage.checked_at.as_deref()),
-            now_ms,
+            refresh_summaries,
         )
+            || relay_upstream_is_fresher(
+                accounts,
+                &["opencode-go", "opencode"],
+                opencode.as_ref().and_then(|usage| usage.checked_at.as_deref()),
+                now_ms,
+                force_refresh,
+            ))
     {
         // Live Magpie/CLI OpenCode Go quota wins over the T3 snapshot.
     } else if let Some(limits) = opencode_limits {
@@ -3002,10 +3533,22 @@ mod tests {
         let was_refreshing = REFRESHING.load(Ordering::SeqCst);
         let was_force = FORCE_REFRESH.load(Ordering::SeqCst);
         FORCE_REFRESH.store(false, Ordering::SeqCst);
-        request_force_refresh();
+        let generation = request_force_refresh().expect("manual refresh begins");
+        assert_eq!(manual_refresh_in_flight_generation(), Some(generation));
+        // A second click while in flight is rejected instead of queueing.
+        assert_eq!(request_force_refresh(), None);
         assert!(FORCE_REFRESH.swap(was_force, Ordering::SeqCst));
         assert!(is_refreshing());
         REFRESHING.store(was_refreshing, Ordering::SeqCst);
+        // Complete the generation so later tests are not blocked by it.
+        let completed = manual_refresh_lock().complete(
+            generation,
+            now_unix_ms(),
+            &[],
+            None,
+        );
+        assert_eq!(completed.map(|outcome| outcome.generation), Some(generation));
+        assert_eq!(manual_refresh_in_flight_generation(), None);
 
         let report = UsageReport {
             provider_name: "Antigravity (q***4@gmail.com) [Magpie] ✦".into(),
@@ -3015,6 +3558,392 @@ mod tests {
             banked_reset: None,
         };
         assert_eq!(report.cached_snapshot(), Some("12m ago"));
+    }
+
+    #[test]
+    fn failed_manual_refresh_does_not_publish_over_cached_snapshot() {
+        // 强制刷新失败时 usage 命令失败，只剩 auth 行（无额度）；该快照
+        // 不得发布覆盖已缓存的旧额度快照。
+        fn account(id: &str, with_limit: bool) -> Account {
+            Account {
+                id: id.into(),
+                display_name: id.into(),
+                status: "available".into(),
+                auth_kind: "OAuth".into(),
+                method: "OAuth".into(),
+                limits: if with_limit {
+                    vec![UsageLimit { name: "5h".into(), usage_percent: 42.0, reset_in: None }]
+                } else {
+                    Vec::new()
+                },
+                usage_reports: Vec::new(),
+            }
+        }
+        let cached = vec![account("claude", true)];
+        let limitless = vec![account("claude", false)];
+        let (tx, rx) = channel();
+        let poller = Poller {
+            subscribers: Mutex::new(vec![tx]),
+            latest: Mutex::new(Some(cached.clone())),
+        };
+        // 手动刷新 + usage 失败：抑制发布，旧快照原样保留且不下发。
+        let usage_error = Some("jcode usage exited with exit code: 1");
+        assert!(should_suppress_publish(Some(7), usage_error));
+        if !should_suppress_publish(Some(7), usage_error) {
+            poller.publish(limitless.clone());
+        }
+        assert_eq!(poller.latest.lock().unwrap().as_ref(), Some(&cached));
+        assert!(rx.try_recv().is_err(), "suppressed snapshot must not be delivered");
+        // 对照：非手动轮询失败、或手动刷新成功时照常发布。
+        assert!(!should_suppress_publish(None, usage_error));
+        assert!(!should_suppress_publish(Some(7), None));
+        poller.publish(limitless.clone());
+        assert_eq!(poller.latest.lock().unwrap().as_ref(), Some(&limitless));
+        assert_eq!(rx.try_recv().unwrap(), limitless);
+    }
+
+    fn summary(relay: &str, attempted: u64, succeeded: u64, failed: u64) -> MagpieRefreshSummary {
+        MagpieRefreshSummary {
+            relay: relay.into(),
+            attempted,
+            succeeded,
+            failed,
+            error: (failed > 0).then(|| "HTTP 503".to_string()),
+            refreshed_at: (succeeded > 0).then(|| "2026-12-24T06:07:30Z".to_string()),
+        }
+    }
+
+    #[test]
+    fn manual_refresh_state_rejects_double_click_and_stale_completion() {
+        let mut state = ManualRefreshState::new();
+        let generation = state.begin().expect("first click begins");
+        assert_eq!(state.begin(), None, "double-click must not queue a second fetch");
+        assert_eq!(state.in_flight_generation(), Some(generation));
+        // Completion for a different generation is ignored.
+        assert!(state
+            .complete(generation + 1, 1000, &[], None)
+            .is_none());
+        assert_eq!(state.in_flight_generation(), Some(generation));
+        let outcome = state
+            .complete(generation, 1000, &[], None)
+            .expect("matching completion records outcome");
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Succeeded);
+        assert!(!outcome.has_magpie_summary);
+        assert_eq!(state.in_flight_generation(), None);
+        assert_eq!(state.last_outcome(), Some(&outcome));
+        assert!(state.begin().is_some(), "next refresh may begin after completion");
+    }
+
+    #[test]
+    fn manual_refresh_outcome_classifies_magpie_summaries() {
+        let mut state = ManualRefreshState::new();
+
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete(generation, 1000, &[summary("magpie", 4, 4, 0)], None)
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Succeeded);
+        assert_eq!((outcome.succeeded, outcome.attempted), (4, 4));
+        assert_eq!(outcome.refreshed_at.as_deref(), Some("2026-12-24T06:07:30Z"));
+
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete(generation, 1000, &[summary("magpie", 5, 3, 2)], None)
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::PartiallyFailed);
+        assert_eq!(outcome.error.as_deref(), Some("HTTP 503"));
+
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete(generation, 1000, &[summary("magpie", 2, 0, 2)], None)
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+        assert_eq!(outcome.refreshed_at, None);
+
+        // Command-level failure with no relay summary is a failure, not a silent success.
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete(generation, 1000, &[], Some("jcode usage exited with exit code: 1".into()))
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+        assert_eq!(outcome.error.as_deref(), Some("jcode usage exited with exit code: 1"));
+    }
+
+    #[test]
+    fn manual_refresh_post_success_refetch_failure_is_partial_not_success() {
+        // H1: POST 成功但回拉失败时 `failed` 仍为 0、`error` 有值、
+        // `refreshed_at` 被清零；不得按 `failed == 0` 误报成功。
+        let refetch_failed = MagpieRefreshSummary {
+            relay: "magpie".into(),
+            attempted: 2,
+            succeeded: 2,
+            failed: 0,
+            error: Some("refetch failed".into()),
+            refreshed_at: None,
+        };
+        assert!(!refetch_failed.is_authoritative());
+        let mut state = ManualRefreshState::new();
+        let generation = state.begin().unwrap();
+        let outcome = state.complete(generation, 1000, &[refetch_failed.clone()], None).unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::PartiallyFailed);
+        assert_eq!(outcome.refreshed_at, None);
+        assert_eq!(outcome.error.as_deref(), Some("refetch failed"));
+
+        // 一例都没刷成且回拉失败：Failed。
+        let mut none_succeeded = refetch_failed;
+        none_succeeded.succeeded = 0;
+        let generation = state.begin().unwrap();
+        let outcome = state.complete(generation, 1000, &[none_succeeded], None).unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+    }
+
+    #[test]
+    fn magpie_summary_authoritative_requires_success_no_error_and_timestamp() {
+        let clean = summary("magpie", 1, 1, 0);
+        assert!(clean.is_authoritative());
+        let mut no_timestamp = clean.clone();
+        no_timestamp.refreshed_at = None;
+        assert!(!no_timestamp.is_authoritative());
+        let mut with_error = clean.clone();
+        with_error.error = Some("boom".into());
+        assert!(!with_error.is_authoritative());
+        let mut zero_succeeded = clean;
+        zero_succeeded.succeeded = 0;
+        assert!(!zero_succeeded.is_authoritative());
+    }
+
+    #[test]
+    fn zero_zero_zero_terminal_row_with_error_is_kept_and_failed() {
+        // 内核终局行：`force_refresh` 无可刷新目标时返回全零但带 error，
+        // 不得在解析阶段被当作无信息行丢弃。
+        let value: serde_json::Value = serde_json::json!({
+            "attempted": 0, "succeeded": 0, "failed": 0,
+            "error": "no refreshable quota targets", "refreshed_at": null
+        });
+        let parsed = MagpieRefreshSummary::parse("magpie".into(), &value)
+            .expect("0/0/0 with error must be kept");
+        assert_eq!((parsed.attempted, parsed.succeeded, parsed.failed), (0, 0, 0));
+        assert_eq!(parsed.error.as_deref(), Some("no refreshable quota targets"));
+        assert_eq!(parsed.refreshed_at, None);
+        assert!(!parsed.is_authoritative());
+        // 无 error 的 0/0/0（后台轮询）仍按旧行为丢弃。
+        let bare: serde_json::Value = serde_json::json!({
+            "attempted": 0, "succeeded": 0, "failed": 0, "refreshed_at": null
+        });
+        assert!(MagpieRefreshSummary::parse("magpie".into(), &bare).is_none());
+        // 分类为 Failed，内核错误原文透传，不合成桌面自造文案。
+        let mut state = ManualRefreshState::new();
+        let generation = state.begin().unwrap();
+        let outcome = state.complete(generation, 1000, &[parsed], None).unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+        assert_eq!(outcome.error.as_deref(), Some("no refreshable quota targets"));
+        assert_eq!((outcome.attempted, outcome.succeeded, outcome.failed), (0, 0, 0));
+        assert!(outcome.has_magpie_summary);
+        assert_eq!(outcome.refreshed_at, None);
+    }
+
+    #[test]
+    fn manual_refresh_zero_summary_uses_fetch_evidence() {
+        let mut state = ManualRefreshState::new();
+        // 已配置 Magpie 但本次没有返回任何真实额度窗口（含旧版二进制
+        // 完全没有该字段且没有可用的报告）：不得伪装成功。
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete_with_evidence(
+                generation,
+                1000,
+                &[],
+                ManualRefreshEvidence {
+                    has_configured_magpie: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+        assert!(outcome.error.is_some());
+        assert!(!outcome.has_magpie_summary);
+
+        // 已配置且已有无报错的实际窗口（旧版兼容路径）：允许成功。
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete_with_evidence(
+                generation,
+                1000,
+                &[],
+                ManualRefreshEvidence {
+                    has_configured_magpie: true,
+                    has_valid_magpie_window: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Succeeded);
+
+        // 未配置 Magpie 的旧版二进制且命令成功：仍按旧行为成功。
+        let generation = state.begin().unwrap();
+        let outcome = state.complete_with_evidence(generation, 1000, &[], ManualRefreshEvidence::default()).unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Succeeded);
+
+        // 报告级错误（无摘要）：Failed 并保留错误文本。
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete_with_evidence(
+                generation,
+                1000,
+                &[],
+                ManualRefreshEvidence {
+                    has_configured_magpie: true,
+                    report_error: Some("upstream 503".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+        assert_eq!(outcome.error.as_deref(), Some("upstream 503"));
+
+        // 命令级错误（INITIAL GET 失败，无摘要）：Failed。
+        let generation = state.begin().unwrap();
+        let outcome = state
+            .complete_with_evidence(
+                generation,
+                1000,
+                &[],
+                ManualRefreshEvidence {
+                    command_error: Some("jcode usage failed".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::Failed);
+    }
+
+    #[test]
+    fn relay_authoritative_ignores_refetch_failed_summary() {
+        let account = Account {
+            id: "magpie".into(),
+            display_name: "Magpie".into(),
+            status: "available".into(),
+            auth_kind: MAGPIE_RELAY_AUTH_KIND.into(),
+            method: "Magpie relay".into(),
+            limits: Vec::new(),
+            usage_reports: vec![UsageReport {
+                provider_name: "Antigravity [Magpie]".into(),
+                account_label: None,
+                limits: vec![UsageLimit {
+                    name: "Gemini".into(),
+                    usage_percent: 10.0,
+                    reset_in: None,
+                }],
+                extra_info: vec![
+                    (MAGPIE_RELAY_KEY.into(), "magpie".into()),
+                    (MAGPIE_PROVIDER_KEY.into(), "agy-cli".into()),
+                ],
+                banked_reset: None,
+            }],
+        };
+        let accounts = [account];
+        let clean = summary("magpie", 1, 1, 0);
+        assert!(relay_refresh_is_authoritative(&accounts, &["agy-cli"], &[clean]));
+        // POST 成功但回拉失败：不能把本地 T3 缓存挡在权威快照之外。
+        let refetch_failed = MagpieRefreshSummary {
+            error: Some("refetch failed".into()),
+            refreshed_at: None,
+            ..summary("magpie", 1, 1, 0)
+        };
+        assert!(!relay_refresh_is_authoritative(
+            &accounts,
+            &["agy-cli"],
+            &[refetch_failed]
+        ));
+    }
+
+    #[test]
+    fn merge_usage_dedupes_magpie_refresh_per_relay() {
+        let mut accounts = parse(
+            r#"{"providers":[
+                {"id":"antigravity","display_name":"Google (Antigravity)","status":"available","auth_kind":"OAuth","method":"OAuth"}
+            ]}"#,
+        )
+        .unwrap();
+        let json = r#"{"providers":[
+            {"provider_name":"Antigravity [Magpie]","limits":[{"name":"5h","usage_percent":10.0,"reset_in":null}],
+             "extra_info":[["Magpie relay","magpie"],["Magpie provider","agy-cli"]],
+             "magpie_refresh":{"attempted":5,"succeeded":3,"failed":2,"error":"HTTP 503","refreshed_at":"2026-12-24T06:07:30Z"}},
+            {"provider_name":"OpenCode Go [Magpie]","limits":[{"name":"5h","usage_percent":20.0,"reset_in":null}],
+             "extra_info":[["Magpie relay","magpie"],["Magpie provider","opencode-go"]],
+             "magpie_refresh":{"attempted":5,"succeeded":3,"failed":2,"error":"HTTP 503","refreshed_at":"2026-12-24T06:07:30Z"}},
+            {"provider_name":"WorkBuddy [Magpie]","limits":[{"name":"Total","usage_percent":30.0,"reset_in":null}],
+             "extra_info":[["Magpie relay","other"],["Magpie provider","workbuddy"]],
+             "magpie_refresh":{"attempted":1,"succeeded":1,"failed":0,"refreshed_at":"2026-12-24T06:07:31Z"}}
+        ]}"#;
+        let summaries = merge_usage(&mut accounts, json);
+        assert_eq!(summaries.len(), 2, "same relay entries must not duplicate the summary");
+        let mut state = ManualRefreshState::new();
+        let generation = state.begin().unwrap();
+        let outcome = state.complete(generation, 1000, &summaries, None).unwrap();
+        assert_eq!((outcome.attempted, outcome.succeeded, outcome.failed), (6, 4, 2));
+        assert_eq!(outcome.kind, ManualRefreshOutcomeKind::PartiallyFailed);
+
+        // Missing field (legacy binary / background poll) yields no summaries.
+        let mut accounts = parse(
+            r#"{"providers":[
+                {"id":"claude","display_name":"Claude","status":"available","auth_kind":"OAuth","method":"OAuth"}
+            ]}"#,
+        )
+        .unwrap();
+        let summaries = merge_usage(
+            &mut accounts,
+            r#"{"providers":[{"provider_name":"Claude","limits":[{"name":"5h","usage_percent":1.0,"reset_in":null}],"extra_info":[]}]}"#,
+        );
+        assert!(summaries.is_empty());
+    }
+
+    #[test]
+    fn forced_magpie_snapshot_is_not_overwritten_by_newer_t3_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path();
+        // T3 checked one minute ago, relay snapshot label says 2h ago: by
+        // timestamps alone T3 would win and strip the relay upstream.
+        std::fs::write(
+            cache.join("antigravity.json"),
+            r#"{"usageLimits":{"checkedAt":"2026-12-22T09:54:04.000Z","windows":[
+                {"id":"gemini-5h","kind":"session","label":"Session","usedPercent":99.0}
+            ]}}"#,
+        )
+        .unwrap();
+        let mut accounts = parse(
+            r#"{"providers":[
+                {"id":"antigravity","display_name":"Google (Antigravity)","status":"not_configured","auth_kind":"OAuth","method":"OAuth"}
+            ]}"#,
+        )
+        .unwrap();
+        accounts.push(Account {
+            id: "magpie".into(),
+            display_name: "Magpie".into(),
+            status: "available".into(),
+            auth_kind: MAGPIE_RELAY_AUTH_KIND.into(),
+            method: "Magpie relay".into(),
+            limits: vec![UsageLimit { name: "Gemini · 7 days".into(), usage_percent: 65.0, reset_in: None }],
+            usage_reports: vec![UsageReport {
+                provider_name: "Antigravity [Magpie]".into(),
+                account_label: None,
+                limits: vec![UsageLimit { name: "Gemini · 7 days".into(), usage_percent: 65.0, reset_in: None }],
+                extra_info: vec![
+                    (MAGPIE_RELAY_KEY.into(), "magpie".into()),
+                    (MAGPIE_PROVIDER_KEY.into(), "agy-cli".into()),
+                    (USAGE_CACHED_SNAPSHOT_KEY.into(), "2h ago".into()),
+                ],
+                banked_reset: None,
+            }],
+        });
+        let now = parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap();
+        let summaries = vec![summary("magpie", 1, 1, 0)];
+        merge_local_usage_from(&mut accounts, cache, now, &summaries, true);
+        let magpie = accounts.iter().find(|account| account.id == "magpie").expect("relay kept");
+        assert_eq!(magpie.usage_reports.len(), 1);
+        assert_eq!(magpie.limits[0].usage_percent, 65.0);
+        let antigravity = accounts.iter().find(|account| account.id == "antigravity").unwrap();
+        assert!(antigravity.limits.is_empty(), "newer T3 cache must not overwrite the forced Magpie snapshot");
     }
 
     #[test]
@@ -3078,7 +4007,7 @@ mod tests {
             ],
         });
         let now = parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap();
-        merge_local_usage_from(&mut accounts, cache, now);
+        merge_local_usage_from(&mut accounts, cache, now, &[], false);
         assert!(!accounts.iter().any(|account| account.id == "magpie"));
         let antigravity = accounts.iter().find(|account| account.id == "antigravity").unwrap();
         let names: Vec<_> = antigravity.limits.iter().map(|limit| limit.name.as_str()).collect();
@@ -3126,7 +4055,7 @@ mod tests {
             banked_reset: None,
         }];
         let now = parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap();
-        merge_local_usage_from(&mut accounts, cache, now);
+        merge_local_usage_from(&mut accounts, cache, now, &[], false);
         let antigravity = accounts.iter().find(|account| account.id == "antigravity").unwrap();
         assert_eq!(antigravity.limits.len(), 1);
         assert_eq!(antigravity.limits[0].usage_percent, 4.0);
@@ -3194,7 +4123,7 @@ mod tests {
             ],
         });
         let now = parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap();
-        merge_local_usage_from(&mut accounts, cache, now);
+        merge_local_usage_from(&mut accounts, cache, now, &[], false);
 
         // Relay account and both live upstreams survive; the stale T3 rows
         // neither strip them nor create dedicated local accounts.
@@ -3216,7 +4145,7 @@ mod tests {
     }
 
     #[test]
-    fn relay_upstream_age_distinguishes_missing_from_unparseable_snapshot() {
+    fn relay_upstream_age_missing_label_depends_on_force_refresh() {
         fn relay_account(snapshot: Option<&str>) -> Account {
             let mut extra_info = vec![
                 (MAGPIE_RELAY_KEY.into(), "magpie".into()),
@@ -3245,20 +4174,30 @@ mod tests {
                 }],
             }
         }
-        // No cached-snapshot label: live fetch, truly fresh.
+        // 无标签：普通轮询是本轮实时拉取，age 0；强制刷新时回拉失败
+        // 残留的缓存报告可能无标签，年龄未知、不得当 age 0 压过 T3。
         let live = [relay_account(None)];
-        assert_eq!(relay_upstream_age_ms(&live, &["agy-cli"]), Some(0));
+        assert_eq!(relay_upstream_age_ms(&live, &["agy-cli"], false), Some(0));
+        assert_eq!(relay_upstream_age_ms(&live, &["agy-cli"], true), None);
+        assert!(!relay_upstream_is_fresher(
+            &live,
+            &["agy-cli"],
+            Some("2026-12-22T09:49:56.000Z"),
+            parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap(),
+            true,
+        ));
         // Parseable label keeps its age.
         let cached = [relay_account(Some("12m ago"))];
-        assert_eq!(relay_upstream_age_ms(&cached, &["agy-cli"]), Some(12 * 60_000));
+        assert_eq!(relay_upstream_age_ms(&cached, &["agy-cli"], true), Some(12 * 60_000));
         // Unparseable label: unknown age, never misjudged as freshest.
         let unknown = [relay_account(Some("sometime last week"))];
-        assert_eq!(relay_upstream_age_ms(&unknown, &["agy-cli"]), None);
+        assert_eq!(relay_upstream_age_ms(&unknown, &["agy-cli"], false), None);
         assert!(!relay_upstream_is_fresher(
             &unknown,
             &["agy-cli"],
             Some("2026-12-22T09:49:56.000Z"),
             parse_utc_timestamp_ms("2026-12-22T09:55:04.000Z").unwrap(),
+            false,
         ));
     }
 }

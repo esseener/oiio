@@ -691,6 +691,7 @@ impl Workspace {
                     cx,
                 );
                 panel.input = input;
+                panel.refresh_input_handles(cx);
                 panel
             });
             let width_fraction = 0.5;

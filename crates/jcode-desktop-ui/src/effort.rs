@@ -218,6 +218,7 @@ pub(crate) fn label(effort: &str) -> &str {
         "high" => "High",
         "xhigh" => "xHigh",
         "max" => "Max",
+        "persistent" => "Persistent",
         "swarm" => "Swarm",
         "swarm-deep" => "Swarm Deep",
         other => other,

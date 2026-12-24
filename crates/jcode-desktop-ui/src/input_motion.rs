@@ -432,6 +432,17 @@ impl CaretMotion {
         self.start = now;
         self.last = now;
         self.animating = self.distance_to_target() > 0.001;
+        if settings.style.uses_spring() && self.animating {
+            // First-frame kick: the edit frame itself used to freeze the
+            // caret at its old spot (retarget set `last = now`, then the
+            // same-frame `frame(now)` hit dt == 0), so typing/deleting
+            // felt a frame late. Advance one 8ms spring substep toward the
+            // new target and rewind the clock, so this frame already shows
+            // the caret starting to glide -- a few pixels, never a snap to
+            // the target, and the 16ms glide cadence is unchanged.
+            self.advance(now + Duration::from_millis(8), settings, reduced);
+            self.last = now;
+        }
         if !settings.style.uses_spring() {
             self.vel_x = 0.0;
             self.vel_y = 0.0;
@@ -661,7 +672,13 @@ mod tests {
         let mut saw_trail = false;
         let mut saw_stretch = false;
         let mut frame = motion.frame(now, settings, false);
-        assert_eq!(frame.position, point(px(0.), px(0.)), "must not snap on typing");
+        // Not a snap (the old dt == 0 freeze at 0 is also gone): the first
+        // frame already starts gliding toward the target.
+        let first_x = f32::from(frame.position.x);
+        assert!(
+            first_x > 0.0 && first_x < 24.0,
+            "first frame must start gliding without snapping: {first_x}"
+        );
         for step in 1..=120 {
             let t = now + Duration::from_millis(step * 16);
             frame = motion.frame(t, settings, false);
@@ -677,6 +694,53 @@ mod tests {
         assert_eq!(frame.position, point(px(24.), px(0.)));
         assert_eq!(frame.width, 2.0);
         assert_eq!(frame.trails[0].2, 0.0);
+    }
+
+    #[test]
+    fn spring_liquid_first_frame_moves_on_typing_and_deleting() {
+        let now = Instant::now();
+        let settings = caret_settings(crate::config::CaretStyle::SpringLiquid);
+        let mut motion = CaretMotion::new(point(px(0.), px(0.)), now);
+        // Typing: the edit frame itself must already move toward the target.
+        motion.retarget(point(px(24.), px(0.)), px(18.), now, settings, false);
+        let typed = f32::from(motion.frame(now, settings, false).position.x);
+        assert!(typed > 0.0 && typed < 24.0, "typing first frame: {typed}");
+        // Rapid retype in the same instant keeps advancing, still no snap.
+        motion.retarget(point(px(36.), px(0.)), px(18.), now, settings, false);
+        let retyped = f32::from(motion.frame(now, settings, false).position.x);
+        assert!(retyped > typed && retyped < 36.0, "retype first frame: {retyped}");
+        // Settle at the typed position, then delete backwards: the delete
+        // frame itself must already move left toward the new target.
+        let mut frame = motion.frame(now, settings, false);
+        for step in 1..=120 {
+            frame = motion.frame(now + Duration::from_millis(step * 16), settings, false);
+            if !frame.animating { break; }
+        }
+        assert_eq!(frame.position, point(px(36.), px(0.)));
+        motion.retarget(point(px(12.), px(0.)), px(18.), now, settings, false);
+        let deleted = f32::from(motion.frame(now, settings, false).position.x);
+        assert!(deleted < 36.0 && deleted > 12.0, "delete first frame: {deleted}");
+        for step in 1..=120 {
+            frame = motion.frame(now + Duration::from_millis(step * 16), settings, false);
+            let x = f32::from(frame.position.x);
+            assert!(x >= 11.0, "delete glide overshot wildly: {x}");
+            if !frame.animating { break; }
+        }
+        assert!(!frame.animating);
+        assert_eq!(frame.position, point(px(12.), px(0.)));
+    }
+
+    #[test]
+    fn classic_retarget_has_no_first_frame_kick() {
+        let now = Instant::now();
+        let settings = caret_settings(crate::config::CaretStyle::Classic);
+        let mut motion = CaretMotion::new(point(px(0.), px(0.)), now);
+        motion.retarget(point(px(40.), px(0.)), px(18.), now, settings, false);
+        assert_eq!(
+            motion.frame(now, settings, false).position,
+            point(px(0.), px(0.)),
+            "classic glide timing must be unchanged"
+        );
     }
 
     #[test]

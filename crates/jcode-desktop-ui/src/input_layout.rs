@@ -1,15 +1,19 @@
 //! Preserve every explicit line returned by GPUI shaping, including empty lines.
 //! Byte offsets include newline separators, while visual rows include soft wraps.
 use gpui::{App, Pixels, Point, Window, WrappedLine, point, px};
+use std::rc::Rc;
 
+/// Shaped lines behind an Rc so caret glide/blink frames can clone the
+/// retained layout for one refcount bump instead of reshaping text.
+#[derive(Clone)]
 pub(super) struct PromptLayout {
-    lines: Vec<WrappedLine>,
+    lines: Rc<Vec<WrappedLine>>,
 }
 
 impl PromptLayout {
     pub(super) fn new(lines: impl IntoIterator<Item = WrappedLine>) -> Self {
         Self {
-            lines: lines.into_iter().collect(),
+            lines: Rc::new(lines.into_iter().collect()),
         }
     }
 
@@ -27,7 +31,7 @@ impl PromptLayout {
     ) -> Option<Point<Pixels>> {
         let mut start = 0;
         let mut top = px(0.);
-        for line in &self.lines {
+        for line in self.lines.iter() {
             if index <= start + line.len() {
                 return line
                     .position_for_index(index - start, line_height)
@@ -49,7 +53,7 @@ impl PromptLayout {
         }
         let mut start = 0;
         let mut top = px(0.);
-        for line in &self.lines {
+        for line in self.lines.iter() {
             let height = line_height * (line.wrap_boundaries().len() + 1);
             if position.y < top + height {
                 return line
@@ -71,7 +75,7 @@ impl PromptLayout {
         cx: &mut App,
     ) -> anyhow::Result<()> {
         let mut top = px(0.);
-        for line in &self.lines {
+        for line in self.lines.iter() {
             line.paint(
                 origin + point(px(0.), top),
                 line_height,

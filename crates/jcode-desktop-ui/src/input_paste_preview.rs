@@ -3,7 +3,7 @@
 use super::*;
 use std::{cell::Cell, rc::Rc};
 
-pub(super) type MeasuredBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
+pub(crate) type MeasuredBounds = Rc<Cell<Option<Bounds<Pixels>>>>;
 const HOLD: Duration = Duration::from_millis(900);
 const FLIGHT: Duration = Duration::from_millis(420);
 
@@ -23,7 +23,7 @@ impl Preview {
     }
 }
 
-pub(super) fn bounds_marker(bounds: MeasuredBounds) -> gpui::AnyElement {
+pub(crate) fn bounds_marker(bounds: MeasuredBounds) -> gpui::AnyElement {
     gpui::canvas(|_, _, _| (), move |rect, _, _, _| bounds.set(Some(rect)))
         .absolute()
         .top_0()
@@ -96,6 +96,10 @@ fn interpolate(from: Bounds<Pixels>, to: Bounds<Pixels>, progress: f32) -> Bound
 }
 
 impl PromptInput {
+    pub(crate) fn paste_preview_panel_bounds(&self) -> MeasuredBounds {
+        self.preview_panel_bounds.clone()
+    }
+
     pub(crate) fn paste_preview_panel_marker(&self) -> gpui::AnyElement {
         bounds_marker(self.preview_panel_bounds.clone())
     }

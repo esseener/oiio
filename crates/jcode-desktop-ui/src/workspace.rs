@@ -2110,7 +2110,10 @@ impl Workspace {
             self.subscribe_open_model_providers_settings(&panel, cx);
             if panel.read(cx).is_machines() {
                 let input = self.create_machine_input(cx);
-                panel.update(cx, |panel, _| panel.input = input.clone());
+                panel.update(cx, |panel, cx| {
+                    panel.input = input.clone();
+                    panel.refresh_input_handles(cx);
+                });
                 self.remotes.input = Some(input);
             } else if !panel.read(cx).is_default_directory() {
                 Panel::connect_input(&panel, cx);
@@ -2241,9 +2244,10 @@ impl Workspace {
             let search = self.create_folder_search(cx);
             search.update(cx, |search, cx| search.restore(search_state, cx));
             if let Some(index) = self.default_directory_panel_index(cx) {
-                self.slots[index]
-                    .panel
-                    .update(cx, |panel, _| panel.input = search.clone());
+                self.slots[index].panel.update(cx, |panel, cx| {
+                    panel.input = search.clone();
+                    panel.refresh_input_handles(cx);
+                });
             }
             self.folder_search = Some(search);
         }
@@ -11453,12 +11457,20 @@ impl Render for Workspace {
                     && this.folder_picker_dir.is_none()
                     && this.usage_reset.is_none()
                     && !this.compact_sidebar_open
-                    && let Some(slot) = this.slots.get(this.active).filter(|slot| !slot.closing)
-                    && slot.panel.clone().update(cx, |panel, cx| {
-                        panel.resume_composer_typing(event, true, window, cx)
-                    })
                 {
-                    cx.stop_propagation();
+                    // Read-only gate: leasing the panel here stamped it
+                    // updated on every keystroke and forced a full panel
+                    // rebuild. `resume_gate` only reads; `perform_resume`
+                    // needs no panel lease (focus + deferred insert).
+                    let gate = this
+                        .slots
+                        .get(this.active)
+                        .filter(|slot| !slot.closing)
+                        .and_then(|slot| slot.panel.read(cx).resume_gate(event, true, window, cx));
+                    if let Some(gate) = gate {
+                        Panel::perform_resume(gate, window, cx);
+                        cx.stop_propagation();
+                    }
                 }
             }))
             .capture_key_up(cx.listener(Self::copilot_key_up))

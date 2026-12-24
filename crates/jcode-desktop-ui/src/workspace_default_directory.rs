@@ -36,6 +36,7 @@ impl Workspace {
             // Use the panel's actual input handle for every existing focus path,
             // including live tabs, overview, navigation diagnostics and reload.
             panel.input = self.folder_search.as_ref().unwrap().clone();
+            panel.refresh_input_handles(cx);
             panel
         });
         let width_fraction = 0.5;

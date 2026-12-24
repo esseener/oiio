@@ -13,9 +13,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Whether a pill click arriving right after a click-outside dismissal is
 /// the second half of the same gesture and must be swallowed.
 const CLICK_DISMISS_DEBOUNCE: Duration = Duration::from_millis(220);
-/// How long the refresh button keeps its busy caption after being clicked,
-/// until the next accounts snapshot clears the manual flag.
-const MANUAL_REFRESH_BUSY: Duration = Duration::from_millis(1200);
 
 pub(super) fn is_zh() -> bool {
     jcode_desktop_i18n::is_zh()
@@ -24,6 +21,83 @@ pub(super) fn is_zh() -> bool {
 /// English preserves the upstream copy verbatim; Chinese returns the translation.
 pub(super) fn zh_text(en: &'static str, zh: &'static str) -> &'static str {
     if is_zh() { zh } else { en }
+}
+
+/// Whether the manual refresh button should show its busy caption.
+///
+/// Busy lasts until the harness completes this window's generation (or any
+/// generation, when this window did not start one). A snapshot that arrives
+/// for other reasons never clears it, and elapsed time alone never does.
+pub(super) fn manual_refresh_busy(
+    local_generation: Option<u64>,
+    in_flight_generation: Option<u64>,
+) -> bool {
+    match (local_generation, in_flight_generation) {
+        (Some(local), Some(in_flight)) => local == in_flight,
+        (Some(_), None) => false,
+        (None, Some(_)) => true,
+        (None, None) => false,
+    }
+}
+
+/// One-line result of the most recent manual refresh, shown under the
+/// popover header as a quiet capsule. `age_label` is the friendly relative
+/// completion time (see `freshness_label_at`).
+pub(super) fn manual_refresh_feedback_text(
+    outcome: &accounts::ManualRefreshOutcome,
+    age_label: &str,
+    zh: bool,
+) -> String {
+    let error = outcome.error.as_deref().unwrap_or("");
+    match outcome.kind {
+        accounts::ManualRefreshOutcomeKind::Succeeded => {
+            let counts = if outcome.has_magpie_summary && outcome.attempted > 0 {
+                format!(" · {}/{}", outcome.succeeded, outcome.attempted)
+            } else {
+                String::new()
+            };
+            if zh {
+                format!("已刷新 · {age_label}{counts}")
+            } else {
+                format!("Refreshed · {age_label}{counts}")
+            }
+        }
+        accounts::ManualRefreshOutcomeKind::PartiallyFailed => {
+            // `attempted == 0` happens only for the kernel's 0/0/0 terminal
+            // row; never render a meaningless `0/0` count for it.
+            let counts = if outcome.attempted > 0 {
+                if zh {
+                    format!("（{}/{}）", outcome.succeeded, outcome.attempted)
+                } else {
+                    format!(" ({}/{})", outcome.succeeded, outcome.attempted)
+                }
+            } else {
+                String::new()
+            };
+            if zh {
+                format!("部分账号刷新失败{counts}：{error}")
+            } else {
+                format!("Some accounts failed to refresh{counts}: {error}")
+            }
+        }
+        accounts::ManualRefreshOutcomeKind::Failed => {
+            if zh {
+                format!("上游刷新失败，当前显示缓存数据：{error}")
+            } else {
+                format!("Upstream refresh failed, showing cached data: {error}")
+            }
+        }
+    }
+}
+
+/// Caption explaining that a relay pill/popover figure belongs to the
+/// busiest upstream, not to a model bound to this session.
+pub(super) fn unrouted_fallback_caption(brand: &str, zh: bool) -> String {
+    if zh {
+        format!("未绑定当前模型 · 显示最忙上游：{brand}")
+    } else {
+        format!("No model bound · busiest upstream: {brand}")
+    }
 }
 
 /// Frosted floating surface for the quota popover and hover card. Glass panels
@@ -43,7 +117,10 @@ pub(super) struct State {
     pub(super) selected_provider: Option<String>,
     pub(super) click_dismissed: Option<Instant>,
     pub(super) scroll: ScrollHandle,
-    pub(super) manual_refresh_requested_at: Option<Instant>,
+    /// Generation of this window's manual refresh, while it is in flight in
+    /// the harness tracker. Cleared only when that generation completes, so
+    /// an unrelated background snapshot can never end the busy state early.
+    pub(super) manual_refresh_generation: Option<u64>,
 }
 
 impl Default for State {
@@ -53,7 +130,7 @@ impl Default for State {
             selected_provider: None,
             click_dismissed: None,
             scroll: ScrollHandle::new(),
-            manual_refresh_requested_at: None,
+            manual_refresh_generation: None,
         }
     }
 }
@@ -462,11 +539,21 @@ fn max_limit_by_usage<'a>(
 /// Relay accounts resolve to their visible, model-matched upstream first, and
 /// multi-pool providers (such as Antigravity's Gemini vs Claude & GPT buckets)
 /// narrow to the active model's pool when known.
-pub(super) fn pill_brand_and_limit(
+pub(super) struct PillBrandLimit {
+    pub(super) brand: String,
+    pub(super) limit: Option<(String, f32)>,
+    /// True when no model is routed and the figure is the busiest visible
+    /// upstream rather than the current session model's own quota. The
+    /// brand still names that upstream; callers label the fallback so the
+    /// percent is not mistaken for the bound model's.
+    pub(super) unrouted_fallback: bool,
+}
+
+pub(super) fn pill_brand_and_limit_detailed(
     account: &accounts::Account,
     active_model: Option<&str>,
     hidden: &[String],
-) -> (String, Option<(String, f32)>) {
+) -> PillBrandLimit {
     if account.is_relay_quota_only() {
         let visible_reports: Vec<&accounts::UsageReport> = account
             .usage_reports
@@ -519,13 +606,31 @@ pub(super) fn pill_brand_and_limit(
                 max_limit_by_usage(&scoped)
             })
             .map(|limit| (limit.name.clone(), limit.usage_percent.clamp(0.0, 100.0)));
-        return (brand, limit);
+        let unrouted_fallback = candidates.is_empty() && matched.is_none() && report.is_some();
+        return PillBrandLimit {
+            brand,
+            limit,
+            unrouted_fallback,
+        };
     }
     let scoped = accounts::limits_for_model(effective_limits(account), active_model);
     let limit = max_limit_by_usage(&scoped).map(|limit| {
         (limit.name.clone(), limit.usage_percent.clamp(0.0, 100.0))
     });
-    (short_brand(account), limit)
+    PillBrandLimit {
+        brand: short_brand(account),
+        limit,
+        unrouted_fallback: false,
+    }
+}
+
+pub(super) fn pill_brand_and_limit(
+    account: &accounts::Account,
+    active_model: Option<&str>,
+    hidden: &[String],
+) -> (String, Option<(String, f32)>) {
+    let detailed = pill_brand_and_limit_detailed(account, active_model, hidden);
+    (detailed.brand, detailed.limit)
 }
 
 /// Pill caption for a numeric quota by width tier: wide shows brand, window
@@ -1596,7 +1701,20 @@ impl Workspace {
     }
 
     pub(super) fn on_accounts_snapshot_updated(&mut self, cx: &mut Context<Self>) {
-        self.quota_bar.manual_refresh_requested_at = None;
+        // Only completion of this window's own generation ends its busy
+        // state. An unrelated background snapshot arriving while the forced
+        // fetch is still running must not clear it.
+        if let Some(local_generation) = self.quota_bar.manual_refresh_generation {
+            let completed = accounts::last_manual_refresh_outcome()
+                .is_some_and(|outcome| outcome.generation == local_generation);
+            if completed {
+                self.quota_bar.manual_refresh_generation = None;
+            } else if accounts::manual_refresh_in_flight_generation().is_none() {
+                // The tracker has no generation in flight and none matching
+                // ours recorded: nothing is left to wait for.
+                self.quota_bar.manual_refresh_generation = None;
+            }
+        }
         if self.quota_bar.open {
             cx.notify();
         }
@@ -1938,11 +2056,10 @@ impl Workspace {
                 .collect();
 
         // Header: title, connected count, manual refresh, close.
-        let refreshing = accounts::is_refreshing()
-            || self
-                .quota_bar
-                .manual_refresh_requested_at
-                .is_some_and(|at| at.elapsed() <= MANUAL_REFRESH_BUSY);
+        let refreshing = manual_refresh_busy(
+            self.quota_bar.manual_refresh_generation,
+            accounts::manual_refresh_in_flight_generation(),
+        );
         let header = div()
             .flex_none()
             .flex()
@@ -1991,9 +2108,13 @@ impl Workspace {
                         gpui::MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             cx.stop_propagation();
-                            this.quota_bar.manual_refresh_requested_at = Some(Instant::now());
-                            accounts::request_force_refresh();
-                            cx.notify();
+                            if accounts::is_manual_refresh_in_flight() {
+                                return;
+                            }
+                            if let Some(generation) = accounts::request_force_refresh() {
+                                this.quota_bar.manual_refresh_generation = Some(generation);
+                                cx.notify();
+                            }
                         }),
                     )
                     .child(if refreshing {
@@ -2025,6 +2146,73 @@ impl Workspace {
                     )
                     .child("×"),
             );
+
+        // Quiet capsule rows under the header: the last manual refresh's
+        // result, and (when no model is routed) which upstream the headline
+        // figure actually belongs to. Neither uses a status dot or a red
+        // error box; failures keep the cached snapshot on screen.
+        let mut notice_rows: Vec<gpui::AnyElement> = Vec::new();
+        if !refreshing {
+            if let Some(outcome) = accounts::last_manual_refresh_outcome() {
+                let age_label = freshness_label_at(
+                    Some(outcome.completed_unix_ms),
+                    now_unix_ms(),
+                    is_zh(),
+                );
+                let text = manual_refresh_feedback_text(&outcome, &age_label, is_zh());
+                let color = match outcome.kind {
+                    accounts::ManualRefreshOutcomeKind::Succeeded => theme.TEXT_DIM,
+                    accounts::ManualRefreshOutcomeKind::PartiallyFailed
+                    | accounts::ManualRefreshOutcomeKind::Failed => theme.WARN,
+                };
+                notice_rows.push(
+                    div()
+                        .debug_selector(|| "quota-popover-refresh-feedback".into())
+                        .flex_none()
+                        .mx_3()
+                        .mb_2()
+                        .px(px(9.0))
+                        .py(px(3.0))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(theme.PANEL_BORDER)
+                        .bg(theme.TOOL_BG)
+                        .text_size(crate::ui_scale::px(10.0))
+                        .text_color(color)
+                        .child(text)
+                        .into_any_element(),
+                );
+            }
+        }
+        let unrouted_caption = headline_account(&visible_accounts, active_id.as_deref())
+            .map(|account| {
+                pill_brand_and_limit_detailed(
+                    account,
+                    active_model.as_deref(),
+                    &hidden_entries,
+                )
+            })
+            .filter(|detailed| detailed.unrouted_fallback && detailed.limit.is_some())
+            .map(|detailed| unrouted_fallback_caption(&detailed.brand, is_zh()));
+        if let Some(caption) = unrouted_caption {
+            notice_rows.push(
+                div()
+                    .debug_selector(|| "quota-popover-unrouted".into())
+                    .flex_none()
+                    .mx_3()
+                    .mb_2()
+                    .px(px(9.0))
+                    .py(px(3.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.PANEL_BORDER)
+                    .bg(theme.TOOL_BG)
+                    .text_size(crate::ui_scale::px(10.0))
+                    .text_color(theme.TEXT_DIM)
+                    .child(caption)
+                    .into_any_element(),
+            );
+        }
 
         let filter_bar = if visible.len() >= 2 {
             Some(self.render_quota_filter_bar(&visible, cx))
@@ -2276,6 +2464,9 @@ impl Workspace {
                 cx.stop_propagation();
             })
             .child(header);
+        for row in notice_rows {
+            card = card.child(row);
+        }
         if let Some(bar) = filter_bar {
             card = card.child(bar);
         }

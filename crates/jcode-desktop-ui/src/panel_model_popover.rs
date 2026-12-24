@@ -345,6 +345,7 @@ fn effort_popover_label(level: &str) -> String {
             "high" => "高 · 深度思考".to_string(),
             "xhigh" => "极高 · 强推理".to_string(),
             "max" => "最大深度".to_string(),
+            "persistent" => "持续".to_string(),
             "swarm" => "集群编排 · Swarm".to_string(),
             other => crate::effort::label(other).to_string(),
         }
@@ -357,6 +358,7 @@ fn effort_popover_label(level: &str) -> String {
             "high" => "High · deep".to_string(),
             "xhigh" => "xHigh · strong".to_string(),
             "max" => "Max".to_string(),
+            "persistent" => "Persistent".to_string(),
             "swarm" => "Swarm orchestration".to_string(),
             other => crate::effort::label(other).to_string(),
         }
@@ -589,7 +591,7 @@ impl Panel {
     }
 
     fn model_popover_rows(&self, cx: &App) -> Vec<PopoverModelRow> {
-        let routes = self.input.read(cx).available_model_routes();
+        let routes = self.input_chrome.read(cx).available_routes.clone();
         let details = model_menu::from_routes(&routes);
         let hidden = hidden_providers();
         let mut specs: Vec<String> = if routes.is_empty() {

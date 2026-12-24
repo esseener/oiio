@@ -1,5 +1,5 @@
 //! [INPUT]: 依赖 workspace 的 Theme / SidebarView / bridge 与命令通道，依赖 input 的 PromptInput 与 login_input 的掩码输入；惰性读取 jcode_base 配置的 `providers` / `provider` / `features` 字段，并通过 workspace 跨泳道契约读取活跃会话模型信息、选用模型与刷新全部模型目录。
-//! [OUTPUT]: 提供 Workspace.providers 状态与 Settings「模型与供应商」结构化管理区：顶部概览与全局刷新、自定义供应商卡（含一键拉取 `/models`）、OpenCode 风格模型浏览器（搜索/供应商筛选/选用/设为默认/单条增删）、渠道显隐、始终中文与 KV 缓存提示开关，以及向全部打开面板广播运行时刷新。
+//! [OUTPUT]: 提供 Workspace.providers 状态与 Settings「模型与供应商」结构化管理区：顶部概览与全局刷新、新开会话默认模型/默认思考强度（按模型能力过滤档位并无损写回 `[provider].default_reasoning_effort`）、自定义供应商卡（含一键拉取 `/models`）、OpenCode 风格模型浏览器（搜索/供应商筛选/选用/设为默认/单条增删）、渠道显隐、始终中文与 KV 缓存提示开关，以及向全部打开面板广播运行时刷新。
 //! [POS]: workspace 的 Settings 子视图模块；无后台线程/轮询，仅在设置渲染与用户动作时惰性读取配置；测试与离线截图模式零真实磁盘写入、零 bridge 发送。
 //! [PROTOCOL]: Update this header on change, then check CLAUDE.md
 
@@ -39,6 +39,7 @@ struct ProviderRow {
     base_url: String,
     models: Vec<String>,
     default_model: Option<String>,
+    supports_reasoning_effort: bool,
 }
 
 #[derive(Clone, Default)]
@@ -46,6 +47,7 @@ struct Snapshot {
     providers: Vec<ProviderRow>,
     default_provider: Option<String>,
     default_model: Option<String>,
+    default_reasoning_effort: Option<String>,
     hidden_providers: Vec<String>,
     always_reply_zh: bool,
     kv_cache_miss_notices: bool,
@@ -69,10 +71,14 @@ impl Snapshot {
                     base_url: profile.base_url.clone(),
                     models: profile.models.iter().map(|model| model.id.clone()).collect(),
                     default_model: profile.default_model.clone(),
+                    supports_reasoning_effort: profile.supports_reasoning_effort.unwrap_or(false),
                 })
                 .collect(),
             default_provider: cfg.provider.default_provider.clone(),
             default_model: cfg.provider.default_model.clone(),
+            default_reasoning_effort: normalize_default_effort(
+                cfg.provider.default_reasoning_effort.as_deref(),
+            ),
             hidden_providers: cfg.provider.hidden_providers.clone(),
             always_reply_zh: cfg.features.always_reply_zh,
             kv_cache_miss_notices: cfg.features.kv_cache_miss_notices,
@@ -91,9 +97,11 @@ impl Snapshot {
                     "work/qwen3.5-coder".into(),
                 ],
                 default_model: Some("a6/gpt-6.2-sol".into()),
+                supports_reasoning_effort: true,
             }],
             default_provider: Some("magpie".into()),
             default_model: Some("a6/gpt-6.2-sol".into()),
+            default_reasoning_effort: Some("high".into()),
             hidden_providers: Vec::new(),
             always_reply_zh: true,
             kv_cache_miss_notices: true,
@@ -441,6 +449,173 @@ impl Workspace {
                         .child(overview_counts),
                 ),
         );
+
+        // 新开会话默认配置：默认供应商/模型（与供应商卡片「设为默认」双向同步）
+        // 与默认思考强度（按当前默认模型合法档位过滤；自动表示清除该键）。
+        {
+            let default_provider = snapshot.default_provider.clone();
+            let default_model = snapshot.default_model.clone();
+            let custom_supports = default_provider
+                .as_deref()
+                .and_then(|id| {
+                    snapshot
+                        .providers
+                        .iter()
+                        .find(|row| row.id.eq_ignore_ascii_case(id))
+                        .map(|row| row.supports_reasoning_effort)
+                })
+                .unwrap_or(false);
+            let effort_ladder = default_effort_ladder(
+                default_provider.as_deref(),
+                default_model.as_deref(),
+                custom_supports,
+            );
+            let effective_effort =
+                effective_default_effort(snapshot.default_reasoning_effort.as_deref(), &effort_ladder);
+            let default_label = match (default_provider.as_deref(), default_model.as_deref()) {
+                (Some(provider), Some(model)) if !provider.is_empty() && !model.is_empty() => {
+                    format!("{provider} · {model}")
+                }
+                (Some(provider), _) if !provider.is_empty() => provider.to_string(),
+                (_, Some(model)) if !model.is_empty() => model.to_string(),
+                _ => crate::tr("No default model configured").to_string(),
+            };
+            let mut defaults = div()
+                .id("providers-new-session-defaults")
+                .debug_selector(|| "providers-new-session-defaults".into())
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_2()
+                .child(
+                    div()
+                        .text_size(crate::ui_scale::px(11.0))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(theme.TEXT)
+                        .child(crate::tr("New session defaults")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(crate::ui_scale::px(9.5))
+                                .text_color(theme.TEXT_FAINT)
+                                .child(crate::tr("Default model")),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(crate::ui_scale::px(10.5))
+                                .text_color(theme.TEXT)
+                                .child(default_label),
+                        ),
+                );
+            // 默认模型胶囊：点击任一已配置模型即设为新开会话默认（与卡片按钮同步）。
+            let mut model_pills = div().flex().flex_row().flex_wrap().gap_1().w_full().min_w_0();
+            let mut any_model_pill = false;
+            for row in &snapshot.providers {
+                for model in &row.models {
+                    let model = model.trim();
+                    if model.is_empty() {
+                        continue;
+                    }
+                    any_model_pill = true;
+                    let is_active = default_provider
+                        .as_deref()
+                        .is_some_and(|id| id.eq_ignore_ascii_case(&row.id))
+                        && default_model.as_deref() == Some(model);
+                    let pill_provider = row.id.clone();
+                    let pill_model = model.to_string();
+                    let pill_label = format!("{} · {}", row.id, model);
+                    model_pills = model_pills.child(
+                        provider_pill(
+                            format!("providers-default-model-{}-{model}", row.id),
+                            pill_label,
+                            if is_active {
+                                PillKind::Primary
+                            } else {
+                                PillKind::Secondary
+                            },
+                        )
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_default_model(&pill_provider, &pill_model, cx)
+                            }),
+                        ),
+                    );
+                }
+            }
+            if any_model_pill {
+                defaults = defaults.child(model_pills);
+            }
+            defaults = defaults.child(
+                div()
+                    .text_size(crate::ui_scale::px(9.5))
+                    .text_color(theme.TEXT_FAINT)
+                    .child(crate::tr("Default reasoning effort")),
+            );
+            if effort_ladder.is_empty() {
+                defaults = defaults.child(
+                    div()
+                        .text_size(crate::ui_scale::px(10.0))
+                        .text_color(theme.TEXT_DIM)
+                        .child(crate::tr(
+                            "This model does not support a separate reasoning effort",
+                        )),
+                );
+            } else {
+                let mut effort_pills =
+                    div().flex().flex_row().flex_wrap().gap_1().w_full().min_w_0();
+                effort_pills = effort_pills.child(
+                    provider_pill(
+                        "providers-default-effort-auto".to_string(),
+                        crate::tr("Auto (follow model default)"),
+                        if effective_effort.is_none() {
+                            PillKind::Primary
+                        } else {
+                            PillKind::Secondary
+                        },
+                    )
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, _, cx| this.set_default_reasoning_effort(None, cx)),
+                    ),
+                );
+                for &level in &effort_ladder {
+                    let is_active = effective_effort.as_deref() == Some(level);
+                    effort_pills = effort_pills.child(
+                        provider_pill(
+                            format!("providers-default-effort-{level}"),
+                            default_effort_label(zh, level),
+                            if is_active {
+                                PillKind::Primary
+                            } else {
+                                PillKind::Secondary
+                            },
+                        )
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_default_reasoning_effort(Some(level), cx)
+                            }),
+                        ),
+                    );
+                }
+                defaults = defaults.child(effort_pills);
+            }
+            card = card.child(defaults);
+        }
 
         if !expanded {
             return card.into_any_element();
@@ -1535,7 +1710,18 @@ impl Workspace {
         let live_mode = live();
         let mut cfg = if live_mode {
             jcode_base::config::Config::invalidate_cache();
-            Some(jcode_base::config::Config::load())
+            match load_config_for_update() {
+                Ok(cfg) => Some(cfg),
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
         } else {
             None
         };
@@ -1629,7 +1815,21 @@ impl Workspace {
             cfg.providers.insert(id.clone(), entry);
             if set_default {
                 cfg.provider.default_provider = Some(id.clone());
-                cfg.provider.default_model = default_model;
+                cfg.provider.default_model = default_model.clone();
+            }
+            // 编辑的是当前默认供应商时同步全局默认值：默认模型被移除则跟随
+            // 供应商内默认模型；推理开关关闭或档位失效则清理默认强度。
+            if cfg.provider.default_provider.as_deref() == Some(id.as_str()) {
+                if editing.is_some() && !set_default {
+                    cfg.provider.default_model = default_model.clone();
+                }
+                cfg.provider.default_reasoning_effort = effort_after_provider_edit(
+                    cfg.provider.default_reasoning_effort.as_deref(),
+                    id.as_str(),
+                    cfg.provider.default_model.as_deref(),
+                    reasoning_enabled,
+                    editing.is_some(),
+                );
             }
             if let Err(error) = cfg.save() {
                 self.providers.error = Some(if zh {
@@ -1641,6 +1841,27 @@ impl Workspace {
                 return;
             }
             jcode_base::config::Config::invalidate_cache();
+            // 复杂供应商表已由 `save` 落盘；再无损同步 `[provider]` 默认键，
+            // 保证编辑后失效的默认强度从磁盘彻底移除（与内存一致）。
+            if cfg.provider.default_provider.as_deref() == Some(id.as_str()) {
+                let patch = ProviderDefaultsPatch {
+                    default_provider: Some(cfg.provider.default_provider.clone()),
+                    default_model: Some(cfg.provider.default_model.clone()),
+                    default_reasoning_effort: Some(
+                        cfg.provider.default_reasoning_effort.clone(),
+                    ),
+                    ..Default::default()
+                };
+                if let Err(error) = persist_provider_defaults(&patch) {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
             self.providers.reload_from_config();
         } else {
             let mut snapshot = self.providers.snapshot.borrow_mut();
@@ -1656,11 +1877,24 @@ impl Workspace {
                 base_url: base_url.clone(),
                 models: model_ids.clone(),
                 default_model: model_ids.first().cloned(),
+                supports_reasoning_effort: reasoning_enabled,
             });
             snapshot.providers.sort_by(|a, b| a.id.cmp(&b.id));
             if set_default {
                 snapshot.default_provider = Some(id.clone());
                 snapshot.default_model = model_ids.first().cloned();
+            }
+            // 预览快照同样归一化：编辑默认供应商后失效强度不留在内存里。
+            if editing.is_some()
+                && snapshot.default_provider.as_deref() == Some(id.as_str())
+            {
+                snapshot.default_reasoning_effort = effort_after_provider_edit(
+                    snapshot.default_reasoning_effort.as_deref(),
+                    id.as_str(),
+                    snapshot.default_model.as_deref(),
+                    reasoning_enabled,
+                    editing.is_some(),
+                );
             }
         }
 
@@ -1676,7 +1910,18 @@ impl Workspace {
         let zh = jcode_desktop_i18n::is_zh();
         if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
+            let cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
             let Some(entry) = cfg.providers.get(id).cloned() else {
                 self.providers.error = Some(provider_owned(
                     zh,
@@ -1686,12 +1931,24 @@ impl Workspace {
                 cx.notify();
                 return;
             };
-            cfg.provider.default_provider = Some(id.to_string());
-            cfg.provider.default_model = entry
+            let default_model = entry
                 .default_model
                 .clone()
                 .or_else(|| entry.models.first().map(|model| model.id.clone()));
-            if let Err(error) = cfg.save() {
+            let effective_effort = reconciled_default_effort(
+                cfg.provider.default_reasoning_effort.as_deref(),
+                Some(id),
+                default_model.as_deref(),
+                entry.supports_reasoning_effort.unwrap_or(false),
+            );
+            // 无损原子写回 `[provider]` 三键，不全量重写配置文件。
+            let patch = ProviderDefaultsPatch {
+                default_provider: Some(Some(id.to_string())),
+                default_model: Some(default_model),
+                default_reasoning_effort: Some(effective_effort),
+                ..Default::default()
+            };
+            if let Err(error) = persist_provider_defaults(&patch) {
                 self.providers.error = Some(if zh {
                     format!("保存配置失败：{error}")
                 } else {
@@ -1706,6 +1963,26 @@ impl Workspace {
             let mut snapshot = self.providers.snapshot.borrow_mut();
             if snapshot.providers.iter().any(|row| row.id.as_str() == id) {
                 snapshot.default_provider = Some(id.to_string());
+                let (supports, row_default_model) = snapshot
+                    .providers
+                    .iter()
+                    .find(|row| row.id.as_str() == id)
+                    .map(|row| {
+                        (
+                            row.supports_reasoning_effort,
+                            row.default_model
+                                .clone()
+                                .or_else(|| row.models.first().cloned()),
+                        )
+                    })
+                    .unwrap_or((false, None));
+                snapshot.default_model = row_default_model;
+                snapshot.default_reasoning_effort = reconciled_default_effort(
+                    snapshot.default_reasoning_effort.as_deref(),
+                    Some(id),
+                    snapshot.default_model.as_deref(),
+                    supports,
+                );
             }
         }
         self.providers.delete_pending = None;
@@ -1725,16 +2002,25 @@ impl Workspace {
         let zh = jcode_desktop_i18n::is_zh();
         if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
-            let removed = cfg.providers.remove(id);
-            if cfg.provider.default_provider.as_deref() == Some(id) {
+            let mut cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
+            let was_default_provider =
+                cfg.provider.default_provider.as_deref() == Some(id);
+            cfg.providers.remove(id);
+            if was_default_provider {
                 cfg.provider.default_provider = None;
-            }
-            if let Some(removed) = removed.as_ref()
-                && cfg.provider.default_model.is_some()
-                && cfg.provider.default_model == removed.default_model
-            {
                 cfg.provider.default_model = None;
+                cfg.provider.default_reasoning_effort = None;
             }
             if let Err(error) = cfg.save() {
                 self.providers.error = Some(if zh {
@@ -1746,12 +2032,32 @@ impl Workspace {
                 return;
             }
             jcode_base::config::Config::invalidate_cache();
+            // 删除的是默认供应商时，无损同步清除 `[provider]` 三键。
+            if was_default_provider {
+                let patch = ProviderDefaultsPatch {
+                    default_provider: Some(None),
+                    default_model: Some(None),
+                    default_reasoning_effort: Some(None),
+                    ..Default::default()
+                };
+                if let Err(error) = persist_provider_defaults(&patch) {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
             self.providers.reload_from_config();
         } else {
             let mut snapshot = self.providers.snapshot.borrow_mut();
             snapshot.providers.retain(|row| row.id.as_str() != id);
             if snapshot.default_provider.as_deref() == Some(id) {
                 snapshot.default_provider = None;
+                snapshot.default_model = None;
+                snapshot.default_reasoning_effort = None;
             }
         }
         if self
@@ -1790,7 +2096,18 @@ impl Workspace {
         }
         if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
+            let mut cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
             cfg.provider.hidden_providers = next;
             if let Err(error) = cfg.save() {
                 self.providers.error = Some(if zh {
@@ -1825,7 +2142,18 @@ impl Workspace {
         let zh = jcode_desktop_i18n::is_zh();
         if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
+            let mut cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
             match toggle {
                 FeatureToggle::AlwaysReplyZh => cfg.features.always_reply_zh = enabled,
                 FeatureToggle::KvCacheNotices => cfg.features.kv_cache_miss_notices = enabled,
@@ -1990,12 +2318,104 @@ impl Workspace {
         cx.notify();
     }
 
+    /// 设置新开会话默认思考强度：`None` 表示自动（清除 `default_reasoning_effort`）。
+    /// 只接受当前默认模型合法档位内的取值，非法值回落为自动。
+    fn set_default_reasoning_effort(&mut self, effort: Option<&str>, cx: &mut Context<Self>) {
+        let zh = jcode_desktop_i18n::is_zh();
+        let effective: Option<String> = if live() {
+            jcode_base::config::Config::invalidate_cache();
+            let cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
+            let custom_supports = cfg
+                .provider
+                .default_provider
+                .as_deref()
+                .and_then(|id| cfg.providers.get(id))
+                .and_then(|entry| entry.supports_reasoning_effort)
+                .unwrap_or(false);
+            let ladder = default_effort_ladder(
+                cfg.provider.default_provider.as_deref(),
+                cfg.provider.default_model.as_deref(),
+                custom_supports,
+            );
+            let effective = effective_default_effort(effort, &ladder);
+            // 无损原子写回：只改 `[provider]` 的该键，坏 TOML 在此拒绝落盘。
+            if let Err(error) = persist_default_reasoning_effort_toml(effective.as_deref()) {
+                self.providers.error = Some(if zh {
+                    format!("保存配置失败：{error}")
+                } else {
+                    format!("Could not save config: {error}")
+                });
+                cx.notify();
+                return;
+            }
+            jcode_base::config::Config::invalidate_cache();
+            self.providers.reload_from_config();
+            effective
+        } else {
+            let mut snapshot = self.providers.snapshot.borrow_mut();
+            let custom_supports = snapshot.default_provider.as_deref().and_then(|id| {
+                snapshot
+                    .providers
+                    .iter()
+                    .find(|row| row.id.as_str() == id)
+                    .map(|row| row.supports_reasoning_effort)
+            }).unwrap_or(false);
+            let ladder = default_effort_ladder(
+                snapshot.default_provider.as_deref(),
+                snapshot.default_model.as_deref(),
+                custom_supports,
+            );
+            let effective = effective_default_effort(effort, &ladder);
+            snapshot.default_reasoning_effort = effective.clone();
+            effective
+        };
+        self.providers.error = None;
+        self.providers.notice = Some(match effective.as_deref() {
+            Some(level) => {
+                let label = default_effort_label(zh, level);
+                if zh {
+                    format!("新开会话默认思考强度已设为：{label}")
+                } else {
+                    format!("New-session default reasoning effort: {label}")
+                }
+            }
+            None => provider_owned(
+                zh,
+                "新开会话默认思考强度：自动（跟随模型默认）",
+                "New-session default reasoning effort: Auto (follow model default)",
+            ),
+        });
+        cx.notify();
+    }
+
     fn set_default_model(&mut self, provider_id: &str, model: &str, cx: &mut Context<Self>) {
         let zh = jcode_desktop_i18n::is_zh();
         if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
-            let Some(entry) = cfg.providers.get_mut(provider_id) else {
+            let cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
+            let Some(entry) = cfg.providers.get(provider_id) else {
                 self.providers.error = Some(provider_owned(
                     zh,
                     "找不到该供应商的配置",
@@ -2004,10 +2424,24 @@ impl Workspace {
                 cx.notify();
                 return;
             };
-            entry.default_model = Some(model.to_string());
-            cfg.provider.default_provider = Some(provider_id.to_string());
-            cfg.provider.default_model = Some(model.to_string());
-            if let Err(error) = cfg.save() {
+            // 切默认模型时兼容归一化：原档位不被新模型支持则清除并写回。
+            let effective_effort = reconciled_default_effort(
+                cfg.provider.default_reasoning_effort.as_deref(),
+                Some(provider_id),
+                Some(model),
+                entry.supports_reasoning_effort.unwrap_or(false),
+            );
+            // 无损原子写回：`[provider]` 三键与供应商段 `default_model` 同步。
+            let patch = ProviderDefaultsPatch {
+                default_provider: Some(Some(provider_id.to_string())),
+                default_model: Some(Some(model.to_string())),
+                default_reasoning_effort: Some(effective_effort),
+                provider_entry_default_model: Some((
+                    provider_id.to_string(),
+                    Some(model.to_string()),
+                )),
+            };
+            if let Err(error) = persist_provider_defaults(&patch) {
                 self.providers.error = Some(if zh {
                     format!("保存配置失败：{error}")
                 } else {
@@ -2034,8 +2468,15 @@ impl Workspace {
                 return;
             };
             row.default_model = Some(model.to_string());
+            let supports = row.supports_reasoning_effort;
             snapshot.default_provider = Some(provider_id.to_string());
             snapshot.default_model = Some(model.to_string());
+            snapshot.default_reasoning_effort = reconciled_default_effort(
+                snapshot.default_reasoning_effort.as_deref(),
+                Some(provider_id),
+                Some(model),
+                supports,
+            );
         }
         self.providers.error = None;
         self.providers.notice = Some(if zh {
@@ -2051,10 +2492,21 @@ impl Workspace {
         let zh = jcode_desktop_i18n::is_zh();
         if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
+            let mut cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
             let was_global_default = cfg.provider.default_provider.as_deref() == Some(provider_id)
                 && cfg.provider.default_model.as_deref() == Some(model);
-            let removed_fallback: Option<String> = {
+            let (removed_fallback, removed_supports): (Option<String>, bool) = {
                 let Some(entry) = cfg.providers.get_mut(provider_id) else {
                     self.providers.error = Some(provider_owned(
                         zh,
@@ -2083,10 +2535,20 @@ impl Workspace {
                 {
                     entry.default_model = next.first().cloned();
                 }
-                entry.default_model.clone().or_else(|| next.first().cloned())
+                (
+                    entry.default_model.clone().or_else(|| next.first().cloned()),
+                    entry.supports_reasoning_effort.unwrap_or(false),
+                )
             };
             if was_global_default {
                 cfg.provider.default_model = removed_fallback;
+                // 默认模型被删除后按回落模型归一化强度：失效档位同步清磁盘。
+                cfg.provider.default_reasoning_effort = reconciled_default_effort(
+                    cfg.provider.default_reasoning_effort.as_deref(),
+                    Some(provider_id),
+                    cfg.provider.default_model.as_deref(),
+                    removed_supports,
+                );
             }
             if let Err(error) = cfg.save() {
                 self.providers.error = Some(if zh {
@@ -2098,9 +2560,31 @@ impl Workspace {
                 return;
             }
             jcode_base::config::Config::invalidate_cache();
+            // 复杂供应商表已由上面的 `save` 落盘；再用无损补丁同步 `[provider]` 键，
+            // 保证失效强度键从磁盘彻底移除（与内存一致）。
+            if was_global_default {
+                let patch = ProviderDefaultsPatch {
+                    default_model: Some(cfg.provider.default_model.clone()),
+                    default_reasoning_effort: Some(
+                        cfg.provider.default_reasoning_effort.clone(),
+                    ),
+                    ..Default::default()
+                };
+                if let Err(error) = persist_provider_defaults(&patch) {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            }
             self.providers.reload_from_config();
         } else {
             let mut snapshot = self.providers.snapshot.borrow_mut();
+            let was_global_default = snapshot.default_model.as_deref() == Some(model)
+                && snapshot.default_provider.as_deref() == Some(provider_id);
             let Some(row) = snapshot
                 .providers
                 .iter_mut()
@@ -2122,11 +2606,16 @@ impl Workspace {
             {
                 row.default_model = row.models.first().cloned();
             }
+            let supports = row.supports_reasoning_effort;
             let next_default = row.default_model.clone();
-            if snapshot.default_model.as_deref() == Some(model)
-                && snapshot.default_provider.as_deref() == Some(provider_id)
-            {
+            if was_global_default {
                 snapshot.default_model = next_default;
+                snapshot.default_reasoning_effort = reconciled_default_effort(
+                    snapshot.default_reasoning_effort.as_deref(),
+                    Some(provider_id),
+                    snapshot.default_model.as_deref(),
+                    supports,
+                );
             }
         }
         self.providers.error = None;
@@ -2175,7 +2664,18 @@ impl Workspace {
         };
         let (added, total) = if live() {
             jcode_base::config::Config::invalidate_cache();
-            let mut cfg = jcode_base::config::Config::load();
+            let mut cfg = match load_config_for_update() {
+                Ok(cfg) => cfg,
+                Err(error) => {
+                    self.providers.error = Some(if zh {
+                        format!("保存配置失败：{error}")
+                    } else {
+                        format!("Could not save config: {error}")
+                    });
+                    cx.notify();
+                    return;
+                }
+            };
             let Some(entry) = cfg.providers.get_mut(target.as_str()) else {
                 self.providers.error = Some(provider_owned(
                     zh,
@@ -2439,7 +2939,18 @@ impl Workspace {
             FetchTarget::Provider(provider_id) => match result {
                 Ok(ids) if !ids.is_empty() => {
                     jcode_base::config::Config::invalidate_cache();
-                    let mut cfg = jcode_base::config::Config::load();
+                    let mut cfg = match load_config_for_update() {
+                        Ok(cfg) => cfg,
+                        Err(error) => {
+                            self.providers.error = Some(if zh {
+                                format!("保存配置失败：{error}")
+                            } else {
+                                format!("Could not save config: {error}")
+                                });
+                            cx.notify();
+                            return;
+                        }
+                    };
                     let Some(entry) = cfg.providers.get_mut(provider_id.as_str()) else {
                         self.providers.error = Some(provider_owned(
                             zh,
@@ -2521,12 +3032,368 @@ fn live() -> bool {
     !cfg!(test) && !crate::harness::screenshot_mode()
 }
 
+/// 读改写配置必须走 `load_for_update`：坏 TOML 直接报错，且不把
+/// `JCODE_MODEL` / `JCODE_PROVIDER` 环境变量覆盖固化进磁盘。
+fn load_config_for_update() -> Result<jcode_base::config::Config, String> {
+    jcode_base::config::Config::load_for_update().map_err(|error| error.to_string())
+}
+
 fn provider_text(zh: bool, zh_text: &'static str, en_text: &'static str) -> &'static str {
     if zh { zh_text } else { en_text }
 }
 
 fn provider_owned(zh: bool, zh_text: &'static str, en_text: &'static str) -> String {
     provider_text(zh, zh_text, en_text).to_string()
+}
+
+/// 规范化新开会话默认思考强度：空串与 `auto` 表示未设置（自动/跟随模型默认），
+/// 其余统一为小写档位名；含非法字符的值视为未设置，避免写出损坏的 TOML。
+fn normalize_default_effort(value: Option<&str>) -> Option<String> {
+    let value = value?.trim().to_ascii_lowercase();
+    if value.is_empty() || value == "auto" {
+        return None;
+    }
+    if !value
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return None;
+    }
+    Some(value)
+}
+
+/// 当前生效的默认思考强度：仅当已设置档位在该模型合法档位列表中时保留，
+/// 否则回落为自动（`None`），保证界面不会高亮非法档位。
+fn effective_default_effort(current: Option<&str>, ladder: &[&str]) -> Option<String> {
+    let value = normalize_default_effort(current)?;
+    ladder.contains(&value.as_str()).then_some(value)
+}
+
+/// 按默认模型的路由/能力解析合法思考强度档位（复用 `effort` 的家族优先规则：
+/// Gemini 含 `xhigh` 不含 `max`，DeepSeek 含 `max` 不含 `xhigh`；未知家族仅在
+/// 自定义供应商声明支持思考强度时回落到 DeepSeek 档位）。无默认模型时为空。
+fn default_effort_ladder(
+    provider: Option<&str>,
+    model: Option<&str>,
+    custom_supports_reasoning: bool,
+) -> Vec<&'static str> {
+    let Some(model) = model.map(str::trim).filter(|model| !model.is_empty()) else {
+        return Vec::new();
+    };
+    // 与 effort::ladder_for_route 一致：剥离路由前缀（`provider:model`，
+    // 前缀不含 `/`）与供应商钉住后缀（`model@provider`），只对裸模型名推理。
+    let bare = match model.split_once(':') {
+        Some((prefix, bare)) if !prefix.contains('/') => bare,
+        _ => model,
+    };
+    let bare = bare.split('@').next().unwrap_or(bare);
+    if bare.trim().is_empty() {
+        return Vec::new();
+    }
+    crate::effort::family_first_ladder(provider, bare, custom_supports_reasoning)
+}
+
+/// 切换默认模型后对已存默认思考强度做兼容归一化：新模型不支持该档位时清除
+/// （回到自动），支持时原样保留（规范化为小写）。
+fn reconciled_default_effort(
+    current: Option<&str>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    custom_supports_reasoning: bool,
+) -> Option<String> {
+    let ladder = default_effort_ladder(provider, model, custom_supports_reasoning);
+    effective_default_effort(current, &ladder)
+}
+
+/// 编辑供应商后对默认强度的归一化：编辑既有供应商且推理开关关闭时直接
+/// 清除；否则按编辑后默认模型/供应商的合法档位归一化（模型被移除换了
+/// 回落模型时，失效档位同样被清除）。
+fn effort_after_provider_edit(
+    current: Option<&str>,
+    provider: &str,
+    model: Option<&str>,
+    reasoning_enabled: bool,
+    was_editing: bool,
+) -> Option<String> {
+    if was_editing && !reasoning_enabled {
+        return None;
+    }
+    reconciled_default_effort(current, Some(provider), model, reasoning_enabled)
+}
+
+/// 一次 `[provider]` 默认值无损补丁：外层 `None` 表示不改该键，内层
+/// `None` 表示删除该键。`provider_entry_default_model` 额外同步
+/// `[providers.<id>]` 自身的 `default_model`（设置默认模型时两处都要改）。
+#[derive(Clone, Default)]
+struct ProviderDefaultsPatch {
+    default_provider: Option<Option<String>>,
+    default_model: Option<Option<String>>,
+    default_reasoning_effort: Option<Option<String>>,
+    provider_entry_default_model: Option<(String, Option<String>)>,
+}
+
+fn set_or_remove_toml_key(table: &mut dyn toml_edit::TableLike, key: &str, value: &Option<String>) {
+    match value {
+        Some(value) => {
+            table.insert(key, toml_edit::value(value.as_str()));
+        }
+        None => {
+            table.remove(key);
+        }
+    }
+}
+
+/// 用 `toml_edit` 无损编辑配置文本：保留注释、空行、其他段与未建模字段；
+/// 编辑结果必须能被严格解析为 `Config` 且目标字段值与补丁一致，否则报错
+/// （调用方据此拒绝写盘，原文件一字节不变）。
+fn apply_provider_defaults_patch(
+    text: &str,
+    patch: &ProviderDefaultsPatch,
+) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = if text.trim().is_empty() {
+        toml_edit::DocumentMut::new()
+    } else {
+        text.parse()
+            .map_err(|error: toml_edit::TomlError| format!("解析 config.toml 失败：{error}"))?
+    };
+    let has_provider_table = matches!(
+        doc.get("provider"),
+        Some(toml_edit::Item::Table(_))
+            | Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(_)))
+    );
+    let wants_set = [&patch.default_provider, &patch.default_model, &patch.default_reasoning_effort]
+        .iter()
+        .any(|value| matches!(value, Some(Some(_))));
+    if has_provider_table || wants_set {
+        if !has_provider_table {
+            doc["provider"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        let table = doc["provider"]
+            .as_table_like_mut()
+            .ok_or_else(|| "config.toml 的 [provider] 不是表，已拒绝保存".to_string())?;
+        if let Some(value) = &patch.default_provider {
+            set_or_remove_toml_key(table, "default_provider", value);
+        }
+        if let Some(value) = &patch.default_model {
+            set_or_remove_toml_key(table, "default_model", value);
+        }
+        if let Some(value) = &patch.default_reasoning_effort {
+            let normalized = normalize_default_effort(value.as_deref());
+            set_or_remove_toml_key(table, "default_reasoning_effort", &normalized);
+        }
+    }
+    if let Some((id, model)) = &patch.provider_entry_default_model {
+        let exists = doc
+            .get("providers")
+            .and_then(|providers| providers.get(id.as_str()))
+            .is_some();
+        if !exists {
+            return Err(format!(
+                "找不到供应商 {id} 的配置段，已拒绝保存以免写坏配置"
+            ));
+        }
+        let entry = &mut doc["providers"][id.as_str()];
+        let table = entry
+            .as_table_like_mut()
+            .ok_or_else(|| format!("供应商 {id} 的配置段不是表，已拒绝保存"))?;
+        set_or_remove_toml_key(table, "default_model", model);
+    }
+    let patched = doc.to_string();
+    let parsed: jcode_base::config::Config = toml::from_str(&patched)
+        .map_err(|error| format!("编辑后的 config.toml 校验失败，已拒绝保存：{error}"))?;
+    if let Some(value) = &patch.default_provider
+        && parsed.provider.default_provider.as_deref() != value.as_deref()
+    {
+        return Err("编辑后的 default_provider 与期望不一致，已拒绝保存".to_string());
+    }
+    if let Some(value) = &patch.default_model
+        && parsed.provider.default_model.as_deref() != value.as_deref()
+    {
+        return Err("编辑后的 default_model 与期望不一致，已拒绝保存".to_string());
+    }
+    if let Some(value) = &patch.default_reasoning_effort {
+        let expected = normalize_default_effort(value.as_deref());
+        if parsed.provider.default_reasoning_effort.as_deref() != expected.as_deref() {
+            return Err("编辑后的 default_reasoning_effort 与期望不一致，已拒绝保存".to_string());
+        }
+    }
+    if let Some((id, model)) = &patch.provider_entry_default_model {
+        let actual = parsed
+            .providers
+            .get(id)
+            .map(|entry| entry.default_model.as_deref())
+            .unwrap_or(None);
+        if actual != model.as_deref() {
+            return Err("编辑后的供应商默认模型与期望不一致，已拒绝保存".to_string());
+        }
+    }
+    Ok(patched)
+}
+
+/// 原子写盘：先写同目录临时文件再替换目标文件。Windows 上目标已存在时
+/// 先把原文件改名为备份再放入新文件，失败时恢复备份，避免半写文件。
+fn write_config_atomically(path: &std::path::Path, content: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("创建配置目录失败：{error}"))?;
+    }
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::SeqCst)
+    );
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "config.toml".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp-{unique}"));
+    std::fs::write(&tmp, content).map_err(|error| format!("写入临时配置文件失败：{error}"))?;
+    let cleanup = |result: Result<(), String>| {
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        result
+    };
+    #[cfg(windows)]
+    {
+        if path.exists() {
+            let backup = path.with_file_name(format!(".{file_name}.bak-{unique}"));
+            if let Err(error) = std::fs::rename(path, &backup) {
+                return cleanup(Err(format!("备份原配置文件失败：{error}")));
+            }
+            return match std::fs::rename(&tmp, path) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(error) => {
+                    let _ = std::fs::rename(&backup, path);
+                    cleanup(Err(format!("替换配置文件失败：{error}")))
+                }
+            };
+        }
+    }
+    cleanup(
+        std::fs::rename(&tmp, path).map_err(|error| format!("替换配置文件失败：{error}")),
+    )
+}
+
+/// 把 `[provider]` 默认值补丁真实落盘到指定路径：读原文件（不存在视为空）
+/// -> 无损编辑 -> 严格校验 -> 原子写 -> 使内存配置缓存失效。
+/// 任一步失败都不会改动磁盘原文件。
+fn persist_provider_defaults_to_path(
+    path: &std::path::Path,
+    patch: &ProviderDefaultsPatch,
+) -> Result<(), String> {
+    let text = if path.exists() {
+        std::fs::read_to_string(path).map_err(|error| format!("读取 config.toml 失败：{error}"))?
+    } else {
+        String::new()
+    };
+    let updated = apply_provider_defaults_patch(&text, patch)?;
+    if updated != text {
+        write_config_atomically(path, &updated)?;
+    }
+    jcode_base::config::Config::invalidate_cache();
+    Ok(())
+}
+
+fn persist_provider_defaults(patch: &ProviderDefaultsPatch) -> Result<(), String> {
+    let path = jcode_base::config::Config::path()
+        .ok_or_else(|| "找不到 config.toml 路径".to_string())?;
+    persist_provider_defaults_to_path(&path, patch)
+}
+
+fn persist_default_reasoning_effort_to_path(
+    path: &std::path::Path,
+    effort: Option<&str>,
+) -> Result<(), String> {
+    persist_provider_defaults_to_path(
+        path,
+        &ProviderDefaultsPatch {
+            default_reasoning_effort: Some(effort.map(str::to_string)),
+            ..Default::default()
+        },
+    )
+}
+
+/// 纯文本版无损设置/清除默认思考强度（供单测与无落盘场景使用）：
+/// 解析失败时原样返回，落盘路径一律走 `apply_provider_defaults_patch`。
+fn apply_default_reasoning_effort_to_toml(text: &str, effort: Option<&str>) -> String {
+    let patch = ProviderDefaultsPatch {
+        default_reasoning_effort: Some(effort.map(str::to_string)),
+        ..Default::default()
+    };
+    match apply_provider_defaults_patch(text, &patch) {
+        Ok(updated) => {
+            // `toml_edit` 对新键的位置与旧逐行实现不同：存在 `[provider]`
+            // 且无该键时，把新键行挪到 `default_model` 行后便于人读核对。
+            if effort.is_some() && !text.contains("default_reasoning_effort") {
+                move_effort_line_after_default_model(&updated)
+            } else {
+                updated
+            }
+        }
+        Err(_) => text.to_string(),
+    }
+}
+
+/// 把刚写入的 `default_reasoning_effort` 行移动到 `[provider]` 段内
+/// `default_model` 行之后（无此行则不动）。仅处理新建键的排版情形。
+fn move_effort_line_after_default_model(text: &str) -> String {
+    let mut lines: Vec<&str> = text.split('\n').collect();
+    let Some(effort_at) = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("default_reasoning_effort"))
+    else {
+        return text.to_string();
+    };
+    let Some(model_at) = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("default_model"))
+    else {
+        return text.to_string();
+    };
+    if effort_at > model_at {
+        return text.to_string();
+    }
+    let effort_line = lines.remove(effort_at);
+    let model_at = lines
+        .iter()
+        .position(|line| line.trim_start().starts_with("default_model"))
+        .unwrap_or(0);
+    lines.insert(model_at + 1, effort_line);
+    lines.join("\n")
+}
+
+/// 将默认思考强度以无损、校验后原子写回 `config.toml` 的 `[provider]` 段。
+fn persist_default_reasoning_effort_toml(effort: Option<&str>) -> Result<(), String> {
+    let path = jcode_base::config::Config::path()
+        .ok_or_else(|| "找不到 config.toml 路径".to_string())?;
+    persist_default_reasoning_effort_to_path(&path, effort)
+}
+
+/// 默认思考强度胶囊标签：与模型弹层思考深度文案保持一致（中文短档名）。
+fn default_effort_label(zh: bool, level: &str) -> String {
+    if zh {
+        match level {
+            "none" => "关闭".to_string(),
+            "minimal" => "极简".to_string(),
+            "low" => "低".to_string(),
+            "medium" => "中".to_string(),
+            "high" => "高".to_string(),
+            "xhigh" => "极高".to_string(),
+            "max" => "最大深度".to_string(),
+            "persistent" => "持续".to_string(),
+            other => crate::effort::label(other).to_string(),
+        }
+    } else {
+        crate::effort::label(level).to_string()
+    }
 }
 
 /// 模型 ID 支持逗号 / 分号 / 空格 / 换行批量粘贴，去重并保留顺序。
@@ -3086,6 +3953,7 @@ mod providers_model_browser_tests {
             base_url: "https://relay.example/v1".to_string(),
             models: models.iter().map(|model| model.to_string()).collect(),
             default_model: default_model.map(|model| model.to_string()),
+            supports_reasoning_effort: true,
         }
     }
 
@@ -3242,5 +4110,329 @@ mod providers_model_browser_tests {
             parse_model_ids("a, b;c\nd，e、a"),
             vec!["a".to_string(), "b".to_string(), "c".to_string(), "d".to_string(), "e".to_string()]
         );
+    }
+
+    #[test]
+    fn default_effort_normalizes_auto_and_invalid_values() {
+        assert_eq!(normalize_default_effort(None), None);
+        assert_eq!(normalize_default_effort(Some("")), None);
+        assert_eq!(normalize_default_effort(Some("  ")), None);
+        assert_eq!(normalize_default_effort(Some("auto")), None);
+        assert_eq!(normalize_default_effort(Some(" AUTO ")), None);
+        assert_eq!(normalize_default_effort(Some("High")), Some("high".to_string()));
+        assert_eq!(normalize_default_effort(Some("xhigh")), Some("xhigh".to_string()));
+        assert_eq!(normalize_default_effort(Some("bad value")), None);
+        assert_eq!(normalize_default_effort(Some("\"high\"")), None);
+        // 生效判定：未设置即自动；设置值不在合法档位内回落为自动。
+        assert_eq!(effective_default_effort(None, &["low", "high"]), None);
+        assert_eq!(
+            effective_default_effort(Some("HIGH"), &["low", "high"]),
+            Some("high".to_string())
+        );
+        assert_eq!(effective_default_effort(Some("max"), &["low", "high"]), None);
+        assert_eq!(effective_default_effort(Some("high"), &[]), None);
+    }
+
+    #[test]
+    fn default_effort_ladder_follows_model_family_caps() {
+        let gemini = default_effort_ladder(Some("magpie"), Some("agy-cli/gemini-4-neon"), true);
+        assert!(gemini.contains(&"xhigh"), "{gemini:?}");
+        assert!(!gemini.contains(&"max"), "{gemini:?}");
+        let deepseek =
+            default_effort_ladder(Some("magpie"), Some("opencode-go/deepseek-v4.1-flash"), true);
+        assert!(deepseek.contains(&"max"), "{deepseek:?}");
+        assert!(!deepseek.contains(&"xhigh"), "{deepseek:?}");
+        assert!(default_effort_ladder(Some("ollama"), Some("llama3"), false).is_empty());
+        assert!(default_effort_ladder(Some("magpie"), None, true).is_empty());
+        assert!(default_effort_ladder(None, Some("  "), true).is_empty());
+        // 未知家族：仅当自定义供应商声明支持时回落到 DeepSeek 档位。
+        assert_eq!(
+            default_effort_ladder(Some("magpie"), Some("some-unknown-model"), true),
+            jcode_provider_core::DEEPSEEK_SELECTABLE_EFFORTS.to_vec()
+        );
+        assert!(default_effort_ladder(Some("magpie"), Some("some-unknown-model"), false).is_empty());
+        // 路由前缀与供应商钉住后缀不影响推理。
+        let routed = default_effort_ladder(None, Some("magpie:agy-cli/gemini-4-neon"), false);
+        assert!(routed.contains(&"xhigh") && !routed.contains(&"max"), "{routed:?}");
+    }
+
+    #[test]
+    fn switching_default_model_reconciles_effort_to_new_ladder() {
+        // Gemini 独有 xhigh 切到 DeepSeek 应清除；DeepSeek 独有 max 切到 Gemini 应清除。
+        assert_eq!(
+            reconciled_default_effort(Some("xhigh"), Some("magpie"), Some("work/deepseek-v4.1-flash"), true),
+            None
+        );
+        assert_eq!(
+            reconciled_default_effort(Some("max"), Some("magpie"), Some("agy-cli/gemini-4-neon"), true),
+            None
+        );
+        // 两边都支持的档位保留（大小写规范化）。
+        assert_eq!(
+            reconciled_default_effort(Some("High"), Some("magpie"), Some("work/deepseek-v4.1-flash"), true),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            reconciled_default_effort(Some("xhigh"), Some("magpie"), Some("agy-cli/gemini-4-neon"), true),
+            Some("xhigh".to_string())
+        );
+        // 自动保持自动；目标模型无独立档位时一律清除。
+        assert_eq!(
+            reconciled_default_effort(None, Some("magpie"), Some("agy-cli/gemini-4-neon"), true),
+            None
+        );
+        assert_eq!(
+            reconciled_default_effort(Some("high"), Some("ollama"), Some("llama3"), false),
+            None
+        );
+    }
+
+    #[test]
+    fn toml_set_effort_preserves_other_sections_and_comments() {
+        let text = "# 顶部注释\ncaret_style = \"block\"\n\n[provider]\ndefault_provider = \"magpie\"\ndefault_model = \"agy-cli/gemini-4-neon\"\n# 保留注释\n\n[agents]\nswarm_max_concurrent_agents = 4\n\n[providers.magpie]\ndefault_model = \"a6/gpt-6.2-sol\"\n";
+        let updated = apply_default_reasoning_effort_to_toml(text, Some("xhigh"));
+        assert!(updated.contains("default_reasoning_effort = \"xhigh\"\n"), "{updated}");
+        assert!(updated.contains("# 顶部注释"), "{updated}");
+        assert!(updated.contains("caret_style = \"block\""), "{updated}");
+        assert!(updated.contains("# 保留注释"), "{updated}");
+        assert!(updated.contains("swarm_max_concurrent_agents = 4"), "{updated}");
+        assert!(updated.contains("[providers.magpie]"), "{updated}");
+        assert!(updated.contains("default_provider = \"magpie\""), "{updated}");
+        // 新键紧跟 default_model 行之后。
+        let model_at = updated.find("default_model = \"agy-cli/gemini-4-neon\"").expect("model line");
+        let effort_at = updated.find("default_reasoning_effort").expect("effort line");
+        let comment_at = updated.find("# 保留注释").expect("comment");
+        assert!(model_at < effort_at && effort_at < comment_at, "{updated}");
+    }
+
+    #[test]
+    fn toml_replace_and_clear_effort_only_touch_provider_section() {
+        let text = "[provider]\ndefault_model = \"m1\"\ndefault_reasoning_effort = \"max\"\n\n[other]\ndefault_reasoning_effort = \"low\"\n";
+        let replaced = apply_default_reasoning_effort_to_toml(text, Some("high"));
+        assert!(replaced.contains("[provider]\ndefault_model = \"m1\"\ndefault_reasoning_effort = \"high\""), "{replaced}");
+        assert!(replaced.contains("[other]\ndefault_reasoning_effort = \"low\""), "{replaced}");
+        let cleared = apply_default_reasoning_effort_to_toml(text, None);
+        assert!(!cleared.contains("default_model = \"m1\"\ndefault_reasoning_effort"), "{cleared}");
+        assert!(cleared.contains("[provider]\ndefault_model = \"m1\"\n"), "{cleared}");
+        // 其他段同名键逐字保留。
+        assert!(cleared.contains("[other]\ndefault_reasoning_effort = \"low\""), "{cleared}");
+        // 清除不存在时不新增段；设置时缺段则新建 [provider]。
+        assert_eq!(apply_default_reasoning_effort_to_toml("[agents]\nx = 1\n", None), "[agents]\nx = 1\n");
+        let created = apply_default_reasoning_effort_to_toml("[agents]\nx = 1\n", Some("low"));
+        assert!(created.contains("[provider]\ndefault_reasoning_effort = \"low\""), "{created}");
+        assert!(created.contains("[agents]\nx = 1"), "{created}");
+    }
+
+    fn provider_defaults_patch(
+        provider: Option<Option<&str>>,
+        model: Option<Option<&str>>,
+        effort: Option<Option<&str>>,
+    ) -> ProviderDefaultsPatch {
+        ProviderDefaultsPatch {
+            default_provider: provider.map(|v| v.map(str::to_string)),
+            default_model: model.map(|v| v.map(str::to_string)),
+            default_reasoning_effort: effort.map(|v| v.map(str::to_string)),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn real_file_patch_preserves_comments_unknown_fields_and_other_sections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# 顶部注释\ncaret_style = \"block\"\n\n[provider]\ndefault_provider = \"magpie\"\ndefault_model = \"agy-cli/gemini-4-neon\"\nunknown_future_key = \"保留我\"\n# 保留注释\n\n[future_section]\nwhatever = 42\n";
+        std::fs::write(&path, original).unwrap();
+        persist_provider_defaults_to_path(
+            &path,
+            &provider_defaults_patch(
+                Some(Some("magpie")),
+                Some(Some("work/deepseek-v4.1-flash")),
+                Some(Some("max")),
+            ),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# 顶部注释"), "{text}");
+        assert!(text.contains("caret_style = \"block\""), "{text}");
+        assert!(text.contains("unknown_future_key = \"保留我\""), "{text}");
+        assert!(text.contains("# 保留注释"), "{text}");
+        assert!(text.contains("[future_section]\nwhatever = 42"), "{text}");
+        let parsed: jcode_base::config::Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.provider.default_provider.as_deref(), Some("magpie"));
+        assert_eq!(
+            parsed.provider.default_model.as_deref(),
+            Some("work/deepseek-v4.1-flash")
+        );
+        assert_eq!(parsed.provider.default_reasoning_effort.as_deref(), Some("max"));
+    }
+
+    #[test]
+    fn real_file_invalid_toml_is_rejected_and_left_byte_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "this is = = not valid toml [[[\n";
+        std::fs::write(&path, original).unwrap();
+        let result = persist_default_reasoning_effort_to_path(&path, Some("high"));
+        assert!(result.is_err(), "坏 TOML 必须拒绝保存：{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+    }
+
+    #[test]
+    fn real_file_patch_does_not_bake_env_overrides_into_disk() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\ndefault_provider = \"magpie\"\ndefault_model = \"m1\"\n",
+        )
+        .unwrap();
+        // 环境变量只影响 `Config::load()` 的内存覆盖，落盘补丁绝不写进去。
+        unsafe {
+            std::env::set_var("JCODE_MODEL", "env-only-model");
+            std::env::set_var("JCODE_PROVIDER", "env-provider");
+        }
+        let result = persist_default_reasoning_effort_to_path(&path, Some("high"));
+        unsafe {
+            std::env::remove_var("JCODE_MODEL");
+            std::env::remove_var("JCODE_PROVIDER");
+        }
+        result.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("env-only-model"), "{text}");
+        assert!(!text.contains("env-provider"), "{text}");
+        let parsed: jcode_base::config::Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.provider.default_provider.as_deref(), Some("magpie"));
+        assert_eq!(parsed.provider.default_model.as_deref(), Some("m1"));
+        assert_eq!(parsed.provider.default_reasoning_effort.as_deref(), Some("high"));
+    }
+
+    #[test]
+    fn real_file_clearing_effort_removes_key_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\ndefault_model = \"m1\"\ndefault_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        persist_default_reasoning_effort_to_path(&path, None).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("default_reasoning_effort"), "{text}");
+        let parsed: jcode_base::config::Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.provider.default_reasoning_effort, None);
+    }
+
+    #[test]
+    fn deleting_default_gemini_clears_xhigh_on_disk_and_memory() {
+        // M1①：删除默认 Gemini 后回落 DeepSeek，xhigh 在两边都必须清除。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\ndefault_provider = \"magpie\"\ndefault_model = \"agy-cli/gemini-4-neon\"\ndefault_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        let models = vec![
+            "agy-cli/gemini-4-neon".to_string(),
+            "work/deepseek-v4.1-flash".to_string(),
+        ];
+        let next = remove_model_id(&models, "agy-cli/gemini-4-neon");
+        let fallback = next.first().cloned();
+        let memory_effort = reconciled_default_effort(
+            Some("xhigh"),
+            Some("magpie"),
+            fallback.as_deref(),
+            true,
+        );
+        assert_eq!(memory_effort, None);
+        persist_provider_defaults_to_path(
+            &path,
+            &provider_defaults_patch(
+                None,
+                Some(fallback.as_deref()),
+                Some(memory_effort.as_deref()),
+            ),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("xhigh"), "{text}");
+        assert!(text.contains("work/deepseek-v4.1-flash"), "{text}");
+        let parsed: jcode_base::config::Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.provider.default_reasoning_effort, None);
+        assert_eq!(
+            parsed.provider.default_model.as_deref(),
+            Some("work/deepseek-v4.1-flash")
+        );
+    }
+
+    #[test]
+    fn editing_provider_removing_default_or_disabling_reasoning_clears_effort() {
+        // M1②a：关闭推理开关后，磁盘与内存同步清掉失效默认强度。
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\ndefault_provider = \"magpie\"\ndefault_model = \"agy-cli/gemini-4-neon\"\ndefault_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        let after_toggle = effort_after_provider_edit(
+            Some("xhigh"),
+            "magpie",
+            Some("agy-cli/gemini-4-neon"),
+            false,
+            true,
+        );
+        assert_eq!(after_toggle, None);
+        persist_default_reasoning_effort_to_path(&path, after_toggle.as_deref()).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("xhigh"), "{text}");
+        let parsed: jcode_base::config::Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.provider.default_reasoning_effort, None);
+
+        // M1②b：编辑移除默认模型、回落到 DeepSeek 后，xhigh 同样失效清除。
+        let after_model_change = effort_after_provider_edit(
+            Some("xhigh"),
+            "magpie",
+            Some("work/deepseek-v4.1-flash"),
+            true,
+            true,
+        );
+        assert_eq!(after_model_change, None);
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("config.toml");
+        std::fs::write(
+            &path2,
+            "[provider]\ndefault_provider = \"magpie\"\ndefault_model = \"agy-cli/gemini-4-neon\"\ndefault_reasoning_effort = \"xhigh\"\n",
+        )
+        .unwrap();
+        persist_provider_defaults_to_path(
+            &path2,
+            &provider_defaults_patch(
+                None,
+                Some(Some("work/deepseek-v4.1-flash")),
+                Some(after_model_change.as_deref()),
+            ),
+        )
+        .unwrap();
+        let text2 = std::fs::read_to_string(&path2).unwrap();
+        assert!(!text2.contains("xhigh"), "{text2}");
+        let parsed2: jcode_base::config::Config = toml::from_str(&text2).unwrap();
+        assert_eq!(parsed2.provider.default_reasoning_effort, None);
+        assert_eq!(
+            parsed2.provider.default_model.as_deref(),
+            Some("work/deepseek-v4.1-flash")
+        );
+    }
+
+    #[test]
+    fn persistent_effort_has_chinese_short_label() {
+        // L1：中文界面不能露出英文原词 `persistent`。
+        let zh_label = default_effort_label(true, "persistent");
+        assert_eq!(zh_label, "持续");
+        assert_ne!(zh_label, "persistent");
+        assert_eq!(crate::effort::label("persistent"), "Persistent");
+        assert_eq!(default_effort_label(false, "persistent"), "Persistent");
     }
 }

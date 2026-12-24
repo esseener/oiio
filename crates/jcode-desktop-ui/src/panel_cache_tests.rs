@@ -100,6 +100,133 @@ fn panel_cache_descendant_composer_notifications_remain_live(cx: &mut gpui::Test
 }
 
 #[gpui::test]
+fn continuous_typing_and_deleting_do_not_rebuild_panel(cx: &mut gpui::TestAppContext) {
+    let (workspace, vcx) = cx.add_window_view(|_, cx| {
+        let mut workspace = Workspace::for_test(learning::Coach::new(), cx);
+        workspace.push_test_panel("cache-typing", cx);
+        workspace
+    });
+    let panel = workspace.read_with(vcx, |w, _| w.test_panel(0).unwrap());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.focus(&panel.read(cx).input_focus_handle(cx), cx));
+    vcx.run_until_parked();
+    // First character flips empty -> non-empty: the Panel must rebuild once
+    // so the send button gets its draft face.
+    let before_flip = count(&panel);
+    vcx.simulate_keystrokes("a");
+    vcx.run_until_parked();
+    assert!(
+        count(&panel) > before_flip,
+        "empty -> non-empty must rebuild the panel"
+    );
+    let input = panel.read_with(vcx, |panel, _| panel.input.clone());
+    // Continuous single-line typing: splice only, zero Panel renders.
+    let before = count(&panel);
+    let input_before = count_id(input.entity_id());
+    vcx.simulate_keystrokes("b");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("c");
+    vcx.run_until_parked();
+    assert_eq!(
+        count(&panel),
+        before,
+        "continuous typing must not rebuild the panel"
+    );
+    assert!(
+        count_id(input.entity_id()) > input_before,
+        "the input itself must stay live"
+    );
+    assert_eq!(
+        panel.read_with(vcx, |panel, cx| panel.snapshot(cx).draft.content),
+        "abc"
+    );
+    // Continuous single-line deleting down to one character: still zero.
+    vcx.simulate_keystrokes("backspace");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("backspace");
+    vcx.run_until_parked();
+    assert_eq!(
+        count(&panel),
+        before,
+        "continuous deleting must not rebuild the panel"
+    );
+    assert_eq!(
+        panel.read_with(vcx, |panel, cx| panel.snapshot(cx).draft.content),
+        "a"
+    );
+    // Deleting the last character flips non-empty -> empty: rebuild again.
+    vcx.simulate_keystrokes("backspace");
+    vcx.run_until_parked();
+    assert!(
+        count(&panel) > before,
+        "non-empty -> empty must rebuild the panel"
+    );
+    assert_eq!(
+        panel.read_with(vcx, |panel, cx| panel.snapshot(cx).draft.content),
+        ""
+    );
+}
+
+#[gpui::test]
+fn coarse_chrome_flips_rebuild_panel(cx: &mut gpui::TestAppContext) {
+    let (workspace, vcx) = cx.add_window_view(|_, cx| {
+        let mut workspace = Workspace::for_test(learning::Coach::new(), cx);
+        workspace.push_test_panel("cache-coarse", cx);
+        workspace
+    });
+    let panel = workspace.read_with(vcx, |w, _| w.test_panel(0).unwrap());
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.focus(&panel.read(cx).input_focus_handle(cx), cx));
+    vcx.run_until_parked();
+    // Height change: a second visual line must rebuild the panel around
+    // the taller composer (chrome line-count flip and/or splice fallback).
+    vcx.simulate_keystrokes("x");
+    vcx.run_until_parked();
+    let before = count(&panel);
+    panel.update(vcx, |panel, cx| {
+        panel.input.update(cx, |input, cx| {
+            input.set_content("x\nsecond line".into(), cx)
+        });
+    });
+    vcx.run_until_parked();
+    assert!(
+        count(&panel) > before,
+        "a new visual line must rebuild the panel"
+    );
+    assert_eq!(
+        panel.read_with(vcx, |panel, cx| panel.input_chrome.read(cx).visual_line_count),
+        2
+    );
+    // Right-click context menu open/close flips rebuild the panel.
+    let before = count(&panel);
+    let composer = vcx.debug_bounds("prompt-input").unwrap();
+    vcx.simulate_mouse_down(composer.center(), gpui::MouseButton::Right, Default::default());
+    vcx.run_until_parked();
+    assert!(
+        panel.read_with(vcx, |panel, cx| panel.input.read(cx).has_context_menu()),
+        "right-click must open the input context menu"
+    );
+    assert!(count(&panel) > before, "context menu open must rebuild");
+    let before = count(&panel);
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    assert!(
+        !panel.read_with(vcx, |panel, cx| panel.input.read(cx).has_context_menu()),
+        "escape must close the input context menu"
+    );
+    assert!(count(&panel) > before, "context menu close must rebuild");
+    // Voice preview flips rebuild the panel (and the overlay clears it).
+    let before = count(&panel);
+    panel.update(vcx, |panel, cx| {
+        panel
+            .input
+            .update(cx, |input, cx| input.set_voice_preview(Some("hi".into()), cx));
+    });
+    vcx.run_until_parked();
+    assert!(count(&panel) > before, "voice preview flip must rebuild");
+}
+
+#[gpui::test]
 fn typing_pauses_do_not_repaint_the_panel_while_the_caret_is_solid(cx: &mut gpui::TestAppContext) {
     let (workspace, vcx) = cx.add_window_view(|_, cx| {
         let mut workspace = Workspace::for_test(learning::Coach::new(), cx);

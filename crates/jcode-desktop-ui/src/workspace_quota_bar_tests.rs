@@ -2,9 +2,11 @@
 use super::quota_bar::{
     format_cached_snapshot_label_with, format_pill_numeric_label, freshness_label_at,
     headline_account, hidden_quota_entry_label, localize_quota_notice_with,
-    localized_window_name_with, pill_brand_and_limit, quota_account_hide_key,
+    localized_window_name_with, manual_refresh_busy, manual_refresh_feedback_text,
+    pill_brand_and_limit, pill_brand_and_limit_detailed, quota_account_hide_key,
     quota_pill_width_tier, quota_relay_report_hide_key, relay_brand_for_report,
-    routed_magpie_account_id, short_brand, short_window_tag, visible_quota_accounts,
+    routed_magpie_account_id, short_brand, short_window_tag, unrouted_fallback_caption,
+    visible_quota_accounts,
 };
 use super::*;
 
@@ -393,8 +395,15 @@ fn quota_popover_opens_filters_refreshes_and_closes(cx: &mut gpui::TestAppContex
     vcx.simulate_click(refresh.center(), gpui::Modifiers::default());
     vcx.run_until_parked();
     assert!(workspace.read_with(vcx, |w, _| {
-        w.quota_bar.manual_refresh_requested_at.is_some()
+        w.quota_bar.manual_refresh_generation.is_some()
     }));
+
+    // Complete the generation so the process-wide tracker does not leak an
+    // in-flight refresh into later tests.
+    let generation = workspace.read_with(vcx, |w, _| w.quota_bar.manual_refresh_generation);
+    if let Some(generation) = generation {
+        accounts::complete_manual_refresh_for_tests(generation, &[], None);
+    }
 
     // Escape closes the popover.
     let focus = workspace.read_with(vcx, |w, _| w.focus_handle.clone());
@@ -1125,4 +1134,164 @@ fn pill_scopes_antigravity_limits_to_active_model_pool_and_localizes_cache_hints
     assert!(
         localize_quota_notice_with("agy's sign-in is due to be renewed.", true).contains("续期")
     );
+}
+
+#[test]
+fn manual_refresh_busy_waits_for_its_own_generation() {
+    // Same generation in flight: busy, however long the fetch takes.
+    assert!(manual_refresh_busy(Some(3), Some(3)));
+    // A different generation in flight (this window's already finished):
+    // not busy for this window's stale generation.
+    assert!(!manual_refresh_busy(Some(3), Some(4)));
+    // Generation completed: not busy.
+    assert!(!manual_refresh_busy(Some(3), None));
+    // Another window started a refresh: genuinely refreshing.
+    assert!(manual_refresh_busy(None, Some(5)));
+    assert!(!manual_refresh_busy(None, None));
+}
+
+fn refresh_outcome(
+    kind: accounts::ManualRefreshOutcomeKind,
+    attempted: u64,
+    succeeded: u64,
+    failed: u64,
+    error: Option<&str>,
+) -> accounts::ManualRefreshOutcome {
+    accounts::ManualRefreshOutcome {
+        generation: 1,
+        completed_unix_ms: 1000,
+        kind,
+        has_magpie_summary: attempted > 0,
+        attempted,
+        succeeded,
+        failed,
+        error: error.map(str::to_string),
+        refreshed_at: None,
+    }
+}
+
+#[test]
+fn manual_refresh_feedback_text_covers_success_partial_and_failure() {
+    use accounts::ManualRefreshOutcomeKind::*;
+    // Legacy binary (no magpie_refresh): completion time still shown.
+    let legacy = refresh_outcome(Succeeded, 0, 0, 0, None);
+    assert_eq!(
+        manual_refresh_feedback_text(&legacy, "Just updated", false),
+        "Refreshed · Just updated"
+    );
+    assert_eq!(
+        manual_refresh_feedback_text(&legacy, "刚刚更新", true),
+        "已刷新 · 刚刚更新"
+    );
+    // Magpie success shows the refreshed account count.
+    let magpie_ok = refresh_outcome(Succeeded, 4, 4, 0, None);
+    assert_eq!(
+        manual_refresh_feedback_text(&magpie_ok, "Just updated", false),
+        "Refreshed · Just updated · 4/4"
+    );
+    let partial = refresh_outcome(PartiallyFailed, 5, 3, 2, Some("HTTP 503"));
+    assert_eq!(
+        manual_refresh_feedback_text(&partial, "Just updated", false),
+        "Some accounts failed to refresh (3/5): HTTP 503"
+    );
+    assert_eq!(
+        manual_refresh_feedback_text(&partial, "刚刚更新", true),
+        "部分账号刷新失败（3/5）：HTTP 503"
+    );
+    let failed = refresh_outcome(Failed, 2, 0, 2, Some("HTTP 503"));
+    assert_eq!(
+        manual_refresh_feedback_text(&failed, "Just updated", false),
+        "Upstream refresh failed, showing cached data: HTTP 503"
+    );
+    assert_eq!(
+        manual_refresh_feedback_text(&failed, "刚刚更新", true),
+        "上游刷新失败，当前显示缓存数据：HTTP 503"
+    );
+}
+
+#[test]
+fn manual_refresh_feedback_never_reports_refetch_failure_as_success() {
+    use accounts::ManualRefreshOutcomeKind::*;
+    // H1: POST 成功但回拉失败的摘要 `failed` 为 0，outcome 已分类为
+    // PartiallyFailed；反馈文案必须展示失败原因，不能显示「已刷新」。
+    let refetch_failed = refresh_outcome(PartiallyFailed, 2, 2, 0, Some("refetch failed"));
+    let en = manual_refresh_feedback_text(&refetch_failed, "Just updated", false);
+    assert_eq!(en, "Some accounts failed to refresh (2/2): refetch failed");
+    assert!(!en.starts_with("Refreshed"));
+    let zh = manual_refresh_feedback_text(&refetch_failed, "刚刚更新", true);
+    assert_eq!(zh, "部分账号刷新失败（2/2）：refetch failed");
+    assert!(!zh.starts_with("已刷新"));
+    // 零摘要且已配置 Magpie 无可用窗口：Failed 并展示合成错误。
+    let zero_summary = refresh_outcome(Failed, 0, 0, 0, Some("no usable Magpie quota data returned"));
+    assert_eq!(
+        manual_refresh_feedback_text(&zero_summary, "刚刚更新", true),
+        "上游刷新失败，当前显示缓存数据：no usable Magpie quota data returned"
+    );
+}
+
+#[test]
+fn manual_refresh_feedback_zero_zero_zero_terminal_row_shows_kernel_error_without_counts() {
+    use accounts::ManualRefreshOutcomeKind::*;
+    // 内核终局行 0/0/0 + error：归类 Failed，透出内核原文，胶囊无 `0/0`。
+    let terminal = refresh_outcome(Failed, 0, 0, 0, Some("no refreshable quota targets"));
+    let zh = manual_refresh_feedback_text(&terminal, "刚刚更新", true);
+    assert_eq!(zh, "上游刷新失败，当前显示缓存数据：no refreshable quota targets");
+    assert!(!zh.contains("0/0"), "{zh}");
+    let en = manual_refresh_feedback_text(&terminal, "Just updated", false);
+    assert_eq!(en, "Upstream refresh failed, showing cached data: no refreshable quota targets");
+    assert!(!en.contains("0/0"), "{en}");
+    // 防御：PartiallyFailed 且 attempted 为 0 时同样不渲染计数。
+    let partial_zero = refresh_outcome(PartiallyFailed, 0, 0, 0, Some("no refreshable quota targets"));
+    let zh_partial = manual_refresh_feedback_text(&partial_zero, "刚刚更新", true);
+    assert_eq!(zh_partial, "部分账号刷新失败：no refreshable quota targets");
+    assert!(!zh_partial.contains("0/0"), "{zh_partial}");
+}
+
+#[test]
+fn unrouted_fallback_names_its_upstream_and_routed_models_stay_exact() {
+    let relay = account(
+        "magpie",
+        "Magpie",
+        "available",
+        Vec::new(),
+        vec![
+            report(
+                "WorkBuddy [Magpie]",
+                vec![limit("Total credits", 79.0, None)],
+                vec![("Magpie relay", "magpie"), ("Magpie provider", "workbuddy")],
+            ),
+            report(
+                "OpenCode Go [Magpie]",
+                vec![limit("5 hours", 13.0, None)],
+                vec![
+                    ("Magpie relay", "magpie"),
+                    ("Magpie provider", "opencode-go"),
+                ],
+            ),
+        ],
+    );
+    // No routed model: busiest upstream (WorkBuddy), explicitly labelled.
+    let detailed = pill_brand_and_limit_detailed(&relay, None, &[]);
+    assert!(detailed.unrouted_fallback);
+    assert_eq!(detailed.brand, "WorkBuddy");
+    assert_eq!(detailed.limit, Some(("Total credits".to_string(), 79.0)));
+    assert_eq!(
+        unrouted_fallback_caption(&detailed.brand, true),
+        "未绑定当前模型 · 显示最忙上游：WorkBuddy"
+    );
+    assert_eq!(
+        unrouted_fallback_caption(&detailed.brand, false),
+        "No model bound · busiest upstream: WorkBuddy"
+    );
+    // Routed models keep exact matches and are never labelled unrouted.
+    for model in ["magpie:opencode-go/muse-ember-1.1", "opencode-go/muse-ember-1.1"] {
+        let detailed = pill_brand_and_limit_detailed(&relay, Some(model), &[]);
+        assert!(!detailed.unrouted_fallback, "{model}");
+        assert_eq!(detailed.brand, "OpenCode Go", "{model}");
+        assert_eq!(detailed.limit, Some(("5 hours".to_string(), 13.0)), "{model}");
+    }
+    // Routed but missing upstream: no fallback figure at all.
+    let detailed = pill_brand_and_limit_detailed(&relay, Some("magpie:unknownslug/x"), &[]);
+    assert!(!detailed.unrouted_fallback);
+    assert_eq!(detailed.limit, None);
 }

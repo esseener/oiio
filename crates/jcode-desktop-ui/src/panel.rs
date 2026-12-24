@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::commands::{help_markdown, registered_command};
 use crate::harness::{Bridge, Command, SessionOperation};
-use crate::input::{PromptInput, PromptInputSnapshot};
+use crate::input::{
+    ComposerChromeState, PanelMeasuredBounds, PromptInput, PromptInputSnapshot,
+    paste_preview_bounds_marker,
+};
 use crate::markdown;
 use crate::preview_state::PreviewState;
 use crate::terminal::TerminalPanel;
@@ -665,6 +668,20 @@ pub struct Panel {
     /// Selected workspace surface, independent of temporary keyboard focus.
     surface_focused: bool,
     pub input: Entity<PromptInput>,
+    /// Coarse chrome entity of the current input, cached at replacement so
+    /// renders read it instead of the input entity (see ComposerChromeState).
+    pub(crate) input_chrome: Entity<ComposerChromeState>,
+    input_focus_cached: FocusHandle,
+    /// Entity ID the cached chrome/focus/bounds handles above belong to.
+    /// Some surfaces replace `input` by direct assignment (machines,
+    /// folder search, snapshot restore); render refreshes the caches when
+    /// the owner changes instead of reading the input every frame.
+    input_handles_owner: gpui::EntityId,
+    paste_preview_panel_bounds: PanelMeasuredBounds,
+    /// Last working dir pushed into the input; Panel-owned so render needs
+    /// no input read to decide whether a push is due.
+    synced_input_working_dir: Option<Option<String>>,
+    input_layout_synced: bool,
     pub(super) show_build_footer: bool,
     voice: voice::VoiceState,
     image_pane_open: bool,
@@ -1154,6 +1171,14 @@ impl Panel {
             "idle"
         };
         let activity_owner = cx.entity();
+        let (input_chrome, input_focus_cached, paste_preview_panel_bounds) = {
+            let current = input.read(cx);
+            (
+                current.composer_chrome(),
+                current.focus_handle.clone(),
+                current.paste_preview_panel_bounds(),
+            )
+        };
         Self {
             session_id,
             title: display_title.into(),
@@ -1202,7 +1227,13 @@ impl Panel {
             sidebar_spinner: cx
                 .new(|cx| activity::Spinner::for_sidebar(activity_owner.clone(), cx)),
             surface_focused: true,
+            input_handles_owner: input.entity_id(),
             input,
+            input_chrome,
+            input_focus_cached,
+            paste_preview_panel_bounds,
+            synced_input_working_dir: None,
+            input_layout_synced: false,
             voice: voice::VoiceState::default(),
             image_pane_open: false,
             image_pane_selected: None,
@@ -1548,6 +1579,7 @@ impl Panel {
                 },
             )
         });
+        panel.refresh_input_handles(cx);
         panel.refresh_todoist(cx);
         panel
     }
@@ -1865,7 +1897,7 @@ impl Panel {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .track_focus(&self.input.read(cx).focus_handle)
+            .track_focus(&self.input_focus_cached)
             .child(
                 div()
                     .debug_selector(|| "todoist-header".into())
@@ -2204,16 +2236,26 @@ impl Panel {
                     if cfg!(test)
                         && let Some(panel) = change_weak.upgrade()
                     {
-                        panel.update(app, |this, cx| {
-                            if (content == "/model" || content.starts_with("/model "))
-                                && !this.is_pending_session()
-                            {
+                        // Read first and lease the panel only when the model
+                        // picker must actually flip: leasing it on every
+                        // keystroke marks the panel updated and defeats the
+                        // retained splice that keeps typing cheap.
+                        let should_open = (content == "/model"
+                            || content.starts_with("/model "))
+                            && !panel.read(app).is_pending_session();
+                        let should_close = !should_open
+                            && panel.read(app).model_picker_open
+                            && !content.starts_with("/model ");
+                        if should_open {
+                            panel.update(app, |this, cx| {
                                 this.model_picker_open = true;
                                 cx.notify();
-                            } else if this.model_picker_open && !content.starts_with("/model ") {
+                            });
+                        } else if should_close {
+                            panel.update(app, |this, cx| {
                                 this.close_model_picker(cx);
-                            }
-                        });
+                            });
+                        }
                     }
                 })
                 .with_on_overlay_cancel(move |app| {
@@ -2320,6 +2362,7 @@ impl Panel {
                 this.input
                     .update(cx, |input, cx| input.set_pending_session(true, cx));
             }
+            this.refresh_input_handles(cx);
         });
     }
 
@@ -5364,13 +5407,19 @@ impl Panel {
 
     /// Only neutral reading surfaces may hand typing back to the composer.
     /// Never redirect keys from another editor, picker, terminal or dialog.
-    pub(crate) fn resume_composer_typing(
+    ///
+    /// Read-only gate: returns the handles needed to perform the resume so
+    /// callers holding only a read lease on the panel can act after
+    /// dropping it. Leasing the panel on every keystroke (a `cx.listener`
+    /// or `update`) stamps it updated and defeats the retained splice,
+    /// rebuilding the whole panel per character.
+    pub(crate) fn resume_gate(
         &self,
         event: &gpui::KeyDownEvent,
         workspace_focused: bool,
         window: &mut Window,
-        cx: &mut App,
-    ) -> bool {
+        cx: &App,
+    ) -> Option<(gpui::Entity<PromptInput>, gpui::FocusHandle, String)> {
         let key = &event.keystroke;
         if key.modifiers.control
             || key.modifiers.platform
@@ -5383,7 +5432,7 @@ impl Panel {
             || self.login.is_some()
             || self.transcript_context_menu.is_some()
             || self.recovery_picker_open
-            || self.input_focus_handle(cx) != self.input.read(cx).focus_handle
+            || self.input_focus_handle(cx) != self.input_focus_cached
             || !(workspace_focused
                 || self
                     .transcript_selection
@@ -5391,11 +5440,24 @@ impl Panel {
                     .focus_handle()
                     .is_focused(window))
         {
-            return false;
+            return None;
         }
-        self.focus_input(window, cx);
-        let input = self.input.clone();
-        let text = key.key_char.clone().unwrap();
+        Some((
+            self.input.clone(),
+            self.input_focus_handle(cx),
+            key.key_char.clone().unwrap(),
+        ))
+    }
+
+    /// Performs a resume granted by [`Self::resume_gate`]: focus the
+    /// composer and deferred-insert the character. Needs no panel lease.
+    pub(crate) fn perform_resume(
+        gate: (gpui::Entity<PromptInput>, gpui::FocusHandle, String),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (input, handle, text) = gate;
+        window.focus(&handle, cx);
         // The input's on_change callback updates this panel synchronously.
         // Release the panel borrow before inserting the first character.
         window.defer(cx, move |window, cx| {
@@ -5403,13 +5465,13 @@ impl Panel {
                 gpui::EntityInputHandler::replace_text_in_range(input, None, &text, window, cx);
             });
         });
-        true
     }
+
 
     /// Whether keys typed now are delivered to this panel: its composer, its
     /// current primary surface, or its selectable transcript.
     pub(crate) fn owns_keyboard_focus(&self, window: &Window, cx: &App) -> bool {
-        self.input.read(cx).focus_handle.is_focused(window)
+        self.input_focus_cached.is_focused(window)
             || self.input_focus_handle(cx).is_focused(window)
             || self.focus_handle.contains_focused(window, cx)
             || self
@@ -5592,6 +5654,18 @@ impl Panel {
             .is_focused(window)
     }
 
+    /// Re-cache chrome/focus/bounds handles after the input entity was
+    /// replaced (connect_input, todoist, side document). Outside render.
+    pub(crate) fn refresh_input_handles(&mut self, cx: &App) {
+        let input = self.input.read(cx);
+        self.input_handles_owner = self.input.entity_id();
+        self.input_chrome = input.composer_chrome();
+        self.input_focus_cached = input.focus_handle.clone();
+        self.paste_preview_panel_bounds = input.paste_preview_panel_bounds();
+        self.synced_input_working_dir = None;
+        self.input_layout_synced = false;
+    }
+
     pub fn input_focus_handle(&self, cx: &App) -> FocusHandle {
         if let Some(handle) = self.login_input_focus_handle(cx) {
             return handle;
@@ -5615,7 +5689,7 @@ impl Panel {
             // bubbling through the rendered panel tree.
             self.focus_handle.clone()
         } else {
-            self.input.read(cx).focus_handle.clone()
+            self.input_focus_cached.clone()
         }
     }
 
@@ -5702,6 +5776,11 @@ fn append_reasoning(items: &mut Vec<Item>, text: String) {
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render_scope = crate::render_stats::scope("Panel");
+        // Direct `panel.input =` replacements bypass refresh_input_handles;
+        // catch them here by entity ID (no input read when unchanged).
+        if self.input.entity_id() != self.input_handles_owner {
+            self.refresh_input_handles(cx);
+        }
         crate::taskbar::set_panel_busy(window, cx.entity_id(), self.is_busy());
         self.sync_text_scale_generation();
         if std::mem::take(&mut self.focus_pending) {
@@ -6075,11 +6154,12 @@ impl Render for Panel {
         };
         let transcript_shell =
             transcript_shell.when(!docked_composer, |el| el.pb(px(TRANSCRIPT_BOTTOM_GAP)));
-        if self
-            .input
-            .read(cx)
-            .needs_layout_update(false, composer::VOICE_TRAILING_SPACE)
-        {
+        // Push Panel-owned layout settings into the input once per input
+        // entity (and working-dir changes as they happen) without reading
+        // the input: a read here would make every keystroke a Panel own
+        // dependency and defeat retained splicing.
+        if !self.input_layout_synced {
+            self.input_layout_synced = true;
             self.input.update(cx, |input, cx| {
                 // The composer keeps one compact docked size everywhere,
                 // including the welcome screen, so it never changes shape
@@ -6088,7 +6168,8 @@ impl Render for Panel {
                 input.set_trailing_inset(composer::VOICE_TRAILING_SPACE, cx);
             });
         }
-        if self.input.read(cx).working_dir() != self.working_dir.as_deref() {
+        if self.synced_input_working_dir.as_ref() != Some(&self.working_dir) {
+            self.synced_input_working_dir = Some(self.working_dir.clone());
             let working_dir = self.working_dir.clone();
             self.input.update(cx, |input, _| {
                 input.set_working_dir(working_dir.as_deref());
@@ -6520,46 +6601,86 @@ impl Render for Panel {
             .on_action(cx.listener(|panel, _: &jarvis::ToggleJarvis, _, cx| {
                 panel.toggle_jarvis(cx);
             }))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if this.resume_composer_typing(event, false, window, cx) {
-                    cx.stop_propagation();
+            .capture_key_down({
+                // Read-only gate: `cx.listener` would lease the panel on
+                // every keystroke, and a lease stamps the panel updated,
+                // which defeats the retained splice and rebuilds the whole
+                // panel per character. `resume_gate` only reads;
+                // `perform_resume` needs no lease (focus + deferred insert).
+                let panel_weak = cx.weak_entity();
+                move |event: &gpui::KeyDownEvent, window, cx| {
+                    let Some(panel) = panel_weak.upgrade() else {
+                        return;
+                    };
+                    let gate = panel.read(cx).resume_gate(event, false, window, cx);
+                    if let Some(gate) = gate {
+                        Panel::perform_resume(gate, window, cx);
+                        cx.stop_propagation();
+                    }
                 }
-            }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape"
-                    && (this.has_transcript_context_menu()
-                        || this.input.read(cx).has_context_menu())
-                {
-                    this.close_transcript_context_menu(cx);
-                    this.input
-                        .update(cx, |input, cx| input.close_context_menu(cx));
-                    cx.stop_propagation();
-                } else if this.model_popover.is_some() && event.keystroke.key == "escape" {
-                    this.close_model_popover(cx);
-                    this.focus_input(window, cx);
-                    cx.stop_propagation();
-                } else if this.effort_popover_open && event.keystroke.key == "escape" {
-                    this.effort_popover_open = false;
-                    this.focus_input(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if this.login.is_some() && event.keystroke.key == "escape" {
-                    this.close_login_picker(cx);
-                    this.focus_input(window, cx);
-                    cx.stop_propagation();
-                } else if this.recovery_picker_open && event.keystroke.key == "escape" {
-                    this.recovery_picker_open = false;
-                    this.focus_input(window, cx);
-                    cx.notify();
-                    cx.stop_propagation();
-                } else if this.diff_review.is_some() && event.keystroke.key == "escape" {
-                    this.close_diff_review(window, cx);
-                    cx.stop_propagation();
-                } else if this.image_preview.is_some() && event.keystroke.key == "escape" {
-                    this.close_image_preview(window, cx);
-                    cx.stop_propagation();
+            })
+            .on_key_down({
+                // Read-only gate for the same reason: lease the panel (via
+                // update) only when an escape action will actually run.
+                let panel_weak = cx.weak_entity();
+                move |event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key != "escape" {
+                        return;
+                    }
+                    let Some(panel) = panel_weak.upgrade() else {
+                        return;
+                    };
+                    let actionable = {
+                        let this = panel.read(cx);
+                        this.has_transcript_context_menu()
+                            || this.input_chrome.read(cx).has_context_menu
+                            || this.model_popover.is_some()
+                            || this.effort_popover_open
+                            || this.login.is_some()
+                            || this.recovery_picker_open
+                            || this.diff_review.is_some()
+                            || this.image_preview.is_some()
+                    };
+                    if !actionable {
+                        return;
+                    }
+                    panel.update(cx, |this, cx| {
+                        if event.keystroke.key == "escape"
+                            && (this.has_transcript_context_menu()
+                                || this.input_chrome.read(cx).has_context_menu)
+                        {
+                            this.close_transcript_context_menu(cx);
+                            this.input
+                                .update(cx, |input, cx| input.close_context_menu(cx));
+                            cx.stop_propagation();
+                        } else if this.model_popover.is_some() && event.keystroke.key == "escape" {
+                            this.close_model_popover(cx);
+                            this.focus_input(window, cx);
+                            cx.stop_propagation();
+                        } else if this.effort_popover_open && event.keystroke.key == "escape" {
+                            this.effort_popover_open = false;
+                            this.focus_input(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.login.is_some() && event.keystroke.key == "escape" {
+                            this.close_login_picker(cx);
+                            this.focus_input(window, cx);
+                            cx.stop_propagation();
+                        } else if this.recovery_picker_open && event.keystroke.key == "escape" {
+                            this.recovery_picker_open = false;
+                            this.focus_input(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.diff_review.is_some() && event.keystroke.key == "escape" {
+                            this.close_diff_review(window, cx);
+                            cx.stop_propagation();
+                        } else if this.image_preview.is_some() && event.keystroke.key == "escape" {
+                            this.close_image_preview(window, cx);
+                            cx.stop_propagation();
+                        }
+                    });
                 }
-            }))
+            })
             .children(crate::harness::remote_host(&self.session_id).map(|host| {
                 let machine = if host == crate::managed_cloud::HOST {
                     "Jcode Cloud".to_string()
@@ -6843,7 +6964,9 @@ impl Render for Panel {
                 self.offscreen_prompt.is_some(),
                 cx.entity().entity_id(),
             ))
-            .child(self.input.read(cx).paste_preview_panel_marker())
+            .child(paste_preview_bounds_marker(
+                self.paste_preview_panel_bounds.clone(),
+            ))
             .children(self.render_image_preview(window, cx))
             .children(self.render_diff_review(cx))
             .children(self.render_login_picker(window, cx))

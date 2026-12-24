@@ -17,7 +17,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
         // Streaming words never resize, move, or replace the draft editor.
-        if self.input.read(cx).has_voice_preview() {
+        if self.input_chrome.read(cx).has_voice_preview {
             self.input
                 .update(cx, |input, cx| input.set_voice_preview(None, cx));
         }

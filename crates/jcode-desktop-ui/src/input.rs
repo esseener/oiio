@@ -38,6 +38,7 @@ mod model_picker;
 mod model_search;
 #[path = "input_paste_preview.rs"]
 mod paste_preview;
+pub(crate) use paste_preview::{MeasuredBounds as PanelMeasuredBounds, bounds_marker as paste_preview_bounds_marker};
 
 use crate::commands::registered_command_entries;
 use crate::theme::{Theme, to_hsla};
@@ -187,6 +188,71 @@ pub fn bind_keys(cx: &mut App) {
     crate::effort::bind_keys(cx);
 }
 
+/// Coarse-grained composer state the owning Panel reads during its render.
+///
+/// The Panel must never read the PromptInput entity itself while rendering:
+/// that records the input as an own dependency, so every keystroke (which
+/// notifies the input) invalidates the Panel's retained subtree and GPUI
+/// rebuilds the whole panel instead of splicing in only the input. This
+/// state lives in its own entity and is only republished when a coarse flag
+/// actually flips, so plain typing (`"a" -> "ab"`) never touches it and the
+/// Panel reuses its retained render around the rebuilt input.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct ComposerChromeState {
+    /// Non-whitespace draft text present (empty <-> non-empty).
+    pub has_trimmed_text: bool,
+    /// Trimmed text or attachments present; drives the send button face.
+    pub has_draft: bool,
+    /// Exact empty-content flag, distinct from trimmed for whitespace drafts.
+    pub content_is_empty: bool,
+    pub has_attachments: bool,
+    pub has_context_menu: bool,
+    pub paste_preview_active: bool,
+    pub has_voice_preview: bool,
+    /// Visual row count of the editor. A change means the box grew or shrank,
+    /// which must rebuild the Panel around it.
+    pub visual_line_count: usize,
+    /// Available catalog routes for the model popover. Republished only when
+    /// the catalog itself changes, never per keystroke.
+    pub available_routes: Vec<jcode_sdk::ModelRouteInfo>,
+}
+
+impl ComposerChromeState {
+    fn initial() -> Self {
+        Self {
+            content_is_empty: true,
+            visual_line_count: 1,
+            ..Self::default()
+        }
+    }
+}
+
+impl Render for ComposerChromeState {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+    }
+}
+
+/// Cache key for one shaped layout of the editor text. Every input that can
+/// change DirectWrite shaping is part of the key, so a hit is exact.
+#[derive(PartialEq)]
+struct ShapeKey {
+    text: SharedString,
+    marked_range: Option<Range<usize>>,
+    placeholder_full: Option<SharedString>,
+    wrap_width_bits: u32,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    font: gpui::Font,
+    text_color_bits: (u32, u32, u32, u32),
+}
+
+struct ShapeCacheEntry {
+    key: ShapeKey,
+    line: PromptLayout,
+    visual_line_count: usize,
+}
+
 pub struct PromptInput {
     pub focus_handle: FocusHandle,
     pub content: SharedString,
@@ -263,6 +329,17 @@ pub struct PromptInput {
     /// retains views between frames and builds again a view whose entities
     /// were updated.
     motion: std::rc::Rc<std::cell::RefCell<MotionState>>,
+    /// Coarse Panel-facing state in its own entity (see ComposerChromeState).
+    chrome_state: Entity<ComposerChromeState>,
+    /// Last published chrome snapshot, to publish only on real flips.
+    chrome_cache: ComposerChromeState,
+    /// Set when the catalog routes changed and must be republished.
+    chrome_routes_dirty: bool,
+    /// The one shaped layout retained between frames. Caret glide and blink
+    /// frames reuse it instead of reshaping unchanged text.
+    shape_cache: RefCell<Option<ShapeCacheEntry>>,
+    #[cfg(test)]
+    shape_text_calls: std::cell::Cell<usize>,
 }
 
 impl Drop for PromptInput {
@@ -788,6 +865,7 @@ impl PromptInput {
         self.marked_range = None;
         self.undo.clear();
         self.redo.clear();
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -798,6 +876,7 @@ impl PromptInput {
         self.attachments.remove(index);
         self.attachment_preview = None;
         self.update_attachment_count();
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -816,6 +895,7 @@ impl PromptInput {
         placeholder: impl Into<SharedString>,
         on_submit: impl Fn(String, Vec<(String, String)>, bool, &mut Window, &mut App) + 'static,
     ) -> Self {
+        let chrome_state = cx.new(|_| ComposerChromeState::initial());
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
@@ -872,6 +952,12 @@ impl PromptInput {
             example_prompts: false,
             working_dir: None,
             motion: Default::default(),
+            chrome_state,
+            chrome_cache: ComposerChromeState::initial(),
+            chrome_routes_dirty: false,
+            shape_cache: RefCell::new(None),
+            #[cfg(test)]
+            shape_text_calls: std::cell::Cell::new(0),
         }
     }
 
@@ -959,6 +1045,62 @@ impl PromptInput {
 
     pub(crate) fn has_voice_preview(&self) -> bool {
         self.voice_preview.is_some()
+    }
+
+    /// The coarse state entity the owning Panel reads in its render, so a
+    /// keystroke never becomes a Panel own-dependency.
+    pub(crate) fn composer_chrome(&self) -> Entity<ComposerChromeState> {
+        self.chrome_state.clone()
+    }
+
+    fn coarse_chrome(&self) -> ComposerChromeState {
+        let has_trimmed_text = !self.content.trim().is_empty();
+        let has_attachments = !self.attachments.is_empty();
+        ComposerChromeState {
+            has_trimmed_text,
+            has_draft: has_trimmed_text || has_attachments,
+            content_is_empty: self.content.is_empty(),
+            has_attachments,
+            has_context_menu: self.context_menu.is_some(),
+            paste_preview_active: self.attachment_preview.is_some(),
+            has_voice_preview: self.voice_preview.is_some(),
+            visual_line_count: self.visual_line_count,
+            available_routes: Vec::new(),
+        }
+    }
+
+    /// Republish the coarse state only when a flag actually flipped (or the
+    /// model catalog changed). Called from every content, attachment, menu
+    /// and preview mutation, plus render and paint as a safety net, so the
+    /// Panel rebuilds in the same frame as e.g. empty -> non-empty but
+    /// never for `"a" -> "ab"` or `"abc" -> "ab"`.
+    fn sync_chrome(&mut self, cx: &mut App) {
+        let next = self.coarse_chrome();
+        let routes_dirty = std::mem::take(&mut self.chrome_routes_dirty);
+        let cache = &self.chrome_cache;
+        let coarse_changed = next.has_trimmed_text != cache.has_trimmed_text
+            || next.has_draft != cache.has_draft
+            || next.content_is_empty != cache.content_is_empty
+            || next.has_attachments != cache.has_attachments
+            || next.has_context_menu != cache.has_context_menu
+            || next.paste_preview_active != cache.paste_preview_active
+            || next.has_voice_preview != cache.has_voice_preview
+            || next.visual_line_count != cache.visual_line_count;
+        if !coarse_changed && !routes_dirty {
+            return;
+        }
+        let mut publish = next;
+        publish.available_routes = if routes_dirty {
+            self.available_model_routes()
+        } else {
+            self.chrome_cache.available_routes.clone()
+        };
+        self.chrome_cache = publish.clone();
+        let chrome = self.chrome_state.clone();
+        chrome.update(cx, |state, cx| {
+            *state = publish;
+            cx.notify();
+        });
     }
 
     pub(crate) fn set_spacious(&mut self, spacious: bool, cx: &mut Context<Self>) {
@@ -1056,6 +1198,7 @@ impl PromptInput {
         model_menu::rank(&mut models, &self.model_details);
         self.set_command_models(models, cx);
         self.applied_model_routes = Some(applied);
+        self.chrome_routes_dirty = true;
         if let Some(model) = selected
             .as_ref()
             .and_then(|row| row.value.strip_prefix("/model "))
@@ -1087,6 +1230,7 @@ impl PromptInput {
             self.command_selection = index;
             self.reveal_command(index);
         }
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -1330,6 +1474,7 @@ impl PromptInput {
         self.history_index = None;
         self.live_draft.clear();
         self.command_selection = 0;
+        self.sync_chrome(cx);
         (self.on_submit)(content, images, queued, window, cx);
         cx.notify();
     }
@@ -1413,6 +1558,7 @@ impl PromptInput {
         });
         self.attachment_preview = Some(paste_preview::Preview::new(self.attachments.len() - 1));
         self.update_attachment_count();
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -1594,12 +1740,14 @@ impl PromptInput {
 
     pub(crate) fn close_context_menu(&mut self, cx: &mut Context<Self>) {
         if self.context_menu.take().is_some() {
+            self.sync_chrome(cx);
             cx.notify();
         }
     }
 
     fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.context_menu = Some(position);
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -1795,6 +1943,7 @@ impl PromptInput {
                 self.voice_preview_scroll.scroll_to_bottom();
             }
             self.voice_preview = preview;
+            self.sync_chrome(cx);
             cx.notify();
         }
     }
@@ -1995,6 +2144,7 @@ impl PromptInput {
         self.reveal_command(0);
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -2278,6 +2428,7 @@ impl EntityInputHandler for PromptInput {
         if let Some(on_change) = &self.on_change {
             on_change(&self.content, cx);
         }
+        self.sync_chrome(cx);
         cx.notify();
     }
 
@@ -2326,6 +2477,7 @@ impl EntityInputHandler for PromptInput {
         if let Some(on_change) = &self.on_change {
             on_change(&self.content, cx);
         }
+        self.sync_chrome(cx);
 
         cx.notify();
     }
@@ -2539,40 +2691,85 @@ impl Element for TextElement {
         };
 
         let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = PromptLayout::new(
-            window
-                .text_system()
-                .shape_text(display_text, font_size, &runs, Some(wrap_width), None)
-                .expect("prompt text should shape"),
-        );
         let line_height = window.line_height();
+        // Reuse the previous frame's shaped layout when nothing that
+        // affects shaping changed: caret glide and blink frames then cost
+        // zero DirectWrite calls. The key covers the shown text, IME
+        // marked range, placeholder reservation, wrap width, font, size,
+        // line height and text color; any change reshapes exactly once.
+        let key = ShapeKey {
+            text: display_text.clone(),
+            marked_range: marked_range.cloned(),
+            placeholder_full: placeholder_full.clone(),
+            wrap_width_bits: f32::from(wrap_width).to_bits(),
+            font_size_bits: f32::from(font_size).to_bits(),
+            line_height_bits: f32::from(line_height).to_bits(),
+            font: style.font(),
+            text_color_bits: (
+                text_color.h.to_bits(),
+                text_color.s.to_bits(),
+                text_color.l.to_bits(),
+                text_color.a.to_bits(),
+            ),
+        };
+        let cached = {
+            let cache = input.shape_cache.borrow();
+            cache
+                .as_ref()
+                .filter(|entry| entry.key == key)
+                .map(|entry| (entry.line.clone(), entry.visual_line_count))
+        };
+        let (line, visual_line_count) = if let Some(hit) = cached {
+            hit
+        } else {
+            #[cfg(test)]
+            input
+                .shape_text_calls
+                .set(input.shape_text_calls.get() + 1);
+            let line = PromptLayout::new(
+                window
+                    .text_system()
+                    .shape_text(display_text, font_size, &runs, Some(wrap_width), None)
+                    .expect("prompt text should shape"),
+            );
+            let mut visual_line_count = line.visual_line_count();
+            if let Some(full) = placeholder_full.filter(|full| !full.is_empty()) {
+                // Reserve the fully typed prompt's height so typing never resizes
+                // the composer mid-word at narrow widths.
+                #[cfg(test)]
+                input
+                    .shape_text_calls
+                    .set(input.shape_text_calls.get() + 1);
+                let full_lines = window
+                    .text_system()
+                    .shape_text(
+                        full.clone(),
+                        font_size,
+                        &[TextRun {
+                            len: full.len(),
+                            font: style.font(),
+                            color: text_color,
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }],
+                        Some(wrap_width),
+                        None,
+                    )
+                    .map(|lines| PromptLayout::new(lines).visual_line_count())
+                    .unwrap_or(1);
+                visual_line_count = visual_line_count.max(full_lines);
+            }
+            *input.shape_cache.borrow_mut() = Some(ShapeCacheEntry {
+                key,
+                line: line.clone(),
+                visual_line_count,
+            });
+            (line, visual_line_count)
+        };
         let target = line
             .position_for_index(cursor, line_height)
             .unwrap_or_default();
-        let mut visual_line_count = line.visual_line_count();
-        if let Some(full) = placeholder_full.filter(|full| !full.is_empty()) {
-            // Reserve the fully typed prompt's height so typing never resizes
-            // the composer mid-word at narrow widths.
-            let full_lines = window
-                .text_system()
-                .shape_text(
-                    full.clone(),
-                    font_size,
-                    &[TextRun {
-                        len: full.len(),
-                        font: style.font(),
-                        color: text_color,
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    }],
-                    Some(wrap_width),
-                    None,
-                )
-                .map(|lines| PromptLayout::new(lines).visual_line_count())
-                .unwrap_or(1);
-            visual_line_count = visual_line_count.max(full_lines);
-        }
         let text_bounds = Bounds::new(
             bounds.origin,
             size(bounds.size.width, line_height * visual_line_count),
@@ -2793,6 +2990,7 @@ impl Element for TextElement {
                 // caret after the new scroll extent exists, even at the height cap.
                 input.revealed_caret = None;
                 input.visual_line_count = prepaint.visual_line_count;
+                input.sync_chrome(_cx);
                 let entity = _cx.entity();
                 _cx.defer(move |cx| entity.update(cx, |_, cx| cx.notify()));
             }
@@ -2802,6 +3000,9 @@ impl Element for TextElement {
 
 impl Render for PromptInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Safety net for mutations that bypass the editing choke points
+        // (e.g. paste-preview expiry): publish any coarse flip not yet sent.
+        self.sync_chrome(cx);
         let _render_scope = crate::render_stats::scope("PromptInput");
         #[cfg(test)]
         crate::render_stats::test_renders::record(cx.entity_id());
@@ -3671,6 +3872,106 @@ mod tests {
                 assert_eq!(input.redo, vec!["next"]);
             }
         });
+    }
+
+    #[gpui::test]
+    fn shape_cache_reuses_layout_until_text_or_width_changes(cx: &mut TestAppContext) {
+        let (input, vcx) =
+            cx.add_window_view(|_, cx| PromptInput::new(cx, "test", |_, _, _, _| {}));
+        vcx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.focus_handle.focus(window, cx);
+                input.set_content("hello".into(), cx);
+            })
+        });
+        vcx.run_until_parked();
+        let calls = |vcx: &mut gpui::VisualTestContext| {
+            input.read_with(vcx, |input, _| input.shape_text_calls.get())
+        };
+        let before = calls(vcx);
+        assert!(before > 0, "initial frame must shape once");
+        // Caret-only frames (notify with no text/layout change) must not
+        // call shape_text again: glide and blink reuse the cached layout.
+        for _ in 0..3 {
+            input.update(vcx, |_, cx| cx.notify());
+            vcx.run_until_parked();
+        }
+        assert_eq!(calls(vcx), before, "unchanged text reshaped");
+        // A real content change reshapes exactly on the next frame.
+        input.update(vcx, |input, cx| input.set_content("hello!".into(), cx));
+        vcx.run_until_parked();
+        assert_eq!(calls(vcx), before + 1, "edit must reshape once");
+        input.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        assert_eq!(calls(vcx), before + 1, "post-edit frame reshaped again");
+        // A wrap-width change is part of the key and must reshape.
+        vcx.simulate_resize(gpui::size(px(640.), px(480.)));
+        vcx.run_until_parked();
+        let after_resize = calls(vcx);
+        assert!(after_resize > before + 1, "resize must reshape");
+        input.update(vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        assert_eq!(calls(vcx), after_resize, "resized layout must then hit");
+    }
+
+    #[gpui::test]
+    fn chrome_state_tracks_only_coarse_flips(cx: &mut TestAppContext) {
+        let (input, vcx) =
+            cx.add_window_view(|_, cx| PromptInput::new(cx, "test", |_, _, _, _| {}));
+        let chrome = input.read_with(vcx, |input, _| input.composer_chrome());
+        let state = |vcx: &mut gpui::VisualTestContext| {
+            chrome.read_with(vcx, |state, _| state.clone())
+        };
+        let initial = state(vcx);
+        assert!(initial.content_is_empty && !initial.has_draft && !initial.has_trimmed_text);
+        // empty -> non-empty flips synchronously in the editing call.
+        input.update(vcx, |input, cx| input.set_content("a".into(), cx));
+        let typed = state(vcx);
+        assert!(typed.has_draft && typed.has_trimmed_text && !typed.content_is_empty);
+        // Whitespace-only: trimmed flips back, exact-empty stays false.
+        input.update(vcx, |input, cx| input.set_content("   ".into(), cx));
+        let blank = state(vcx);
+        assert!(!blank.has_trimmed_text && !blank.has_draft && !blank.content_is_empty);
+        input.update(vcx, |input, cx| input.set_content(String::new(), cx));
+        assert!(state(vcx).content_is_empty);
+        // Attachment + paste preview flips.
+        let image = crate::clipboard_image::ClipboardImage {
+            media_type: "image/png".into(),
+            bytes: include_bytes!("../../../assets/previews/image-preview.png").to_vec(),
+            width: 640,
+            height: 480,
+        };
+        input.update(vcx, |input, cx| input.attach_image(image, cx));
+        let attached = state(vcx);
+        assert!(attached.has_attachments && attached.has_draft && attached.paste_preview_active);
+        input.update(vcx, |input, cx| input.remove_attachment(0, cx));
+        let removed = state(vcx);
+        assert!(!removed.has_attachments && !removed.paste_preview_active && !removed.has_draft);
+        // Context menu flips.
+        input.update(vcx, |input, cx| {
+            input.open_context_menu(gpui::point(px(1.), px(1.)), cx)
+        });
+        assert!(state(vcx).has_context_menu);
+        input.update(vcx, |input, cx| input.close_context_menu(cx));
+        assert!(!state(vcx).has_context_menu);
+        // Voice preview flips.
+        input.update(vcx, |input, cx| input.set_voice_preview(Some("hi".into()), cx));
+        assert!(state(vcx).has_voice_preview);
+        input.update(vcx, |input, cx| input.set_voice_preview(None, cx));
+        assert!(!state(vcx).has_voice_preview);
+        // Catalog routes publish through the same coarse channel.
+        let route = jcode_sdk::ModelRouteInfo {
+            api_method: "openai-api-key".into(),
+            model: "openai:test".into(),
+            provider: "openai".into(),
+            available: true,
+            detail: String::new(),
+            usage: None,
+        };
+        input.update(vcx, |input, cx| {
+            input.set_model_routes(vec!["openai:test".into()], &[route], None, cx)
+        });
+        assert_eq!(state(vcx).available_routes.len(), 1);
     }
 
     #[gpui::test]
