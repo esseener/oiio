@@ -988,6 +988,10 @@ pub struct Workspace {
     _stream_fixture: Option<gpui::Task<()>>,
     _performance_task: gpui::Task<()>,
     _live_profile_task: gpui::Task<()>,
+    ask_queue: crate::ask_card::AskQueue,
+    ask_active_panel: Option<gpui::WeakEntity<Panel>>,
+    ask_bridge_server: Option<jcode_desktop_model::ask_bridge::AskBridgeServer>,
+    _ask_bridge_task: Option<gpui::Task<()>>,
 }
 
 impl Drop for Workspace {
@@ -1408,6 +1412,10 @@ impl Workspace {
             _stream_fixture: None,
             _performance_task: performance_task,
             _live_profile_task: crate::live_profile::spawn(window, cx),
+            ask_queue: crate::ask_card::AskQueue::default(),
+            ask_active_panel: None,
+            ask_bridge_server: None,
+            _ask_bridge_task: None,
         };
         // A direct session launch should show the conversation, not the
         // optional welcome demo. Don't dismiss it for ordinary launches.
@@ -1648,6 +1656,7 @@ impl Workspace {
             workspace.start_default_startup(cx);
         }
         workspace.start_preview_control(cx);
+        workspace.start_ask_bridge(window, cx);
         workspace.start_global_voice(window, cx);
         workspace.detect_account_imports(cx);
         cx.spawn(async move |this, cx| {
@@ -1851,6 +1860,399 @@ impl Workspace {
             _stream_fixture: None,
             _performance_task: cx.spawn(async move |_, _| {}),
             _live_profile_task: cx.spawn(async move |_, _| {}),
+            ask_queue: crate::ask_card::AskQueue::default(),
+            ask_active_panel: None,
+            ask_bridge_server: None,
+            _ask_bridge_task: None,
+        }
+    }
+
+    fn start_ask_bridge(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if cfg!(test) || std::env::var_os("JCODE_DESKTOP_SCREENSHOT").is_some() {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let server = match jcode_desktop_model::ask_bridge::AskBridgeServer::start(move |event| {
+            let _ = tx.send_blocking(event);
+        }) {
+            Ok(server) => server,
+            Err(err) => {
+                eprintln!("oiio-ask bridge unavailable: {err}");
+                return;
+            }
+        };
+        self.ask_bridge_server = Some(server);
+        let window_handle = window.window_handle();
+        self._ask_bridge_task = Some(cx.spawn(async move |this, cx| {
+            while let Ok(event) = rx.recv().await {
+                enum NextAction {
+                    None,
+                    ActivateWindow(gpui::AnyWindowHandle),
+                    WaitAndRetry { request_id: u64 },
+                }
+
+                let action = this
+                    .update(cx, |workspace, cx| match event {
+                        jcode_desktop_model::ask_bridge::BridgeEvent::Opened {
+                            request_id,
+                            request,
+                            deadline: _,
+                            reply,
+                        } => {
+                            let activated = workspace.ask_queue.enqueue(
+                                crate::ask_card::ActiveAskRequest {
+                                    request_id,
+                                    request,
+                                    reply: Some(reply),
+                                },
+                            );
+                            if activated {
+                                if workspace.should_buffer_ask_route(cx) {
+                                    NextAction::WaitAndRetry { request_id }
+                                } else if let Some(target_win) =
+                                    workspace.present_active_ask_request(cx)
+                                {
+                                    NextAction::ActivateWindow(target_win.unwrap_or(window_handle))
+                                } else {
+                                    NextAction::None
+                                }
+                            } else {
+                                workspace.refresh_active_ask_queued_count(cx);
+                                NextAction::None
+                            }
+                        }
+                        other => match workspace.handle_ask_bridge_event(other, cx) {
+                            Some(target_win) => {
+                                NextAction::ActivateWindow(target_win.unwrap_or(window_handle))
+                            }
+                            None => NextAction::None,
+                        },
+                    })
+                    .unwrap_or(NextAction::None);
+
+                match action {
+                    NextAction::None => {}
+                    NextAction::ActivateWindow(handle) => {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.activate_window();
+                        });
+                    }
+                    NextAction::WaitAndRetry { request_id } => {
+                        // Bounded micro-buffer (50ms + 70ms = 120ms max) so tool_start
+                        // arriving slightly after the TCP bridge request still hits Tier 2.
+                        let mut target_to_activate = None;
+                        for delay_ms in [50u64, 70u64] {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(delay_ms))
+                                .await;
+                            let step = this.update(cx, |workspace, cx| {
+                                let still_waiting = workspace
+                                    .ask_queue
+                                    .active
+                                    .as_ref()
+                                    .is_some_and(|a| a.request_id == request_id)
+                                    && workspace.ask_active_panel.is_none();
+                                if !still_waiting {
+                                    return (true, None);
+                                }
+                                if !workspace.should_buffer_ask_route(cx) {
+                                    return (true, workspace.present_active_ask_request(cx));
+                                }
+                                (false, None)
+                            });
+                            match step {
+                                Ok((true, maybe_win)) => {
+                                    target_to_activate = maybe_win;
+                                    break;
+                                }
+                                Ok((false, _)) => continue,
+                                Err(_) => break,
+                            }
+                        }
+                        if target_to_activate.is_none() {
+                            target_to_activate = this
+                                .update(cx, |workspace, cx| {
+                                    let still_waiting = workspace
+                                        .ask_queue
+                                        .active
+                                        .as_ref()
+                                        .is_some_and(|a| a.request_id == request_id)
+                                        && workspace.ask_active_panel.is_none();
+                                    if still_waiting {
+                                        workspace.present_active_ask_request(cx)
+                                    } else {
+                                        None
+                                    }
+                                })
+                                .ok()
+                                .flatten();
+                        }
+                        if let Some(maybe_win) = target_to_activate {
+                            let handle = maybe_win.unwrap_or(window_handle);
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.activate_window();
+                            });
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    fn handle_ask_bridge_event(
+        &mut self,
+        event: jcode_desktop_model::ask_bridge::BridgeEvent,
+        cx: &mut Context<Self>,
+    ) -> Option<Option<gpui::AnyWindowHandle>> {
+        use crate::ask_card::{ActiveAskRequest, CancelOutcome};
+        use jcode_desktop_model::ask_bridge::BridgeEvent;
+
+        match event {
+            BridgeEvent::Opened {
+                request_id,
+                request,
+                deadline: _,
+                reply,
+            } => {
+                let activated = self.ask_queue.enqueue(ActiveAskRequest {
+                    request_id,
+                    request,
+                    reply: Some(reply),
+                });
+                if activated {
+                    self.present_active_ask_request(cx)
+                } else {
+                    self.refresh_active_ask_queued_count(cx);
+                    None
+                }
+            }
+            BridgeEvent::Cancelled { request_id } => {
+                match self.ask_queue.cancel_by_id(request_id) {
+                    CancelOutcome::ActiveRemoved { next_activated } => {
+                        if let Some(panel) = self.ask_active_panel.take().and_then(|w| w.upgrade()) {
+                            panel.update(cx, |panel, cx| {
+                                panel.close_ask_card_quietly(request_id, cx);
+                            });
+                        }
+                        if next_activated {
+                            self.present_active_ask_request(cx)
+                        } else {
+                            None
+                        }
+                    }
+                    CancelOutcome::QueuedRemoved => {
+                        self.refresh_active_ask_queued_count(cx);
+                        None
+                    }
+                    CancelOutcome::NotFound => None,
+                }
+            }
+        }
+    }
+
+    fn collect_ask_route_targets(
+        &self,
+        cx: &App,
+    ) -> (Vec<AskRouteCandidate>, Vec<(Entity<Panel>, Option<gpui::AnyWindowHandle>)>) {
+        let mut candidates = Vec::new();
+        let mut targets = Vec::new();
+
+        for (slot_idx, slot) in self.slots.iter().enumerate() {
+            if slot.closing {
+                continue;
+            }
+            let panel = slot.panel.read(cx);
+            if !panel.can_host_ask_card() {
+                continue;
+            }
+            let key = targets.len();
+            candidates.push(AskRouteCandidate {
+                key,
+                session_id: panel.ask_session_id().to_string(),
+                cwd: panel.ask_cwd().map(ToOwned::to_owned),
+                is_active: panel.is_activity_active(),
+                has_inflight_ask_user: panel.has_inflight_ask_user_tool(),
+                activity_seq: panel.ask_activity_seq(),
+                is_detached: false,
+                is_focused_window: false,
+                is_main_active: slot_idx == self.active,
+            });
+            targets.push((slot.panel.clone(), None));
+        }
+
+        let focused_window = cx.active_window();
+        for handle in cx.windows() {
+            let Some(pw_handle) = handle.downcast::<panel_window::PanelWindow>() else {
+                continue;
+            };
+            let Ok(pw) = pw_handle.read(cx) else {
+                continue;
+            };
+            if pw.is_finished() {
+                continue;
+            }
+            let panel_entity = pw.panel.clone();
+            let panel = panel_entity.read(cx);
+            if !panel.can_host_ask_card() {
+                continue;
+            }
+            let key = targets.len();
+            candidates.push(AskRouteCandidate {
+                key,
+                session_id: panel.ask_session_id().to_string(),
+                cwd: panel.ask_cwd().map(ToOwned::to_owned),
+                is_active: panel.is_activity_active(),
+                has_inflight_ask_user: panel.has_inflight_ask_user_tool(),
+                activity_seq: panel.ask_activity_seq(),
+                is_detached: true,
+                is_focused_window: focused_window == Some(handle),
+                is_main_active: false,
+            });
+            targets.push((panel_entity, Some(handle)));
+        }
+
+        (candidates, targets)
+    }
+
+    fn should_buffer_ask_route(&self, cx: &App) -> bool {
+        let Some(active) = self.ask_queue.active.as_ref() else {
+            return false;
+        };
+        let (candidates, _) = self.collect_ask_route_targets(cx);
+        ask_route_needs_race_buffer(&candidates, active.request.session_id.as_deref())
+    }
+
+    /// Routes and mounts the active ask request onto the best matching panel
+    /// across main window splits and detached `PanelWindow`s.
+    /// Returns `Some(maybe_detached_window_handle)` when mounted.
+    fn present_active_ask_request(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Option<gpui::AnyWindowHandle>> {
+        let (request_session_id, request_cwd) = {
+            let active = self.ask_queue.active.as_ref()?;
+            (
+                active.request.session_id.clone(),
+                active.request.cwd.clone(),
+            )
+        };
+        let (candidates, targets) = self.collect_ask_route_targets(cx);
+        let selected_key = select_ask_target_panel(
+            &candidates,
+            request_session_id.as_deref(),
+            request_cwd.as_deref(),
+        )?;
+        let (panel_entity, target_window) = targets.get(selected_key)?.clone();
+
+        let active = self.ask_queue.active.as_mut()?;
+        let request_id = active.request_id;
+        let request = active.request.clone();
+        let reply = active.reply.take();
+        let queued_count = self.ask_queue.pending_len();
+        let ws_weak = cx.weak_entity();
+        let on_finish: crate::ask_card::AskFinishCallback =
+            std::sync::Arc::new(move |finished_id, app| {
+                let Some(ws) = ws_weak.upgrade() else {
+                    return;
+                };
+                ws.update(app, |workspace, cx| {
+                    workspace.on_ask_card_finished(finished_id, cx);
+                });
+            });
+        self.ask_active_panel = Some(panel_entity.downgrade());
+        panel_entity.update(cx, |panel, cx| {
+            panel.show_ask_card(request_id, request, reply, queued_count, Some(on_finish), cx);
+        });
+        cx.notify();
+        if let Some(handle) = target_window {
+            let panel_entity_id = panel_entity.entity_id();
+            let _ = handle.update(cx, |_, window, cx| {
+                cx.notify(panel_entity_id);
+                window.refresh();
+            });
+        }
+        Some(target_window)
+    }
+
+    pub(crate) fn notify_ask_host_panel_closed(
+        &mut self,
+        panel: &Entity<Panel>,
+        cx: &mut Context<Self>,
+    ) {
+        self.detach_ask_card_from_panel(panel, cx);
+    }
+
+    fn on_ask_card_finished(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        if self.ask_queue.finish_active_and_advance(request_id) {
+            self.ask_active_panel = None;
+            let _ = self.present_active_ask_request(cx);
+        } else {
+            self.ask_active_panel = None;
+        }
+    }
+
+    fn detach_ask_card_without_presenting(
+        &mut self,
+        panel: &Entity<Panel>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self
+            .ask_active_panel
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|active| active.entity_id() == panel.entity_id());
+        if !is_active {
+            return;
+        }
+        self.ask_active_panel = None;
+        if let Some(request_id) =
+            panel.update(cx, |p, cx| p.cancel_active_ask_card_without_callback(cx))
+        {
+            let _ = self.ask_queue.finish_active_and_advance(request_id);
+        }
+    }
+
+    fn detach_ask_card_from_panel(
+        &mut self,
+        panel: &Entity<Panel>,
+        cx: &mut Context<Self>,
+    ) {
+        let is_active = self
+            .ask_active_panel
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .is_some_and(|active| active.entity_id() == panel.entity_id());
+        if !is_active {
+            return;
+        }
+        self.ask_active_panel = None;
+        let cancelled_id = panel.update(cx, |p, cx| p.cancel_active_ask_card_without_callback(cx));
+        if let Some(request_id) = cancelled_id {
+            self.on_ask_card_finished(request_id, cx);
+        } else {
+            self.retry_pending_ask_request(cx);
+        }
+    }
+
+    fn retry_pending_ask_request(&mut self, cx: &mut Context<Self>) {
+        let active_panel_dead = self
+            .ask_active_panel
+            .as_ref()
+            .is_some_and(|weak| weak.upgrade().is_none());
+        if active_panel_dead {
+            self.ask_active_panel = None;
+        }
+        if self.ask_queue.active.is_some() && self.ask_active_panel.is_none() {
+            let _ = self.present_active_ask_request(cx);
+        }
+    }
+
+    fn refresh_active_ask_queued_count(&mut self, cx: &mut Context<Self>) {
+        let queued_count = self.ask_queue.pending_len();
+        if let Some(panel) = self.ask_active_panel.as_ref().and_then(|w| w.upgrade()) {
+            panel.update(cx, |panel, cx| {
+                panel.update_ask_card_queued_count(queued_count, cx);
+            });
         }
     }
 
@@ -1995,6 +2397,11 @@ impl Workspace {
         self.sidebar_closed_sessions = snapshot.sidebar_closed_sessions;
         self.sidebar_view = snapshot.sidebar_view;
         self.tutorial_page = snapshot.tutorial_page.min(2);
+        if let Some(active_panel) = self.ask_active_panel.clone().and_then(|w| w.upgrade()) {
+            self.detach_ask_card_without_presenting(&active_panel, cx);
+        } else {
+            self.ask_active_panel = None;
+        }
         self.slots.clear();
         // Saved indices refer to the saved slot list. Some saved slots are
         // dropped below, so translate every index to the restored slot that
@@ -2275,6 +2682,7 @@ impl Workspace {
             self.promote_lone_panel_in_row(row, now);
         }
         self.restore_workspace_live_views(cx);
+        self.retry_pending_ask_request(cx);
     }
 
     fn create_folder_search(&self, cx: &mut Context<Self>) -> Entity<PromptInput> {
@@ -3100,6 +3508,7 @@ impl Workspace {
         if session.session_id != Panel::STARTUP_SESSION_ID {
             crate::sounds::play(crate::sounds::Cue::PanelOpen, cx);
         }
+        self.retry_pending_ask_request(cx);
         insert_at
     }
 
@@ -5031,8 +5440,10 @@ impl Workspace {
         crate::sounds::play(crate::sounds::Cue::PanelClose, cx);
         let closed = self.active;
         let closed_id = self.slots[closed].panel.entity_id();
+        let closed_panel = self.slots[closed].panel.clone();
         self.slots[closed].closing = true;
         self.slots[closed].close_progress.set(0.0, Instant::now());
+        self.detach_ask_card_from_panel(&closed_panel, cx);
         let session_id = self.slots[closed].panel.read(cx).session_id.clone();
         if session_id != "terminal"
             && !Panel::is_pending_session_id(&session_id)
@@ -5111,8 +5522,19 @@ impl Workspace {
         for &index in &finished {
             affected_rows.insert(self.slots[index].row);
         }
+        let mut removed_panels = Vec::with_capacity(finished.len());
         for index in finished.into_iter().rev() {
-            self.slots.remove(index);
+            removed_panels.push(self.slots.remove(index).panel);
+        }
+        for panel in &removed_panels {
+            self.detach_ask_card_from_panel(panel, cx);
+        }
+        if self
+            .ask_active_panel
+            .as_ref()
+            .is_some_and(|weak| weak.upgrade().is_none())
+        {
+            self.ask_active_panel = None;
         }
         // Removing the fading slot itself must not leave its row's survivor
         // stranded at the split width when it is now alone (e.g. tabs closed
@@ -13073,6 +13495,165 @@ fn panel_at_viewport_center(
     closest
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AskRouteCandidate {
+    key: usize,
+    session_id: String,
+    cwd: Option<String>,
+    is_active: bool,
+    has_inflight_ask_user: bool,
+    activity_seq: u64,
+    is_detached: bool,
+    is_focused_window: bool,
+    is_main_active: bool,
+}
+
+fn normalize_ask_cwd(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut normalized = trimmed.replace('\\', "/");
+    while normalized.len() > 1 && normalized.ends_with('/') {
+        // Keep drive roots like "C:/" intact.
+        if normalized.len() == 3 && normalized.as_bytes()[1] == b':' {
+            break;
+        }
+        normalized.pop();
+    }
+    if cfg!(windows) {
+        normalized = normalized.to_ascii_lowercase();
+    }
+    Some(normalized)
+}
+
+fn ask_route_needs_race_buffer(
+    candidates: &[AskRouteCandidate],
+    request_session_id: Option<&str>,
+) -> bool {
+    if candidates.len() <= 1 {
+        return false;
+    }
+    if let Some(sid) = request_session_id.map(str::trim).filter(|s| !s.is_empty())
+        && candidates.iter().any(|c| c.session_id == sid)
+    {
+        return false;
+    }
+    if candidates.iter().any(|c| c.has_inflight_ask_user) {
+        return false;
+    }
+    candidates.iter().filter(|c| c.is_active).count() != 1
+}
+
+fn pick_best_ask_candidate(
+    matches: &[&AskRouteCandidate],
+    normalized_cwd: Option<&str>,
+) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    if matches.len() == 1 {
+        return Some(matches[0].key);
+    }
+    matches
+        .iter()
+        .max_by_key(|c| {
+            let cwd_match = normalized_cwd
+                .and_then(|req| {
+                    c.cwd
+                        .as_deref()
+                        .and_then(normalize_ask_cwd)
+                        .map(|cand| cand == req)
+                })
+                .unwrap_or(false);
+            (
+                cwd_match,
+                c.activity_seq,
+                c.is_focused_window,
+                c.is_main_active,
+                !c.is_detached,
+            )
+        })
+        .map(|c| c.key)
+}
+
+/// 4-tier routing across main window splits and detached `PanelWindow`s:
+/// 1. Exact `session_id` match
+/// 2. In-flight `ask_user` tool call
+/// 3. Matching `cwd` (preferring active), or unique active panel
+/// 4. Focused detached window, main active split, then first candidate
+fn select_ask_target_panel(
+    candidates: &[AskRouteCandidate],
+    request_session_id: Option<&str>,
+    request_cwd: Option<&str>,
+) -> Option<usize> {
+    if candidates.is_empty() {
+        return None;
+    }
+    if candidates.len() == 1 {
+        return Some(candidates[0].key);
+    }
+    let normalized_cwd = request_cwd.and_then(normalize_ask_cwd);
+
+    // Tier 1: exact session_id match.
+    if let Some(sid) = request_session_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(found) = candidates.iter().find(|c| c.session_id == sid)
+    {
+        return Some(found.key);
+    }
+
+    // Tier 2: panel with an in-flight ask_user tool.
+    let inflight: Vec<&AskRouteCandidate> = candidates
+        .iter()
+        .filter(|c| c.has_inflight_ask_user)
+        .collect();
+    if let Some(key) = pick_best_ask_candidate(&inflight, normalized_cwd.as_deref()) {
+        return Some(key);
+    }
+
+    // Tier 3a: matching working directory (prefer active panels within cwd).
+    if let Some(req_cwd) = normalized_cwd.as_deref() {
+        let cwd_matches: Vec<&AskRouteCandidate> = candidates
+            .iter()
+            .filter(|c| {
+                c.cwd
+                    .as_deref()
+                    .and_then(normalize_ask_cwd)
+                    .is_some_and(|cand| cand == req_cwd)
+            })
+            .collect();
+        if !cwd_matches.is_empty() {
+            let active_cwd: Vec<&AskRouteCandidate> = cwd_matches
+                .iter()
+                .copied()
+                .filter(|c| c.is_active)
+                .collect();
+            let pool = if active_cwd.is_empty() {
+                &cwd_matches
+            } else {
+                &active_cwd
+            };
+            if let Some(key) = pick_best_ask_candidate(pool, None) {
+                return Some(key);
+            }
+        }
+    }
+
+    // Tier 3b: active panel (prefer unique active, else tie-break by seq/focus).
+    let active: Vec<&AskRouteCandidate> = candidates.iter().filter(|c| c.is_active).collect();
+    if let Some(key) = pick_best_ask_candidate(&active, None) {
+        return Some(key);
+    }
+
+    // Tier 4: focus fallback (detached focused window -> main active split -> first).
+    candidates
+        .iter()
+        .find(|c| c.is_focused_window)
+        .or_else(|| candidates.iter().find(|c| c.is_main_active))
+        .or_else(|| candidates.first())
+        .map(|c| c.key)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -19776,5 +20357,110 @@ mod zoom_tests {
             assert_eq!(ids, vec![kept.session_id.as_str()]);
             assert!(!w.sidebar_closed_sessions.contains(&doomed.session_id));
         });
+    }
+
+    fn ask_candidate(
+        key: usize,
+        session_id: &str,
+        cwd: Option<&str>,
+        is_active: bool,
+        has_inflight_ask_user: bool,
+        activity_seq: u64,
+        is_detached: bool,
+        is_focused_window: bool,
+        is_main_active: bool,
+    ) -> AskRouteCandidate {
+        AskRouteCandidate {
+            key,
+            session_id: session_id.to_string(),
+            cwd: cwd.map(ToOwned::to_owned),
+            is_active,
+            has_inflight_ask_user,
+            activity_seq,
+            is_detached,
+            is_focused_window,
+            is_main_active,
+        }
+    }
+
+    #[test]
+    fn select_ask_target_panel_follows_four_tier_priority() {
+        // Tier 1 beats everything (even inflight ask_user and focus).
+        let cands = vec![
+            ask_candidate(0, "s1", Some("D:/repo-a"), true, true, 10, false, false, true),
+            ask_candidate(1, "s2", Some("D:/repo-b"), false, false, 1, true, false, false),
+        ];
+        assert_eq!(select_ask_target_panel(&cands, Some("s2"), Some("D:/repo-a")), Some(1));
+
+        // Tier 2: in-flight ask_user beats active/cwd/focus.
+        let cands = vec![
+            ask_candidate(0, "s1", Some("D:/repo-a"), true, false, 20, false, false, true),
+            ask_candidate(1, "s2", Some("D:/repo-b"), true, true, 5, true, false, false),
+        ];
+        assert_eq!(select_ask_target_panel(&cands, None, Some("D:/repo-a")), Some(1));
+
+        // Tier 2 tie-break prefers matching cwd then highest seq.
+        let cands = vec![
+            ask_candidate(0, "s1", Some("D:/repo-a"), true, true, 5, false, false, true),
+            ask_candidate(1, "s2", Some("D:/repo-b"), true, true, 50, true, true, false),
+        ];
+        assert_eq!(select_ask_target_panel(&cands, None, Some("D:\\repo-a\\")), Some(0));
+
+        // Tier 3a: cwd match prefers active within that cwd.
+        let cands = vec![
+            ask_candidate(0, "s1", Some("D:/repo-a"), false, false, 1, false, false, true),
+            ask_candidate(1, "s2", Some("D:/repo-a"), true, false, 2, true, false, false),
+            ask_candidate(2, "s3", Some("D:/repo-b"), true, false, 99, false, false, false),
+        ];
+        assert_eq!(select_ask_target_panel(&cands, None, Some("D:/repo-a")), Some(1));
+
+        // Tier 3b: unique active panel wins when no cwd match.
+        let cands = vec![
+            ask_candidate(0, "s1", None, false, false, 1, false, false, true),
+            ask_candidate(1, "s2", None, true, false, 2, true, false, false),
+        ];
+        assert_eq!(select_ask_target_panel(&cands, None, None), Some(1));
+
+        // Tier 4: focused detached window beats main active split when idle.
+        let cands = vec![
+            ask_candidate(0, "s1", None, false, false, 0, false, false, true),
+            ask_candidate(1, "s2", None, false, false, 0, true, true, false),
+        ];
+        assert_eq!(select_ask_target_panel(&cands, None, None), Some(1));
+
+        // Single candidate always wins.
+        let single = vec![ask_candidate(7, "only", None, false, false, 0, false, false, false)];
+        assert_eq!(select_ask_target_panel(&single, None, None), Some(7));
+    }
+
+    #[test]
+    fn ask_route_needs_race_buffer_only_when_ambiguous() {
+        let single = vec![ask_candidate(0, "s1", None, false, false, 0, false, false, true)];
+        assert!(!ask_route_needs_race_buffer(&single, None));
+
+        let two_idle = vec![
+            ask_candidate(0, "s1", None, false, false, 0, false, false, true),
+            ask_candidate(1, "s2", None, false, false, 0, true, false, false),
+        ];
+        assert!(ask_route_needs_race_buffer(&two_idle, None));
+        assert!(!ask_route_needs_race_buffer(&two_idle, Some("s2")));
+
+        let two_one_active = vec![
+            ask_candidate(0, "s1", None, true, false, 1, false, false, true),
+            ask_candidate(1, "s2", None, false, false, 0, true, false, false),
+        ];
+        assert!(!ask_route_needs_race_buffer(&two_one_active, None));
+
+        let two_both_active = vec![
+            ask_candidate(0, "s1", None, true, false, 1, false, false, true),
+            ask_candidate(1, "s2", None, true, false, 2, true, false, false),
+        ];
+        assert!(ask_route_needs_race_buffer(&two_both_active, None));
+
+        let two_with_inflight = vec![
+            ask_candidate(0, "s1", None, true, true, 1, false, false, true),
+            ask_candidate(1, "s2", None, true, false, 2, true, false, false),
+        ];
+        assert!(!ask_route_needs_race_buffer(&two_with_inflight, None));
     }
 }

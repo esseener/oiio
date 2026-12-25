@@ -1172,6 +1172,10 @@ impl PromptInput {
         cx.notify();
     }
 
+    pub(crate) fn is_composing(&self) -> bool {
+        self.marked_range.is_some()
+    }
+
     pub(crate) fn set_pending_session(&mut self, pending: bool, cx: &mut Context<Self>) {
         self.pending_session = pending;
         if !pending && self.attachment_notice.as_deref() == Some(crate::tr(PENDING_COMMAND_NOTICE)) {
@@ -1938,7 +1942,7 @@ impl PromptInput {
                 return;
             }
         }
-        if !self.content.is_empty() {
+        if !self.content.is_empty() || self.marked_range.is_some() {
             self.set_content(String::new(), cx);
         }
     }
@@ -2172,6 +2176,7 @@ impl PromptInput {
         self.reveal_command(0);
         self.selected_range = self.content.len()..self.content.len();
         self.selection_reversed = false;
+        self.marked_range = None;
         self.sync_chrome(cx);
         cx.notify();
     }

@@ -73,6 +73,8 @@ fn every_display_preference_participates_in_derived_cache_key() {
         streaming: 3,
         expansions: 4,
         process_expansions: 5,
+        live_process_status: None,
+        kv_cache_miss_notices: true,
         display: crate::config::DisplayConfig::default(),
     };
     for setting in [
@@ -103,6 +105,12 @@ fn every_display_preference_participates_in_derived_cache_key() {
         }
         assert!(base != next, "{setting} must invalidate derived rows");
     }
+    let mut with_live_status = base.clone();
+    with_live_status.live_process_status = Some("Sending request".into());
+    assert!(
+        base != with_live_status,
+        "live_process_status must invalidate derived rows"
+    );
 }
 
 fn process_test_tool(name: &str, done: bool, error: Option<&str>) -> Item {
@@ -121,6 +129,8 @@ fn row_kind(panel: &Panel, row: &TranscriptRenderRow) -> String {
         Item::User(_) => "user".into(),
         Item::Assistant(_) => "assistant".into(),
         Item::Reasoning(_) => "reasoning".into(),
+        Item::CacheMiss(_) => "cache_miss".into(),
+        Item::BackgroundTask { .. } => "background_task".into(),
         Item::Tool { name, .. } if name == PROCESS_GROUP_TOOL => "process".into(),
         Item::Tool { name, .. } => format!("tool:{name}"),
         _ => "other".into(),
@@ -413,8 +423,8 @@ fn collapse_process_headers_report_running_and_failed_work(
             let rows = panel.transcript_render_rows_with_display(&display);
             assert_eq!(
                 row_kinds(panel, &rows),
-                ["user", "process", "reasoning", "tool:bash", "assistant"],
-                "failed groups default to expanded so errors are not hidden"
+                ["user", "process", "assistant"],
+                "failed groups stay collapsed by default while summarizing the error in the header"
             );
             let (_, summary, stats, done, error) = process_header(&rows[1]);
             assert_eq!(stats, "1:1:1:1");
@@ -423,6 +433,19 @@ fn collapse_process_headers_report_running_and_failed_work(
             assert!(summary.contains("bash"), "{summary}");
         });
         panel.update(cx, |panel, _| {
+            panel.process_expanded.insert(process_group_key(1));
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(
+                row_kinds(panel, &rows),
+                ["user", "process", "reasoning", "tool:bash", "assistant"]
+            );
+            let (_, _, _, _, error) = process_header(&rows[1]);
+            assert_eq!(error.as_deref(), Some("boom failed"));
+        });
+        panel.update(cx, |panel, _| {
+            panel.process_expanded.clear();
             panel.process_collapsed.insert(process_group_key(1));
         });
         panel.read_with(cx, |panel, _| {
@@ -432,6 +455,356 @@ fn collapse_process_headers_report_running_and_failed_work(
             assert_eq!(error.as_deref(), Some("boom failed"));
         });
     });
+}
+
+#[gpui::test]
+fn collapse_process_folds_cache_miss_without_hiding_final_reply(cx: &mut gpui::TestAppContext) {
+    cx.update(|cx| {
+        let notice = cache_miss::CacheMissNotice::from_event(&ApiEvent::KvCacheMiss {
+            session_id: "collapse-cache-miss".into(),
+            reason: "prefix_changed".into(),
+            harness_caused: false,
+            missed_tokens: 12_000,
+            expected_tokens: 50_000,
+            read_tokens: 38_000,
+            documented_cause: None,
+            message: "KV cache miss: ~12K tokens resent".into(),
+        })
+        .unwrap();
+        let panel = cx.new(|cx| {
+            let mut panel = Panel::new(
+                "collapse-cache-miss".into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            );
+            *panel.items = vec![
+                Item::User("question".into()),
+                Item::Reasoning("thinking".into()),
+                process_test_tool("read", true, None),
+                Item::CacheMiss(notice.clone()),
+                process_test_tool("bash", true, None),
+                Item::Assistant("final answer".into()),
+            ];
+            panel
+        });
+        let mut display = crate::config::DisplayConfig::default();
+        display.collapse_process = true;
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(row_kinds(panel, &rows), ["user", "process", "assistant"]);
+        });
+        panel.update(cx, |panel, _| {
+            panel.process_expanded.insert(process_group_key(1));
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(
+                row_kinds(panel, &rows),
+                [
+                    "user",
+                    "process",
+                    "reasoning",
+                    "tool:read",
+                    "cache_miss",
+                    "tool:bash",
+                    "assistant"
+                ]
+            );
+            assert!(rows[2..6].iter().all(|row| row.in_process_group));
+            assert!(!rows[6].in_process_group);
+        });
+        // A cache-miss notice after a final reply folds on its own without
+        // sweeping the preceding final reply into the process group.
+        panel.update(cx, |panel, _| {
+            panel.process_expanded.clear();
+            *panel.items = vec![
+                Item::User("question".into()),
+                Item::Assistant("partial answer".into()),
+                Item::CacheMiss(notice),
+            ];
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(row_kinds(panel, &rows), ["user", "assistant", "process"]);
+            let (_, summary, _, done, _) = process_header(&rows[2]);
+            assert!(done);
+            assert!(
+                summary.contains("cache miss") || summary.contains("缓存未命中"),
+                "cache-miss-only fold should describe itself, got {summary}"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn collapse_process_syncs_active_turn_header_with_live_activity_state(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        let panel = cx.new(|cx| {
+            let mut panel = Panel::new(
+                "collapse-live-sync".into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            );
+            *panel.items = vec![
+                Item::User("turn 1".into()),
+                Item::Reasoning("old thought".into()),
+                process_test_tool("read", true, None),
+                Item::Assistant("turn 1 done".into()),
+                Item::User("turn 2".into()),
+                Item::Reasoning("checking".into()),
+                process_test_tool("read", true, Some("File not found")),
+            ];
+            panel.connection_phase = "sending request".into();
+            panel
+        });
+        let mut display = crate::config::DisplayConfig::default();
+        display.collapse_process = true;
+        panel.read_with(cx, |panel, _| {
+            let live_label = panel.activity_summary_line();
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(
+                row_kinds(panel, &rows),
+                ["user", "process", "assistant", "user", "process"]
+            );
+            let (_, turn1_summary, _, turn1_done, _) = process_header(&rows[1]);
+            assert!(turn1_done, "earlier turn must remain settled: {turn1_summary}");
+            let (_, turn2_summary, turn2_stats, turn2_done, turn2_error) =
+                process_header(&rows[4]);
+            assert!(
+                !turn2_done,
+                "active turn process group must stay live while sending next request"
+            );
+            assert!(
+                turn2_summary.contains(&live_label),
+                "header '{turn2_summary}' should align with bottom activity bar '{live_label}'"
+            );
+            assert_eq!(turn2_stats, "1:1:1:1");
+            assert_eq!(turn2_error.as_deref(), Some("File not found"));
+        });
+        // Once the final reply begins streaming below the fold, the process
+        // header settles while the reply streams underneath.
+        panel.update(cx, |panel, _| {
+            panel.connection_phase = "streaming".into();
+            panel.status = "streaming".into();
+            panel.streaming_text = "Final answer...".into();
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(
+                row_kinds(panel, &rows),
+                ["user", "process", "assistant", "user", "process", "assistant"]
+            );
+            let (_, _, _, turn2_done, _) = process_header(&rows[4]);
+            assert!(turn2_done, "process header should settle once final answer streams");
+        });
+        // Settling back to idle without a final reply also settles the header.
+        panel.update(cx, |panel, _| {
+            panel.streaming_text.clear();
+            panel.connection_phase.clear();
+            panel.status = "idle".into();
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            let (_, _, _, turn2_done, _) = process_header(&rows[4]);
+            assert!(turn2_done);
+        });
+    });
+}
+
+#[gpui::test]
+fn collapse_process_folds_background_task_without_hiding_final_reply(
+    cx: &mut gpui::TestAppContext,
+) {
+    cx.update(|cx| {
+        let bg_task = |done| Item::BackgroundTask {
+            task_id: "bg-1".into(),
+            label: "Build release binary".into(),
+            summary: "Compiling crates".into(),
+            percent: Some(0.5),
+            done,
+        };
+        let panel = cx.new(|cx| {
+            let mut panel = Panel::new(
+                "collapse-bg-task".into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            );
+            *panel.items = vec![
+                Item::User("build it".into()),
+                Item::Reasoning("starting build".into()),
+                process_test_tool("bash", true, None),
+                bg_task(true),
+                Item::Assistant("Build finished.".into()),
+            ];
+            panel
+        });
+        let mut display = crate::config::DisplayConfig::default();
+        display.collapse_process = true;
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(row_kinds(panel, &rows), ["user", "process", "assistant"]);
+        });
+        panel.update(cx, |panel, _| {
+            panel.process_expanded.insert(process_group_key(1));
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(
+                row_kinds(panel, &rows),
+                [
+                    "user",
+                    "process",
+                    "reasoning",
+                    "tool:bash",
+                    "background_task",
+                    "assistant"
+                ]
+            );
+            assert!(rows[2..5].iter().all(|row| row.in_process_group));
+        });
+        // A trailing background task after a final answer folds on its own
+        // without pulling the final reply into the fold.
+        panel.update(cx, |panel, _| {
+            panel.process_expanded.clear();
+            *panel.items = vec![
+                Item::User("build it".into()),
+                Item::Assistant("Started in background.".into()),
+                bg_task(false),
+            ];
+        });
+        panel.read_with(cx, |panel, _| {
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert_eq!(row_kinds(panel, &rows), ["user", "assistant", "process"]);
+            let (_, summary, _, _, _) = process_header(&rows[2]);
+            assert!(
+                summary.contains("background task") || summary.contains("后台任务"),
+                "background-task-only fold should describe itself, got {summary}"
+            );
+        });
+    });
+}
+
+#[gpui::test]
+fn collapse_process_merges_live_activity_bar_into_active_process_group(
+    cx: &mut gpui::TestAppContext,
+) {
+    struct RestoreCollapse(bool);
+    impl Drop for RestoreCollapse {
+        fn drop(&mut self) {
+            let _ = crate::config::set_display(
+                "collapse_process",
+                if self.0 { "on" } else { "off" },
+            );
+        }
+    }
+    let _guard = RestoreCollapse(crate::config::display().collapse_process);
+    let _ = crate::config::set_display("collapse_process", "on");
+
+    let (workspace, vcx) = cx.add_window_view(|_, cx| {
+        let mut workspace =
+            crate::workspace::Workspace::for_test(crate::learning::Coach::new(), cx);
+        workspace.push_test_panel("unified-live-process", cx);
+        workspace
+    });
+    let panel = workspace
+        .read_with(vcx, |workspace, _| workspace.test_panel(0))
+        .unwrap();
+
+    // 1. Before any process steps arrive, the single bottom activity bar renders
+    //    without a redundant details toggle.
+    panel.update(vcx, |panel, cx| {
+        panel.items.push(Item::User("check status".into()));
+        panel.apply(
+            &ApiEvent::ConnectionPhase {
+                session_id: "unified-live-process".into(),
+                phase: "sending request".into(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("unified-activity-bar").is_some());
+    assert!(vcx.debug_bounds("panel-activity-spinner").is_some());
+    assert!(vcx.debug_bounds("activity-elapsed").is_some());
+    assert!(vcx.debug_bounds("activity-details-toggle").is_none());
+    assert!(vcx.debug_bounds("process-group").is_none());
+
+    // 2. Once reasoning/tools exist in the active turn (e.g. waiting for next
+    //    request after tool calls), the process group absorbs the live spinner
+    //    and elapsed timer while the bottom activity bar yields completely.
+    panel.update(vcx, |panel, cx| {
+        *panel.items = vec![
+            Item::User("check status".into()),
+            Item::Reasoning("first thought".into()),
+            process_test_tool("read", true, None),
+            process_test_tool("bash", true, Some("exit 1")),
+        ];
+        panel.apply(
+            &ApiEvent::ConnectionPhase {
+                session_id: "unified-live-process".into(),
+                phase: "sending request".into(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("process-group").is_some(),
+        "active turn process group must paint"
+    );
+    assert!(
+        vcx.debug_bounds("panel-activity-spinner").is_some(),
+        "live process group must own the animated spinner"
+    );
+    assert!(
+        vcx.debug_bounds("activity-elapsed").is_some(),
+        "live process group must display elapsed time"
+    );
+    assert!(
+        vcx.debug_bounds("unified-activity-bar").is_none(),
+        "bottom activity bar must hide to avoid duplicate bars"
+    );
+
+    // 3. When final assistant text streams below the fold, the process group
+    //    settles and the bottom activity bar resumes cleanly without a duplicate
+    //    details toggle.
+    panel.update(vcx, |panel, cx| {
+        panel.apply(
+            &ApiEvent::TextDelta {
+                message_id: None,
+                session_id: "unified-live-process".into(),
+                text: "Here is the final answer.".into(),
+            },
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("process-group").is_some());
+    assert!(vcx.debug_bounds("unified-activity-bar").is_some());
+    assert!(vcx.debug_bounds("panel-activity-spinner").is_some());
+    assert!(vcx.debug_bounds("activity-details-toggle").is_none());
+
+    // 4. Turn completion clears all live indicators while keeping the process
+    //    group collapsed.
+    panel.update(vcx, |panel, cx| {
+        panel.apply(
+            &jcode_desktop_harness::synthetic_turn_done("unified-live-process"),
+            cx,
+        );
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("process-group").is_some());
+    assert!(vcx.debug_bounds("unified-activity-bar").is_none());
+    assert!(vcx.debug_bounds("panel-activity-spinner").is_none());
+    assert!(vcx.debug_bounds("activity-elapsed").is_none());
 }
 
 #[test]

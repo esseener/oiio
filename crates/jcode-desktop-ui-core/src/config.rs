@@ -29,6 +29,289 @@ pub struct DesktopConfig {
     /// User-customized window shortcuts (`[desktop.keybindings]`).
     #[serde(default)]
     pub keybindings: KeybindingsConfig,
+    /// Global shortcut to show/hide the main window.
+    /// `None` = platform default; `Some("")` = explicitly disabled.
+    #[serde(default)]
+    pub global_toggle_window_hotkey: Option<String>,
+}
+
+pub const DEFAULT_GLOBAL_TOGGLE_WINDOW_HOTKEY_WINDOWS: &str = "ctrl-alt-o";
+pub const DEFAULT_GLOBAL_TOGGLE_WINDOW_HOTKEY_MACOS: &str = "ctrl-cmd-i";
+
+/// Parsed global hotkey representation shared by config validation, UI display,
+/// and the native `global-hotkey` host registration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedGlobalHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+    pub key: String,
+}
+
+impl ParsedGlobalHotkey {
+    pub fn is_function_key(&self) -> bool {
+        self.key
+            .strip_prefix('f')
+            .and_then(|n| n.parse::<u32>().ok())
+            .is_some_and(|n| (1..=24).contains(&n))
+    }
+
+    pub fn canonical_string_for(&self, mac_style: bool) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        if self.ctrl {
+            parts.push("ctrl");
+        }
+        if self.alt {
+            parts.push("alt");
+        }
+        if self.shift {
+            parts.push("shift");
+        }
+        if self.super_key {
+            parts.push(if mac_style { "cmd" } else { "super" });
+        }
+        parts.push(&self.key);
+        parts.join("-")
+    }
+
+    pub fn canonical_string(&self) -> String {
+        self.canonical_string_for(cfg!(target_os = "macos"))
+    }
+}
+
+pub fn default_global_toggle_window_hotkey_for(windows: bool) -> &'static str {
+    if windows {
+        DEFAULT_GLOBAL_TOGGLE_WINDOW_HOTKEY_WINDOWS
+    } else {
+        DEFAULT_GLOBAL_TOGGLE_WINDOW_HOTKEY_MACOS
+    }
+}
+
+pub fn default_global_toggle_window_hotkey() -> &'static str {
+    default_global_toggle_window_hotkey_for(cfg!(target_os = "windows"))
+}
+
+fn canonical_global_key_name(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    if lower.len() == 1 {
+        let ch = lower.chars().next()?;
+        if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            return Some(lower);
+        }
+        return match ch {
+            '-' | '=' | '[' | ']' | '\\' | ';' | '\'' | ',' | '.' | '/' | '`' => Some(lower),
+            _ => None,
+        };
+    }
+    if let Some(rest) = lower.strip_prefix('f') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(format!("f{n}"));
+            }
+        }
+    }
+    let normalized = match lower.as_str() {
+        "space" | "spacebar" => "space",
+        "tab" => "tab",
+        "enter" | "return" => "enter",
+        "escape" | "esc" => "escape",
+        "backspace" => "backspace",
+        "delete" | "del" => "delete",
+        "insert" | "ins" => "insert",
+        "home" => "home",
+        "end" => "end",
+        "pageup" | "pgup" => "pageup",
+        "pagedown" | "pgdn" => "pagedown",
+        "up" | "arrowup" => "up",
+        "down" | "arrowdown" => "down",
+        "left" | "arrowleft" => "left",
+        "right" | "arrowright" => "right",
+        "minus" => "-",
+        "equal" => "=",
+        "bracketleft" => "[",
+        "bracketright" => "]",
+        "backslash" => "\\",
+        "semicolon" => ";",
+        "quote" => "'",
+        "comma" => ",",
+        "period" => ".",
+        "slash" => "/",
+        "backquote" | "grave" => "`",
+        _ => return None,
+    };
+    Some(normalized.to_owned())
+}
+
+/// Parse and validate a global hotkey string matching `ShortcutRecorderModal`
+/// output (e.g. `"ctrl-alt-o"`, `"ctrl-cmd-i"`, `"f9"`). Non-function keys
+/// must include at least one primary modifier (`ctrl`, `alt`, or `super`/`cmd`).
+pub fn parse_global_hotkey_spec(spec: &str) -> Result<ParsedGlobalHotkey, &'static str> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("empty");
+    }
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut super_key = false;
+    let mut key: Option<String> = None;
+
+    // Split on '-' or '+' while preserving a literal '-' key when trailing.
+    let mut tokens: Vec<&str> = Vec::new();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix("--") {
+        tokens.extend(prefix.split(['-', '+']).filter(|t| !t.is_empty()));
+        tokens.push("-");
+    } else if let Some(prefix) = lower.strip_suffix("+-") {
+        tokens.extend(prefix.split(['-', '+']).filter(|t| !t.is_empty()));
+        tokens.push("-");
+    } else {
+        tokens.extend(lower.split(['-', '+']).filter(|t| !t.is_empty()));
+    }
+
+    if tokens.is_empty() {
+        return Err("empty");
+    }
+
+    for token in tokens {
+        match token {
+            "ctrl" | "control" => ctrl = true,
+            "alt" | "option" | "opt" => alt = true,
+            "shift" => shift = true,
+            "super" | "cmd" | "command" | "win" | "meta" | "platform" => super_key = true,
+            "fn" | "function" | "dead" => return Err("unsupported_modifier"),
+            other => {
+                if key.is_some() {
+                    return Err("multiple_keys");
+                }
+                let canonical = canonical_global_key_name(other).ok_or("unsupported_key")?;
+                key = Some(canonical);
+            }
+        }
+    }
+
+    let key = key.ok_or("missing_key")?;
+    let parsed = ParsedGlobalHotkey {
+        ctrl,
+        alt,
+        shift,
+        super_key,
+        key,
+    };
+    if parsed.key == "escape" && !parsed.ctrl && !parsed.alt && !parsed.super_key && !parsed.shift {
+        return Err("escape");
+    }
+    if !parsed.is_function_key() && !parsed.ctrl && !parsed.alt && !parsed.super_key {
+        return Err("modifier_required");
+    }
+    Ok(parsed)
+}
+
+pub fn normalize_global_hotkey_spec(spec: &str) -> Result<String, &'static str> {
+    parse_global_hotkey_spec(spec).map(|parsed| parsed.canonical_string())
+}
+
+/// Resolve the effective global toggle-window hotkey spec:
+/// - `None` => platform default
+/// - `Some("")` (or whitespace) => `None` (explicitly disabled)
+/// - `Some(custom)` => normalized custom chord string
+pub fn effective_global_toggle_window_hotkey(spec: Option<&str>) -> Option<String> {
+    match spec {
+        None => Some(default_global_toggle_window_hotkey().to_owned()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(
+                    normalize_global_hotkey_spec(trimmed)
+                        .unwrap_or_else(|_| trimmed.to_ascii_lowercase()),
+                )
+            }
+        }
+    }
+}
+
+fn display_global_key_name(key: &str) -> String {
+    match key {
+        "pageup" => "PageUp".into(),
+        "pagedown" => "PageDown".into(),
+        "home" => "Home".into(),
+        "end" => "End".into(),
+        "left" => "Left".into(),
+        "right" => "Right".into(),
+        "up" => "Up".into(),
+        "down" => "Down".into(),
+        "space" => "Space".into(),
+        "tab" => "Tab".into(),
+        "enter" => "Enter".into(),
+        "backspace" => "Backspace".into(),
+        "delete" => "Delete".into(),
+        "insert" => "Insert".into(),
+        "escape" => "Esc".into(),
+        single if single.len() == 1 => single.to_ascii_uppercase(),
+        other if other.starts_with('f') && other[1..].chars().all(|c| c.is_ascii_digit()) => {
+            other.to_ascii_uppercase()
+        }
+        other => {
+            let mut chars = other.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+pub fn format_global_hotkey_label_for(spec: &str, mac_symbols: bool) -> String {
+    let Ok(parsed) = parse_global_hotkey_spec(spec) else {
+        return spec.trim().to_owned();
+    };
+    let key = display_global_key_name(&parsed.key);
+    if mac_symbols {
+        let mut out = String::new();
+        if parsed.ctrl {
+            out.push('⌃');
+        }
+        if parsed.alt {
+            out.push('⌥');
+        }
+        if parsed.shift {
+            out.push('⇧');
+        }
+        if parsed.super_key {
+            out.push('⌘');
+        }
+        out.push_str(&key);
+        out
+    } else {
+        let mut parts: Vec<String> = Vec::new();
+        if parsed.ctrl {
+            parts.push("Ctrl".into());
+        }
+        if parsed.alt {
+            parts.push("Alt".into());
+        }
+        if parsed.shift {
+            parts.push("Shift".into());
+        }
+        if parsed.super_key {
+            parts.push("Win".into());
+        }
+        parts.push(key);
+        parts.join(" + ")
+    }
+}
+
+pub fn format_global_hotkey_label(spec: Option<&str>) -> String {
+    match effective_global_toggle_window_hotkey(spec) {
+        Some(chord) => format_global_hotkey_label_for(&chord, cfg!(target_os = "macos")),
+        None => String::new(),
+    }
 }
 
 /// Background microphone access and physical input devices require explicit opt-in.
@@ -343,6 +626,7 @@ impl Default for DesktopConfig {
             display: DisplayConfig::default(),
             wallpaper: crate::wallpaper::WallpaperConfig::default(),
             keybindings: KeybindingsConfig::default(),
+            global_toggle_window_hotkey: None,
         }
     }
 }
@@ -451,6 +735,15 @@ impl DesktopConfig {
             QuotaDisplayMode::parse(self.workspace.quota_display_mode.as_str());
         self.terminal.scrollback_lines = self.terminal.scrollback_lines.clamp(100, 1_000_000);
         self.keybindings.normalize();
+        self.global_toggle_window_hotkey = self.global_toggle_window_hotkey.map(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                String::new()
+            } else {
+                normalize_global_hotkey_spec(trimmed)
+                    .unwrap_or_else(|_| trimmed.to_ascii_lowercase())
+            }
+        });
         self.wallpaper = self.wallpaper.normalize();
         self
     }
@@ -2094,6 +2387,121 @@ pub fn persist_reset_all_keybindings() -> std::io::Result<()> {
     Ok(())
 }
 
+/// Persist `global_toggle_window_hotkey` at `[desktop]` (or top-level in
+/// standalone config). `None` removes the key so platform default applies;
+/// `Some("")` writes an explicit empty string so the hotkey stays disabled.
+fn persist_global_toggle_window_hotkey_at(
+    path: &std::path::Path,
+    standalone: bool,
+    value: Option<&str>,
+) -> std::io::Result<()> {
+    const KEY: &str = "global_toggle_window_hotkey";
+    let mut text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error),
+    };
+    let tolerated_duplicate = match parse(&text, standalone) {
+        Ok(_) => false,
+        Err(error) if is_duplicate_table(&error) => true,
+        Err(error) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    };
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let (start, end, needs_desktop_header) = if standalone {
+        let first_table = lines
+            .iter()
+            .position(|line| line.trim_start().starts_with('['))
+            .unwrap_or(lines.len());
+        (0, first_table, false)
+    } else if let Some(header_idx) = lines
+        .iter()
+        .position(|line| table_header_name(line) == Some("desktop"))
+    {
+        let section_end = lines[header_idx + 1..]
+            .iter()
+            .position(|line| line.trim_start().starts_with('['))
+            .map_or(lines.len(), |offset| header_idx + 1 + offset);
+        (header_idx + 1, section_end, false)
+    } else {
+        (lines.len(), lines.len(), true)
+    };
+
+    let existing = lines[start..end].iter().position(|line| {
+        line.split_once('=')
+            .is_some_and(|(candidate, _)| candidate.trim() == KEY)
+    });
+
+    match value {
+        Some(raw) => {
+            let entry = format!("{KEY} = {}", toml_basic_string(raw));
+            if let Some(rel) = existing {
+                lines[start + rel] = entry;
+            } else if needs_desktop_header {
+                if !lines.is_empty() && !lines.last().is_some_and(|l| l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push("[desktop]".to_owned());
+                lines.push(entry);
+            } else {
+                lines.insert(start, entry);
+            }
+        }
+        None => {
+            if let Some(rel) = existing {
+                lines.remove(start + rel);
+            }
+        }
+    }
+
+    text = lines.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    match parse(&text, standalone) {
+        Ok(_) => {}
+        Err(error)
+            if tolerated_duplicate
+                && is_duplicate_table(&error)
+                && parse(&desktop_sections(&text, standalone), standalone).is_ok() => {}
+        Err(error) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("toml.tmp");
+    fs::write(&temporary, text)?;
+    fs::rename(temporary, path)
+}
+
+/// Freshly load `global_toggle_window_hotkey` from disk.
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn load_global_toggle_window_hotkey() -> Option<String> {
+    load_config().global_toggle_window_hotkey
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn load_global_toggle_window_hotkey() -> Option<String> {
+    get().global_toggle_window_hotkey.clone()
+}
+
+/// Persist `global_toggle_window_hotkey`. `None` removes the entry (platform
+/// default); `Some("")` persists an explicit disable.
+#[cfg(not(any(test, feature = "test-support")))]
+pub fn persist_global_toggle_window_hotkey(value: Option<&str>) -> std::io::Result<()> {
+    let path = path();
+    let standalone = std::env::var_os("JCODE_DESKTOP_CONFIG").is_some();
+    persist_global_toggle_window_hotkey_at(&path, standalone, value)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn persist_global_toggle_window_hotkey(_value: Option<&str>) -> std::io::Result<()> {
+    Ok(())
+}
+
 #[cfg(not(any(test, feature = "test-support")))]
 pub fn persist_sounds_enabled(enabled: bool) -> std::io::Result<()> {
     persist_sounds_enabled_at(
@@ -3486,6 +3894,88 @@ mod workspace_preference_tests {
             assert!(text.contains("# keep me"), "{text}");
             let config = parse(&text, standalone).unwrap().normalize();
             assert!(config.keybindings.overrides.is_empty());
+        }
+    }
+
+    #[test]
+    fn global_toggle_window_hotkey_parse_validate_and_format() {
+        assert_eq!(
+            default_global_toggle_window_hotkey_for(true),
+            "ctrl-alt-o"
+        );
+        assert_eq!(
+            default_global_toggle_window_hotkey_for(false),
+            "ctrl-cmd-i"
+        );
+        assert_eq!(
+            parse_global_hotkey_spec("Alt+Ctrl+O").unwrap().canonical_string_for(false),
+            "ctrl-alt-o"
+        );
+        assert_eq!(
+            parse_global_hotkey_spec("ctrl-cmd-i").unwrap().canonical_string_for(true),
+            "ctrl-cmd-i"
+        );
+        assert_eq!(
+            parse_global_hotkey_spec("win-shift-space").unwrap().canonical_string_for(false),
+            "shift-super-space"
+        );
+        assert_eq!(
+            parse_global_hotkey_spec("F9").unwrap().canonical_string_for(false),
+            "f9"
+        );
+        assert_eq!(
+            format_global_hotkey_label_for("ctrl-alt-o", false),
+            "Ctrl + Alt + O"
+        );
+        assert_eq!(
+            format_global_hotkey_label_for("ctrl-cmd-i", true),
+            "⌃⌘I"
+        );
+        // Non-function keys require at least one primary modifier.
+        assert_eq!(parse_global_hotkey_spec("a"), Err("modifier_required"));
+        assert_eq!(parse_global_hotkey_spec("shift-a"), Err("modifier_required"));
+        assert_eq!(parse_global_hotkey_spec("space"), Err("modifier_required"));
+        assert_eq!(parse_global_hotkey_spec("escape"), Err("escape"));
+        assert_eq!(parse_global_hotkey_spec(""), Err("empty"));
+        // Explicit disable semantics: Some("") stays disabled (None effective).
+        assert_eq!(effective_global_toggle_window_hotkey(Some("")), None);
+        assert_eq!(effective_global_toggle_window_hotkey(Some("   ")), None);
+        assert_eq!(
+            effective_global_toggle_window_hotkey(None),
+            Some(default_global_toggle_window_hotkey().to_owned())
+        );
+    }
+
+    #[test]
+    fn global_toggle_window_hotkey_persists_default_disabled_and_custom() {
+        for standalone in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            fs::write(&path, "# keep me\nmodel = \"openai:gpt-5\"\n").unwrap();
+
+            // Custom chord
+            persist_global_toggle_window_hotkey_at(&path, standalone, Some("ctrl-alt-k")).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(text.contains("# keep me"), "{text}");
+            let cfg = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(cfg.global_toggle_window_hotkey.as_deref(), Some("ctrl-alt-k"));
+
+            // Explicit disable must survive roundtrip as Some(""), not None
+            persist_global_toggle_window_hotkey_at(&path, standalone, Some("")).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            let cfg = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(cfg.global_toggle_window_hotkey.as_deref(), Some(""));
+            assert_eq!(
+                effective_global_toggle_window_hotkey(cfg.global_toggle_window_hotkey.as_deref()),
+                None
+            );
+
+            // Reset to platform default removes the key
+            persist_global_toggle_window_hotkey_at(&path, standalone, None).unwrap();
+            let text = fs::read_to_string(&path).unwrap();
+            assert!(!text.contains("global_toggle_window_hotkey"), "{text}");
+            let cfg = parse(&text, standalone).unwrap().normalize();
+            assert_eq!(cfg.global_toggle_window_hotkey, None);
         }
     }
 }

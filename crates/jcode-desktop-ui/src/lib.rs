@@ -6,6 +6,7 @@ mod applet_runtime;
 mod applet_surface;
 mod applet_view;
 mod application_menu;
+pub(crate) mod ask_card;
 mod build_info;
 mod bundled_applets;
 mod changelog;
@@ -183,6 +184,40 @@ pub(crate) fn reassert_component_keys(cx: &mut App) {
     terminal::bind_keys(cx);
     panel::shortcuts::bind_keys(cx);
     input::bind_component_keys(cx);
+}
+
+/// Host-installed callbacks for live-updating and suspending the global
+/// show/hide window shortcut without restarting the app.
+pub struct GlobalHotkeyHostBridge {
+    /// Apply a new global toggle-window hotkey spec (`None` = platform default,
+    /// `Some("")` = explicitly disabled, `Some("ctrl-alt-o")` = custom chord).
+    /// Returns `Ok(())` on success or a human-readable error message on failure.
+    pub update_toggle_window_hotkey: std::rc::Rc<dyn Fn(Option<&str>) -> Result<(), String>>,
+    /// Temporarily suspend or resume reacting to the global toggle-window hotkey
+    /// (used while recording a new shortcut in Settings).
+    pub set_toggle_window_hotkey_suspended: std::rc::Rc<dyn Fn(bool)>,
+}
+
+impl gpui::Global for GlobalHotkeyHostBridge {}
+
+/// Ask the host to live-update the global show/hide window hotkey.
+/// Returns `Ok(())` in tests or environments where no host bridge is installed.
+pub fn update_global_toggle_window_hotkey(
+    cx: &gpui::App,
+    spec: Option<&str>,
+) -> Result<(), String> {
+    match cx.try_global::<GlobalHotkeyHostBridge>() {
+        Some(bridge) => (bridge.update_toggle_window_hotkey)(spec),
+        None => Ok(()),
+    }
+}
+
+/// Temporarily suspend or resume the global show/hide window hotkey while
+/// recording a new binding.
+pub fn set_global_toggle_window_hotkey_suspended(cx: &gpui::App, suspended: bool) {
+    if let Some(bridge) = cx.try_global::<GlobalHotkeyHostBridge>() {
+        (bridge.set_toggle_window_hotkey_suspended)(suspended);
+    }
 }
 
 /// Re-apply window shortcuts from the persisted config without touching

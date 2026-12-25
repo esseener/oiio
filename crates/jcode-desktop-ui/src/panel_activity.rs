@@ -54,6 +54,7 @@ impl Activity {
 pub(super) struct Spinner {
     activity: Activity,
     sidebar_mark: bool,
+    orb_only: bool,
     panel: Option<gpui::WeakEntity<super::Panel>>,
     elapsed: Duration,
     motion_elapsed: Duration,
@@ -73,6 +74,7 @@ impl Spinner {
         Self {
             activity: Activity::Idle,
             sidebar_mark: false,
+            orb_only: false,
             panel: None,
             elapsed: Duration::ZERO,
             motion_elapsed: Duration::ZERO,
@@ -98,6 +100,7 @@ impl Spinner {
         .detach();
         let mut spinner = Self::new(cx);
         spinner.panel = Some(panel.downgrade());
+        spinner.orb_only = true;
         spinner
     }
 
@@ -361,7 +364,7 @@ impl Render for Spinner {
             && let Some(panel) = self.panel.as_ref().and_then(|panel| panel.upgrade())
         {
             let activity = panel.read(cx).orb_activity();
-            if !self.sidebar_mark {
+            if !self.sidebar_mark && !self.orb_only {
                 label = Some(panel.read(cx).status_line());
             }
             self.set_activity(activity, cx);
@@ -445,6 +448,208 @@ impl Render for Spinner {
                         .child(text(theme.TEXT).absolute().inset_0().opacity(intensity)),
                 )
             })
+    }
+}
+
+impl super::Panel {
+    /// T3 Code style unified single-line streaming status bar mounted directly
+    /// above the ask card and composer. Completely hidden when idle.
+    pub(super) fn render_unified_activity_bar(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::AnyElement> {
+        if !self.activity_active() || self.live_process_group_id().is_some() {
+            return None;
+        }
+        let theme = Theme::global();
+        let summary = self.activity_summary_line();
+        let elapsed = self
+            .activity_started_at
+            .map(|started| started.elapsed())
+            .unwrap_or(Duration::ZERO);
+        let elapsed_label = super::activity_state::format_elapsed_compact(elapsed);
+        let collapse_process = {
+            let display = crate::config::display();
+            display.collapse_process && !display.screenshot_mode
+        };
+        let details = if collapse_process {
+            super::activity_state::TurnActivityDetails::default()
+        } else {
+            super::activity_state::collect_turn_activity_details(
+                &self.items,
+                &self.streaming_reasoning,
+            )
+        };
+        let has_details = details.has_details();
+        let expanded = has_details && self.activity_details_expanded;
+
+        let mut hover_fill = theme.TEXT;
+        hover_fill.a = 0.05;
+        let mut drawer_bg = theme.TOOL_BG;
+        drawer_bg.a = drawer_bg.a.min(0.22);
+        let mut drawer_border = theme.PANEL_BORDER;
+        drawer_border.a = drawer_border.a.min(0.24);
+
+        let bar_row = div()
+            .debug_selector(|| "unified-activity-bar".into())
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_1p5()
+            .py(px(2.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.activity_spinner.clone())
+                    .child(
+                        div()
+                            .debug_selector(|| "panel-activity-label".into())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(crate::ui_scale::px(11.5))
+                            .text_color(theme.TEXT_DIM)
+                            .child(summary),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .debug_selector(|| "activity-elapsed".into())
+                            .text_size(crate::ui_scale::px(11.0))
+                            .font_family(theme.FONT_MONO)
+                            .text_color(theme.TEXT_DIM)
+                            .child(elapsed_label),
+                    )
+                    .when(has_details, |el| {
+                        let label = if expanded {
+                            crate::tr("Hide details")
+                        } else {
+                            crate::tr("Show details")
+                        };
+                        el.child(
+                            div()
+                                .id("activity-details-toggle")
+                                .debug_selector(|| "activity-details-toggle".into())
+                                .flex_none()
+                                .px_1p5()
+                                .py(px(1.0))
+                                .rounded_md()
+                                .text_size(crate::ui_scale::px(10.5))
+                                .text_color(theme.TEXT_DIM)
+                                .cursor_pointer()
+                                .hover(move |s| s.text_color(theme.TEXT).bg(hover_fill))
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.activity_details_expanded =
+                                            !this.activity_details_expanded;
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }),
+                                )
+                                .child(if expanded {
+                                    format!("▾ {label}")
+                                } else {
+                                    format!("▸ {label}")
+                                }),
+                        )
+                    }),
+            );
+
+        if !expanded {
+            return Some(bar_row.into_any_element());
+        }
+
+        let drawer = div()
+            .id("activity-details-drawer")
+            .debug_selector(|| "activity-details-drawer".into())
+            .w_full()
+            .max_h(px(168.0))
+            .overflow_y_scroll()
+            .px_2p5()
+            .py_1p5()
+            .rounded_lg()
+            .bg(drawer_bg)
+            .border_1()
+            .border_color(drawer_border)
+            .flex()
+            .flex_col()
+            .gap_1()
+            .when_some(details.reasoning_tail, |el, reasoning| {
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(crate::ui_scale::px(11.0))
+                        .text_color(theme.TEXT_DIM)
+                        .child(reasoning),
+                )
+            })
+            .children(details.tools.into_iter().map(|tool| {
+                let (marker, marker_color) = if tool.has_error {
+                    ("×", theme.ERROR)
+                } else if tool.done {
+                    ("✓", theme.TEXT_DIM)
+                } else {
+                    ("…", theme.ACCENT)
+                };
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(crate::ui_scale::px(11.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme.FONT_MONO)
+                            .text_color(marker_color)
+                            .child(marker),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme.FONT_MONO)
+                            .text_color(theme.TEXT)
+                            .child(tool.name),
+                    )
+                    .when(!tool.preview.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.TEXT_DIM)
+                                .child(tool.preview),
+                        )
+                    })
+            }));
+
+        Some(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(drawer)
+                .child(bar_row)
+                .into_any_element(),
+        )
     }
 }
 
@@ -874,12 +1079,12 @@ mod tests {
                 panel.update(vcx, |panel, cx| panel.apply(&event, cx));
                 vcx.run_until_parked();
                 let activity = vcx
-                    .debug_bounds("transcript-activity")
+                    .debug_bounds("unified-activity-bar")
                     .expect("activity paints");
                 let content_rows = panel.read_with(vcx, |panel, _| {
                     assert_eq!(
                         panel.transcript_row_count,
-                        panel.transcript_render_rows().len() + 1
+                        panel.transcript_render_rows().len()
                     );
                     panel.transcript_render_rows().len()
                 });
@@ -888,8 +1093,8 @@ mod tests {
                         .debug_bounds(format!("transcript-row-{}", content_rows - 1).leak())
                         .expect("last content row paints");
                     assert!(
-                        activity.top() >= last.bottom(),
-                        "spinner needs its own tail line"
+                        activity.top() >= last.top(),
+                        "unified activity bar paints below transcript"
                     );
                 }
                 assert!(vcx.debug_bounds("panel-status-spinner").is_none());
@@ -919,7 +1124,7 @@ mod tests {
             });
             vcx.run_until_parked();
             assert!(
-                vcx.debug_bounds("transcript-activity").is_none(),
+                vcx.debug_bounds("unified-activity-bar").is_none(),
                 "{terminal}"
             );
             assert!(
@@ -981,7 +1186,7 @@ mod tests {
             assert_eq!(panel.status_line(), "Responding");
         });
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("transcript-activity").is_some());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_some());
         assert_inline_status(vcx);
         panel.update(vcx, |panel, cx| {
             panel.apply(
@@ -1015,7 +1220,6 @@ mod tests {
                 let expected = Activity::from_status_line(expected);
                 for spinner in [
                     &panel.activity_spinner,
-                    &panel.latest_activity_spinner,
                     &panel.sidebar_spinner,
                 ] {
                     assert_eq!(spinner.read(cx).activity, expected);
@@ -1024,10 +1228,9 @@ mod tests {
             assert!(vcx.debug_bounds("panel-activity-spinner").is_some());
             assert!(vcx.debug_bounds("panel-session-title").is_none());
             assert_inline_status(vcx);
-            let spinner = vcx.debug_bounds("transcript-activity").unwrap();
+            let bar = vcx.debug_bounds("unified-activity-bar").unwrap();
             let transcript = vcx.debug_bounds("transcript").unwrap();
-            assert!(spinner.top() >= transcript.top());
-            assert!(spinner.bottom() <= transcript.bottom());
+            assert!(bar.top() >= transcript.top());
             assert!(vcx.debug_bounds("panel-status-spinner").is_none());
         }
         panel.update(vcx, |panel, cx| {
@@ -1070,7 +1273,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("panel-activity-spinner").is_none());
         assert!(vcx.debug_bounds("panel-status-spinner").is_none());
-        assert!(vcx.debug_bounds("transcript-activity").is_none());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_none());
         assert!(vcx.debug_bounds("panel-activity-label").is_none());
         panel.update(vcx, |panel, _| {
             for status in [

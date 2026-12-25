@@ -49,7 +49,7 @@ fn reconnect_turn_completion_reconciles_idle_and_active_history(cx: &mut gpui::T
             assert!(!panel.activity_active());
         });
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("transcript-activity").is_none());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_none());
         assert!(vcx.debug_bounds("panel-activity-spinner").is_none());
     }
 }

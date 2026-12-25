@@ -348,7 +348,11 @@ impl Workspace {
                 self.close_panel(&ClosePanel, window, cx);
             }
             if let Some(handle) = native {
+                let closed_panel = handle.read(cx).ok().map(|root| root.panel.clone());
                 let _ = handle.update(cx, |root, window, _| root.remove_document(window));
+                if let Some(closed_panel) = closed_panel {
+                    self.notify_ask_host_panel_closed(&closed_panel, cx);
+                }
             }
             return;
         }

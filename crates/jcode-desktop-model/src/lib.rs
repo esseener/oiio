@@ -6,6 +6,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod ask_bridge;
 pub mod command_workflows;
 pub mod diff;
 pub mod diff_model;

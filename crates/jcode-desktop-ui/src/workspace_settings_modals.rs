@@ -32,30 +32,40 @@ enum Notice {
     Restored,
     Invalid,
     ReservedHost,
+    GlobalSaved,
+    GlobalDisabled,
+    GlobalRestored,
+    GlobalError,
 }
+
+const GLOBAL_TOGGLE_WINDOW_ID: &str = "global-toggle-window";
 
 /// 弹窗状态。`config` 是打开弹窗时读入的键位配置缓存，每次落盘后刷新。
 pub(super) struct ModalState {
     kind: ModalKind,
     config: KeybindingsConfig,
+    global_toggle_hotkey: Option<String>,
     search: Option<Entity<PromptInput>>,
     category: Option<ShortcutCategory>,
     recording: Option<&'static str>,
     pending_conflict: Option<(&'static str, String, &'static str)>,
     notice: Option<Notice>,
+    global_error: Option<String>,
     scroll: gpui::ScrollHandle,
 }
 
 impl ModalState {
-    fn new(kind: ModalKind, config: KeybindingsConfig) -> Self {
+    fn new(kind: ModalKind, config: KeybindingsConfig, global_toggle_hotkey: Option<String>) -> Self {
         Self {
             kind,
             config,
+            global_toggle_hotkey,
             search: None,
             category: None,
             recording: None,
             pending_conflict: None,
             notice: None,
+            global_error: None,
             scroll: gpui::ScrollHandle::new(),
         }
     }
@@ -77,6 +87,10 @@ fn notice_text(notice: Notice) -> &'static str {
         Notice::Restored => "Default shortcut restored",
         Notice::Invalid => "Please press Ctrl/Alt/Win together with a key, or F1-F12",
         Notice::ReservedHost => "That shortcut is reserved by the app, please choose another",
+        Notice::GlobalSaved => "Global shortcut saved and active immediately",
+        Notice::GlobalDisabled => "Global shortcut disabled",
+        Notice::GlobalRestored => "Global shortcut restored to default",
+        Notice::GlobalError => "Could not register global shortcut",
     }
 }
 
@@ -273,6 +287,23 @@ impl Workspace {
 
     // —— 弹窗打开/关闭与守卫 ——
 
+    fn clear_global_hotkey_recording_if_active(&mut self, cx: &mut Context<Self>) {
+        let was_global = self
+            .settings_modal
+            .as_mut()
+            .is_some_and(|m| {
+                if m.recording == Some(GLOBAL_TOGGLE_WINDOW_ID) {
+                    m.recording = None;
+                    true
+                } else {
+                    false
+                }
+            });
+        if was_global {
+            crate::set_global_toggle_window_hotkey_suspended(cx, false);
+        }
+    }
+
     /// 打开设置弹窗：安装弹窗守卫（压制窗口键位），聚焦搜索框（快捷键）。
     pub(super) fn open_settings_modal(
         &mut self,
@@ -280,11 +311,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.clear_global_hotkey_recording_if_active(cx);
         let config = crate::config::load_keybindings();
+        let global_toggle_hotkey = crate::config::load_global_toggle_window_hotkey();
         if kind == ModalKind::Providers {
             self.providers.expanded = true;
         }
-        let mut modal = ModalState::new(kind, config);
+        let mut modal = ModalState::new(kind, config, global_toggle_hotkey);
         if kind == ModalKind::Shortcuts {
             modal.search = Some(self.create_shortcut_search(cx));
         }
@@ -298,6 +331,7 @@ impl Workspace {
     }
 
     fn close_settings_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clear_global_hotkey_recording_if_active(cx);
         self.settings_modal = None;
         self.focus_active(window, cx);
         cx.notify();
@@ -389,22 +423,34 @@ impl Workspace {
             // Recording: swallow every key before any host/component dispatch.
             cx.stop_propagation();
             let spec_id = modal.recording.unwrap();
+            let is_global = spec_id == GLOBAL_TOGGLE_WINDOW_ID;
             if key == "escape" && bare {
                 modal.recording = None;
                 modal.notice = None;
+                modal.global_error = None;
                 self.settings_modal = Some(modal);
+                if is_global {
+                    crate::set_global_toggle_window_hotkey_suspended(cx, false);
+                }
                 self.focus_shortcut_search(window, cx);
                 cx.notify();
                 return;
             }
             if key == "backspace" && bare {
                 modal.recording = None;
-                modal.notice = Some(Notice::Cleared);
                 self.settings_modal = Some(modal);
-                self.persist_and_rebind(
-                    || crate::config::persist_keybinding_override(spec_id, None),
-                    cx,
-                );
+                if is_global {
+                    crate::set_global_toggle_window_hotkey_suspended(cx, false);
+                    self.apply_global_toggle_hotkey(Some(""), Notice::GlobalDisabled, cx);
+                } else {
+                    if let Some(m) = self.settings_modal.as_mut() {
+                        m.notice = Some(Notice::Cleared);
+                    }
+                    self.persist_and_rebind(
+                        || crate::config::persist_keybinding_override(spec_id, None),
+                        cx,
+                    );
+                }
                 self.focus_shortcut_search(window, cx);
                 cx.notify();
                 return;
@@ -412,6 +458,21 @@ impl Workspace {
             match validate_recorded(&event.keystroke) {
                 Ok(()) => {
                     let chord = keystroke_to_string(&event.keystroke);
+                    if is_global {
+                        if let Err(err) = crate::config::parse_global_hotkey_spec(&chord) {
+                            modal.notice = Some(notice_for_validation_error(err));
+                            modal.global_error = None;
+                            self.settings_modal = Some(modal);
+                            cx.notify();
+                            return;
+                        }
+                        self.settings_modal = Some(modal);
+                        self.clear_global_hotkey_recording_if_active(cx);
+                        self.apply_global_toggle_hotkey(Some(&chord), Notice::GlobalSaved, cx);
+                        self.focus_shortcut_search(window, cx);
+                        cx.notify();
+                        return;
+                    }
                     let effective = crate::window_shortcuts::effective_map(&modal.config);
                     modal.recording = None;
                     match find_conflict(&effective, spec_id, &chord) {
@@ -436,6 +497,7 @@ impl Workspace {
                 }
                 Err(error) => {
                     modal.notice = Some(notice_for_validation_error(error));
+                    modal.global_error = None;
                     self.settings_modal = Some(modal);
                     cx.notify();
                 }
@@ -507,16 +569,94 @@ impl Workspace {
 
     // —— 快捷键行动作 ——
 
+    fn apply_global_toggle_hotkey(
+        &mut self,
+        spec: Option<&str>,
+        ok_notice: Notice,
+        cx: &mut Context<Self>,
+    ) {
+        let normalized = match spec {
+            None => None,
+            Some(raw) if raw.trim().is_empty() => Some(String::new()),
+            Some(raw) => match crate::config::normalize_global_hotkey_spec(raw) {
+                Ok(chord) => Some(chord),
+                Err(_) => {
+                    if let Some(modal) = self.settings_modal.as_mut() {
+                        modal.notice = Some(Notice::Invalid);
+                        modal.global_error = None;
+                    }
+                    cx.notify();
+                    return;
+                }
+            },
+        };
+        let target_arg = normalized.as_deref();
+        match crate::update_global_toggle_window_hotkey(cx, target_arg) {
+            Ok(()) => {
+                if let Err(error) = crate::config::persist_global_toggle_window_hotkey(target_arg) {
+                    eprintln!("failed to persist global toggle-window hotkey: {error}");
+                }
+                if let Some(modal) = self.settings_modal.as_mut() {
+                    modal.global_toggle_hotkey = normalized;
+                    modal.notice = Some(ok_notice);
+                    modal.global_error = None;
+                }
+            }
+            Err(error) => {
+                // Keep persisted config aligned with the active registered hotkey.
+                if let Some(modal) = self.settings_modal.as_mut() {
+                    modal.notice = Some(Notice::GlobalError);
+                    modal.global_error = Some(error);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn begin_recording(&mut self, spec_id: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+        let was_global = self
+            .settings_modal
+            .as_ref()
+            .is_some_and(|m| m.recording == Some(GLOBAL_TOGGLE_WINDOW_ID));
         let Some(modal) = self.settings_modal.as_mut() else {
             return;
         };
         modal.recording = Some(spec_id);
         modal.pending_conflict = None;
         modal.notice = None;
+        modal.global_error = None;
+        let is_global = spec_id == GLOBAL_TOGGLE_WINDOW_ID;
+        if is_global && !was_global {
+            crate::set_global_toggle_window_hotkey_suspended(cx, true);
+        } else if !is_global && was_global {
+            crate::set_global_toggle_window_hotkey_suspended(cx, false);
+        }
         // Move focus off the search box so Windows WM_CHAR cannot type into it.
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    fn reset_global_toggle_hotkey(&mut self, cx: &mut Context<Self>) {
+        self.clear_global_hotkey_recording_if_active(cx);
+        self.apply_global_toggle_hotkey(None, Notice::GlobalRestored, cx);
+    }
+
+    fn toggle_global_toggle_hotkey_disabled(&mut self, cx: &mut Context<Self>) {
+        self.clear_global_hotkey_recording_if_active(cx);
+        let disabled = self
+            .settings_modal
+            .as_ref()
+            .is_some_and(|modal| {
+                crate::config::effective_global_toggle_window_hotkey(
+                    modal.global_toggle_hotkey.as_deref(),
+                )
+                .is_none()
+            });
+        if disabled {
+            self.apply_global_toggle_hotkey(None, Notice::GlobalRestored, cx);
+        } else {
+            self.apply_global_toggle_hotkey(Some(""), Notice::GlobalDisabled, cx);
+        }
     }
 
     fn reset_shortcut(&mut self, spec_id: &'static str, cx: &mut Context<Self>) {
@@ -531,11 +671,9 @@ impl Workspace {
     }
 
     fn reset_all_shortcuts(&mut self, cx: &mut Context<Self>) {
+        self.clear_global_hotkey_recording_if_active(cx);
         self.persist_and_rebind(crate::config::persist_reset_all_keybindings, cx);
-        if let Some(modal) = self.settings_modal.as_mut() {
-            modal.notice = Some(Notice::ResetDone);
-        }
-        cx.notify();
+        self.apply_global_toggle_hotkey(None, Notice::ResetDone, cx);
     }
 
     fn toggle_shortcut_disabled(&mut self, spec_id: &'static str, cx: &mut Context<Self>) {
@@ -678,7 +816,8 @@ impl Workspace {
             .as_ref()
             .map(|input| input.read(cx).content.trim().to_lowercase())
             .unwrap_or_default();
-        let customized = modal.config.customized_count();
+        let customized = modal.config.customized_count()
+            + usize::from(modal.global_toggle_hotkey.is_some());
         let mut body = div()
             .flex_1()
             .min_h_0()
@@ -728,30 +867,59 @@ impl Workspace {
             body = body.child(self.conflict_prompt(cx, spec_id, chord, other_id));
         }
         if let Some(notice) = modal.notice {
+            let notice_label = if notice == Notice::GlobalError {
+                modal
+                    .global_error
+                    .clone()
+                    .unwrap_or_else(|| crate::tr(notice_text(notice)).to_owned())
+            } else {
+                crate::tr(notice_text(notice)).to_owned()
+            };
             body = body.child(
                 div()
                     .flex_none()
                     .text_size(crate::ui_scale::px(11.0))
-                    .text_color(if notice == Notice::Invalid {
-                        Theme::global().TEXT_DIM
-                    } else {
-                        Theme::global().ACCENT
+                    .text_color(match notice {
+                        Notice::Invalid => Theme::global().TEXT_DIM,
+                        Notice::GlobalError | Notice::ReservedHost => Theme::global().ERROR,
+                        _ => Theme::global().ACCENT,
                     })
-                    .child(crate::tr(notice_text(notice))),
+                    .child(notice_label),
             );
         }
 
-        let mut list = div()
-            .id("shortcuts-list")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&modal.scroll)
-            .flex()
-            .flex_col()
-            .gap_2();
+        let mut list_content = div().w_full().flex().flex_col().gap_2();
         let mut last_category: Option<ShortcutCategory> = None;
         let mut any_visible = false;
+        let show_global_cat =
+            modal.category.is_none() || modal.category == Some(ShortcutCategory::Window);
+        let global_matches_query = if query.is_empty() {
+            true
+        } else {
+            let haystack = format!(
+                "{} {} {} {} {} global show hide toggle 窗口 显示 隐藏 全局",
+                crate::tr("Show / hide window"),
+                "Show / hide window",
+                crate::tr("Bring OiiO to front or hide it from any app"),
+                "Bring OiiO to front or hide it from any app",
+                GLOBAL_TOGGLE_WINDOW_ID,
+            )
+            .to_lowercase();
+            haystack.contains(&query)
+        };
+        if show_global_cat && global_matches_query {
+            any_visible = true;
+            list_content = list_content
+                .child(
+                    div()
+                        .flex_none()
+                        .mt_1()
+                        .text_size(crate::ui_scale::px(11.0))
+                        .text_color(Theme::global().TEXT_DIM)
+                        .child(crate::tr("Global shortcut")),
+                )
+                .child(self.global_toggle_shortcut_row(cx));
+        }
         for spec in WINDOW_SHORTCUTS {
             if modal.category.is_some_and(|category| category != spec.category) {
                 continue;
@@ -773,7 +941,7 @@ impl Workspace {
             any_visible = true;
             if last_category != Some(spec.category) {
                 last_category = Some(spec.category);
-                list = list.child(
+                list_content = list_content.child(
                     div()
                         .flex_none()
                         .mt_1()
@@ -782,16 +950,24 @@ impl Workspace {
                         .child(crate::tr(spec.category.label_key())),
                 );
             }
-            list = list.child(self.shortcut_row(cx, spec));
+            list_content = list_content.child(self.shortcut_row(cx, spec));
         }
         if !any_visible {
-            list = list.child(
+            list_content = list_content.child(
                 div()
                     .flex_none()
                     .text_color(Theme::global().TEXT_DIM)
                     .child(crate::tr("No shortcuts match your search")),
             );
         }
+        let list = div()
+            .id("shortcuts-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&modal.scroll)
+            .pr_1()
+            .child(list_content);
         body.child(list)
             .child(
                 div()
@@ -899,6 +1075,133 @@ impl Workspace {
                     this.resolve_conflict_cancel(cx);
                 }),
             ))
+            .into_any_element()
+    }
+
+    fn global_toggle_shortcut_row(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let Some(modal) = &self.settings_modal else {
+            return div().into_any_element();
+        };
+        let recording = modal.recording == Some(GLOBAL_TOGGLE_WINDOW_ID);
+        let customized = modal.global_toggle_hotkey.is_some();
+        let effective = crate::config::effective_global_toggle_window_hotkey(
+            modal.global_toggle_hotkey.as_deref(),
+        );
+        let binding_label = if recording {
+            crate::tr("Press a key…").to_owned()
+        } else if let Some(chord) = effective.as_deref() {
+            crate::config::format_global_hotkey_label_for(chord, cfg!(target_os = "macos"))
+        } else {
+            crate::tr("Disabled").to_owned()
+        };
+        let mut actions = div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5();
+        if customized {
+            actions = actions.child(small_pill(
+                "shortcut-reset-global-toggle-window",
+                crate::tr("Reset").to_owned(),
+                false,
+                cx.listener(|this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.reset_global_toggle_hotkey(cx);
+                }),
+            ));
+        }
+        actions = actions.child(small_pill(
+            "shortcut-toggle-global-toggle-window",
+            if effective.is_none() {
+                crate::tr("Restore").to_owned()
+            } else {
+                crate::tr("Disable").to_owned()
+            },
+            false,
+            cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_global_toggle_hotkey_disabled(cx);
+            }),
+        ));
+
+        div()
+            .id("shortcut-row-global-toggle-window")
+            .debug_selector(|| "shortcut-row-global-toggle-window".into())
+            .flex_none()
+            .w_full()
+            .px_3()
+            .py_2()
+            .rounded_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .bg(if recording {
+                Theme::global().ACCENT_DIM
+            } else {
+                Theme::global().TOOL_BG
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(div().child(crate::tr("Show / hide window")))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px_2()
+                                    .py(px(1.0))
+                                    .rounded_full()
+                                    .bg(Theme::global().ACCENT_DIM)
+                                    .text_size(crate::ui_scale::px(9.0))
+                                    .text_color(Theme::global().ACCENT)
+                                    .child(crate::tr("Global")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(crate::ui_scale::px(10.0))
+                            .text_color(Theme::global().TEXT_DIM)
+                            .child(crate::tr("Bring OiiO to front or hide it from any app")),
+                    ),
+            )
+            .child(
+                div()
+                    .id("shortcut-bind-global-toggle-window")
+                    .debug_selector(|| "shortcut-bind-global-toggle-window".into())
+                    .flex_none()
+                    .px_3()
+                    .py_1()
+                    .rounded_full()
+                    .cursor_pointer()
+                    .bg(Theme::global().PANEL_BG)
+                    .hover(|el| el.bg(Theme::global().HEADER_BG))
+                    .text_color(if recording || customized {
+                        Theme::global().ACCENT
+                    } else {
+                        Theme::global().TEXT
+                    })
+                    .font_family(Theme::global().FONT_MONO)
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+                        }),
+                    )
+                    .child(binding_label),
+            )
+            .child(actions)
             .into_any_element()
     }
 
@@ -1078,7 +1381,7 @@ mod tests {
 
     #[test]
     fn modal_state_defaults_have_no_recording_or_conflict() {
-        let modal = ModalState::new(ModalKind::Shortcuts, KeybindingsConfig::default());
+        let modal = ModalState::new(ModalKind::Shortcuts, KeybindingsConfig::default(), None);
         assert_eq!(modal.kind, ModalKind::Shortcuts);
         assert!(modal.recording.is_none());
         assert!(modal.pending_conflict.is_none());
@@ -1272,6 +1575,166 @@ mod tests {
         vcx.simulate_keystrokes("y");
         vcx.run_until_parked();
         assert_eq!(composer_text(vcx), "y");
+    }
+
+    #[gpui::test]
+    fn global_toggle_hotkey_suspends_on_record_and_handles_conflict_error(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let suspended_calls = Rc::new(RefCell::new(Vec::<bool>::new()));
+        let update_calls = Rc::new(RefCell::new(Vec::<Option<String>>::new()));
+        let fail_next = Rc::new(RefCell::new(false));
+
+        cx.update(|cx| {
+            crate::bind_workspace_keys(cx);
+            crate::input::bind_keys(cx);
+            cx.set_global(crate::GlobalHotkeyHostBridge {
+                update_toggle_window_hotkey: {
+                    let update_calls = update_calls.clone();
+                    let fail_next = fail_next.clone();
+                    Rc::new(move |spec| {
+                        update_calls.borrow_mut().push(spec.map(str::to_owned));
+                        if *fail_next.borrow() {
+                            Err("already registered by another app".to_owned())
+                        } else {
+                            Ok(())
+                        }
+                    })
+                },
+                set_toggle_window_hotkey_suspended: {
+                    let suspended_calls = suspended_calls.clone();
+                    Rc::new(move |suspended| suspended_calls.borrow_mut().push(suspended))
+                },
+            });
+        });
+
+        let (workspace, vcx) =
+            cx.add_window_view(|_, cx| Workspace::for_test(learning::Coach::new(), cx));
+
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.open_settings_modal(ModalKind::Shortcuts, window, cx);
+                ws.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+            });
+        });
+        assert_eq!(*suspended_calls.borrow(), vec![true]);
+
+        // Escape cancels recording and resumes global hotkey.
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert_eq!(*suspended_calls.borrow(), vec![true, false]);
+
+        // Record a new valid chord -> succeeds.
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+            });
+        });
+        vcx.simulate_keystrokes("ctrl-alt-k");
+        vcx.run_until_parked();
+        assert_eq!(
+            update_calls.borrow().last().cloned().flatten(),
+            Some("ctrl-alt-k".to_owned())
+        );
+        let state = workspace.read_with(vcx, |ws, _| {
+            ws.settings_modal
+                .as_ref()
+                .map(|m| (m.global_toggle_hotkey.clone(), m.notice, m.global_error.clone()))
+        });
+        assert_eq!(
+            state,
+            Some((Some("ctrl-alt-k".to_owned()), Some(Notice::GlobalSaved), None))
+        );
+
+        // Next update fails (conflict) -> keeps previous config and surfaces error.
+        *fail_next.borrow_mut() = true;
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+            });
+        });
+        vcx.simulate_keystrokes("ctrl-alt-j");
+        vcx.run_until_parked();
+        let state = workspace.read_with(vcx, |ws, _| {
+            ws.settings_modal
+                .as_ref()
+                .map(|m| (m.global_toggle_hotkey.clone(), m.notice, m.global_error.clone()))
+        });
+        assert_eq!(
+            state,
+            Some((
+                Some("ctrl-alt-k".to_owned()),
+                Some(Notice::GlobalError),
+                Some("already registered by another app".to_owned()),
+            ))
+        );
+
+        // Clear/disable succeeds once host accepts.
+        *fail_next.borrow_mut() = false;
+        vcx.update(|_, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.toggle_global_toggle_hotkey_disabled(cx);
+            });
+        });
+        let state = workspace.read_with(vcx, |ws, _| {
+            ws.settings_modal
+                .as_ref()
+                .map(|m| (m.global_toggle_hotkey.clone(), m.notice))
+        });
+        assert_eq!(state, Some((Some(String::new()), Some(Notice::GlobalDisabled))));
+
+        // Reset while recording must clear recording state and resume global hotkey.
+        suspended_calls.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+                ws.reset_global_toggle_hotkey(cx);
+            });
+        });
+        assert_eq!(*suspended_calls.borrow(), vec![true, false]);
+        assert_eq!(
+            workspace.read_with(vcx, |ws, _| {
+                ws.settings_modal
+                    .as_ref()
+                    .map(|m| (m.recording, m.global_toggle_hotkey.clone(), m.notice))
+            }),
+            Some((None, None, Some(Notice::GlobalRestored)))
+        );
+
+        // Disable while recording must clear recording state and resume global hotkey.
+        suspended_calls.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+                ws.toggle_global_toggle_hotkey_disabled(cx);
+            });
+        });
+        assert_eq!(*suspended_calls.borrow(), vec![true, false]);
+        assert_eq!(
+            workspace.read_with(vcx, |ws, _| {
+                ws.settings_modal
+                    .as_ref()
+                    .map(|m| (m.recording, m.global_toggle_hotkey.clone(), m.notice))
+            }),
+            Some((None, Some(String::new()), Some(Notice::GlobalDisabled)))
+        );
+
+        // Overwriting an open modal while recording must resume global hotkey.
+        suspended_calls.borrow_mut().clear();
+        vcx.update(|window, cx| {
+            workspace.update(cx, |ws, cx| {
+                ws.begin_recording(GLOBAL_TOGGLE_WINDOW_ID, window, cx);
+                ws.open_settings_modal(ModalKind::Providers, window, cx);
+            });
+        });
+        assert_eq!(*suspended_calls.borrow(), vec![true, false]);
+        assert_eq!(
+            workspace.read_with(vcx, |ws, _| ws.settings_modal.as_ref().and_then(|m| m.recording)),
+            None
+        );
     }
 
 }

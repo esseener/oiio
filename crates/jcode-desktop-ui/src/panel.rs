@@ -220,6 +220,11 @@ fn next_transcript_revision() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
+fn next_activity_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Default for Transcript {
     fn default() -> Self {
         Vec::new().into()
@@ -348,6 +353,11 @@ struct TranscriptDerived {
     latest_todo: Option<Arc<TodoCardPayload>>,
     /// Ordinary and publish-tracker header fingerprints, computed on rebuild.
     tail_headers: [u64; 2],
+    /// When `collapse_process` is active and the current turn has a live
+    /// process-group header row, its `call_id` owns the live spinner and
+    /// elapsed timer so the bottom dock activity bar stays hidden instead of
+    /// duplicating status.
+    live_process_group_id: Option<String>,
 }
 
 fn transcript_tail_headers(payload: Option<&TodoCardPayload>) -> [u64; 2] {
@@ -370,6 +380,10 @@ struct TranscriptDerivedKey {
     streaming: u64,
     expansions: u64,
     process_expansions: u64,
+    /// Active turn status mirrored into the current turn's collapsed process
+    /// header so it stays aligned with the bottom activity bar.
+    live_process_status: Option<String>,
+    kv_cache_miss_notices: bool,
     display: crate::config::DisplayConfig,
 }
 
@@ -660,7 +674,6 @@ pub struct Panel {
     animate_stream_in_tests: bool,
     sound_events: crate::sound_events::SoundEvents,
     activity_spinner: Entity<activity::Spinner>,
-    latest_activity_spinner: Entity<activity::Spinner>,
     tab_outline: Entity<tab_outline::TabOutline>,
     /// The last turn finished while this session was out of view.
     finished_unseen: bool,
@@ -726,8 +739,6 @@ pub struct Panel {
     /// Height of the floating composer dock. The transcript scrolls beneath
     /// it, padded by this much so the live end still clears the composer.
     composer_dock_height: f32,
-    /// Eased screen position of the live activity row.
-    steady_activity: steady_activity::SteadyCell,
     /// Padding last applied to the final transcript row. A change must
     /// remeasure that row, whose cached height includes it.
     transcript_end_pad: f32,
@@ -840,6 +851,16 @@ pub struct Panel {
     /// Latest settled refresh outcome, shown next to the refresh pill until it
     /// expires (see `ModelsRefreshNotice::NOTICE_TTL`).
     models_refresh_notice: Option<model_popover::ModelsRefreshNotice>,
+    /// Active native `oiio-ask` question card rendered above the composer.
+    pub(crate) ask_card: Option<crate::ask_card::AskCardState>,
+    /// Turn activity stopwatch start time (present while `activity_active()` is true).
+    pub(super) activity_started_at: Option<Instant>,
+    /// Lightweight 1s refresh timer active only while `activity_active()` is true.
+    activity_timer: Option<gpui::Task<()>>,
+    /// Whether the unified status bar's detail drawer is currently expanded.
+    pub(super) activity_details_expanded: bool,
+    /// Monotonic sequence bumped when this panel becomes active or starts an `ask_user` tool.
+    activity_started_seq: u64,
 }
 
 /// Panel/chrome notifications do not imply that settled message heights changed.
@@ -1218,8 +1239,6 @@ impl Panel {
             sound_events: crate::sound_events::SoundEvents::default(),
             activity_spinner: cx.new(|cx| activity::Spinner::for_panel(activity_owner.clone(), cx)),
             show_build_footer: true,
-            latest_activity_spinner: cx
-                .new(|cx| activity::Spinner::for_panel(activity_owner.clone(), cx)),
             tab_outline: cx.new(|cx| tab_outline::TabOutline::new(activity_owner.clone(), cx)),
             // The completed-plan fixture shows a turn that finished unseen.
             finished_unseen: crate::harness::screenshot_mode()
@@ -1268,7 +1287,6 @@ impl Panel {
             stick_to_bottom: true,
             transcript_end_visible: true,
             composer_dock_height: 0.0,
-            steady_activity: Default::default(),
             transcript_end_pad: 0.0,
             pending_history_scroll: None,
             bridge,
@@ -1329,6 +1347,11 @@ impl Panel {
             model_routes_cache: Vec::new(),
             models_refreshing: false,
             models_refresh_notice: None,
+            ask_card: None,
+            activity_started_at: None,
+            activity_timer: None,
+            activity_details_expanded: false,
+            activity_started_seq: 0,
         }
     }
 
@@ -2080,6 +2103,9 @@ impl Panel {
         }
         if let Some(transcript) = snapshot.transcript {
             self.restore_transcript(transcript);
+            if self.activity_active() {
+                self.sync_activity_timer(cx);
+            }
         }
         self.image_pane_open = snapshot.image_pane_open;
         self.image_pane_selected = None;
@@ -2262,7 +2288,12 @@ impl Panel {
                     let mut handled = false;
                     if let Some(panel) = cancel_weak.upgrade() {
                         panel.update(app, |this, cx| {
-                            if this.model_popover.is_some() {
+                            if this.has_active_ask_card() {
+                                if !this.has_composing_ask_card_input(cx) {
+                                    this.cancel_active_ask_card(cx);
+                                }
+                                handled = true;
+                            } else if this.model_popover.is_some() {
                                 this.close_model_popover(cx);
                                 handled = true;
                             } else if this.effort_popover_open {
@@ -3092,6 +3123,9 @@ impl Panel {
                 self.insert_rendered_image(image);
             }
             self.send_queued_prompts(cx);
+            if self.activity_active() {
+                self.sync_activity_timer(cx);
+            }
             cx.notify();
             return;
         }
@@ -3115,6 +3149,9 @@ impl Panel {
         if self.adopt_authoritative_over_provisional(&items) {
             self.rebuild_cached_api_cost();
             self.send_queued_prompts(cx);
+            if self.activity_active() {
+                self.sync_activity_timer(cx);
+            }
             cx.notify();
             return;
         }
@@ -3139,6 +3176,9 @@ impl Panel {
             self.transcript_list.scroll_to_end();
         }
         self.send_queued_prompts(cx);
+        if self.activity_active() {
+            self.sync_activity_timer(cx);
+        }
         cx.notify();
     }
 
@@ -3190,6 +3230,11 @@ impl Panel {
     /// tab until the session is seen. A new turn clears it right away.
     fn note_turn_transition(&mut self, was_active: bool, cx: &mut Context<Self>) {
         let active = self.activity_active();
+        if was_active != active
+            || (active && (self.activity_started_at.is_none() || self.activity_timer.is_none()))
+        {
+            self.sync_activity_timer(cx);
+        }
         let finished_unseen = match (was_active, active) {
             (false, true) => false,
             (true, false) => {
@@ -3200,6 +3245,45 @@ impl Panel {
         if self.finished_unseen != finished_unseen {
             self.finished_unseen = finished_unseen;
             cx.notify();
+        }
+    }
+
+    pub(super) fn sync_activity_timer(&mut self, cx: &mut Context<Self>) {
+        if self.activity_active() {
+            if self.activity_started_at.is_none() {
+                self.activity_started_at = Some(Instant::now());
+                self.activity_started_seq = next_activity_seq();
+            }
+            if self.activity_timer.is_none() && self.preview_state.is_none() {
+                self.activity_timer = Some(cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(1))
+                            .await;
+                        let keep_running = this
+                            .update(cx, |panel, cx| {
+                                if panel.activity_active() {
+                                    cx.notify();
+                                    true
+                                } else {
+                                    panel.activity_started_at = None;
+                                    panel.activity_details_expanded = false;
+                                    panel.activity_timer = None;
+                                    cx.notify();
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_running {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.activity_started_at = None;
+            self.activity_timer = None;
+            self.activity_details_expanded = false;
         }
     }
 
@@ -3309,6 +3393,9 @@ impl Panel {
                 self.flush_streaming();
                 self.arriving_tools.insert(call_id.clone(), Instant::now());
                 self.tool_started.insert(call_id.clone(), Instant::now());
+                if activity_state::is_ask_user_tool_name(name) {
+                    self.activity_started_seq = next_activity_seq();
+                }
                 if matches!(name.as_str(), "swarm" | "subagent") {
                     // Orchestration just lit up; the workspace tab bar
                     // mirrors it and lives outside this panel.
@@ -3919,19 +4006,59 @@ impl Panel {
             )
     }
 
-    fn render_transcript_activity(&self) -> gpui::AnyElement {
-        div()
-            .debug_selector(|| "transcript-activity".into())
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .min_w_0()
-            .px_3()
-            .pt(px(10.0))
-            .pb_2()
-            .child(self.activity_spinner.clone())
-            .into_any_element()
+    pub(super) fn activity_summary_line(&self) -> String {
+        let phase = self.connection_phase.trim();
+        if !phase.is_empty() && !matches!(phase, "connected" | "streaming") {
+            return self.status_line();
+        }
+        if let Some(Item::Tool { name, input, .. }) = self
+            .items
+            .iter()
+            .rev()
+            .find(|item| matches!(item, Item::Tool { done: false, .. }))
+        {
+            return activity_state::active_tool_summary(name, input);
+        }
+        self.status_line()
+    }
+
+    /// Returns true only for conversation panels that actually render the
+    /// composer and `render_ask_card`, excluding all utility/viewer early returns.
+    pub(crate) fn can_host_ask_card(&self) -> bool {
+        !self.is_side_document()
+            && !self.is_changelog()
+            && !self.is_accounts_panel()
+            && !self.is_change_review()
+            && self.terminal.is_none()
+            && self.code_file.is_none()
+            && self.applet.is_none()
+            && self.todoist.is_none()
+            && self.orchestration.is_none()
+            && self.unfinished_work.is_none()
+            && !self.is_machines()
+            && !self.is_default_directory()
+    }
+
+    pub(crate) fn ask_session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub(crate) fn ask_cwd(&self) -> Option<&str> {
+        self.working_dir.as_deref()
+    }
+
+    pub(crate) fn is_activity_active(&self) -> bool {
+        self.activity_active()
+    }
+
+    pub(crate) fn ask_activity_seq(&self) -> u64 {
+        self.activity_started_seq
+    }
+
+    pub(crate) fn has_inflight_ask_user_tool(&self) -> bool {
+        self.items.iter().any(|item| {
+            matches!(item, Item::Tool { name, done: false, .. } if activity_state::is_ask_user_tool_name(name))
+        })
     }
 
     /// Refresh transcript applet placement from the shared runtime. Cards
@@ -4005,15 +4132,13 @@ impl Panel {
         }
     }
 
-    /// Whether a manual override or the failure default expands this group.
-    fn process_group_expanded(&self, key: &str, has_error: bool) -> bool {
+    /// Process groups stay collapsed by default (even when a tool fails; the
+    /// header summarizes the error) until explicitly expanded by the user.
+    fn process_group_expanded(&self, key: &str) -> bool {
         if self.process_collapsed.contains(key) {
             return false;
         }
-        if self.process_expanded.contains(key) {
-            return true;
-        }
-        has_error
+        self.process_expanded.contains(key)
     }
 
     fn toggle_process_group(&mut self, key: &str, currently_expanded: bool) {
@@ -4027,9 +4152,10 @@ impl Panel {
         self.transcript_measurements.dirty = true;
     }
 
-    /// Reasoning and routine tools may fold; interactive and rich-media
-    /// cards (user questions, Gmail/MCP cards, applet cards, inline HTML,
-    /// edit previews while diffs are shown) always stay outside the fold.
+    /// Reasoning, cache-miss notices, background task cards, and routine tools
+    /// may fold; interactive and rich-media cards (user questions, Gmail/MCP
+    /// cards, applet cards, inline HTML, edit previews while diffs are shown)
+    /// always stay outside the fold.
     fn row_is_process_collapsible(
         &self,
         item: &Item,
@@ -4039,6 +4165,7 @@ impl Panel {
             Item::Reasoning(_) => {
                 display.thinking_display != crate::config::ThinkingDisplay::Off
             }
+            Item::CacheMiss(_) | Item::BackgroundTask { .. } => true,
             Item::Tool {
                 call_id,
                 name,
@@ -4093,22 +4220,48 @@ impl Panel {
         &self,
         run: &[TranscriptRenderRow],
         ordinal: usize,
+        turn_live: bool,
     ) -> (TranscriptRenderRow, bool) {
         let mut stats = ProcessGroupStats::default();
         let mut notes = 0usize;
+        let mut cache_misses = 0usize;
+        let mut bg_tasks = 0usize;
         let mut tool_names: Vec<String> = Vec::new();
-        let mut active_label: Option<String> = None;
+        let mut running_tool_label: Option<String> = None;
+        let mut streaming_reasoning_active = false;
         let mut first_error: Option<String> = None;
         for row in run {
             match self.row_item(row) {
                 Item::Reasoning(_) => {
                     stats.thinking += 1;
                     if row.index == usize::MAX - 1 {
-                        active_label = Some(format!("{}...", crate::tr("Thinking")));
+                        streaming_reasoning_active = true;
                     }
                 }
                 Item::Assistant(_) => {
                     notes += 1;
+                }
+                Item::CacheMiss(_) => {
+                    cache_misses += 1;
+                }
+                Item::BackgroundTask {
+                    label,
+                    summary,
+                    done,
+                    ..
+                } => {
+                    bg_tasks += 1;
+                    if !*done && turn_live && running_tool_label.is_none() {
+                        let title = condense(label, 60);
+                        let detail = condense(summary, 60);
+                        running_tool_label = Some(if !title.is_empty() {
+                            title
+                        } else if !detail.is_empty() {
+                            detail
+                        } else {
+                            crate::tr("Background task").to_owned()
+                        });
+                    }
                 }
                 Item::Tool {
                     name,
@@ -4128,12 +4281,7 @@ impl Panel {
                         stats.errors += 1;
                         first_error.get_or_insert_with(|| condense(&strip_ansi(error), 160));
                     } else if !*done {
-                        let summary = condense(&tool_summary(input), 80);
-                        active_label = Some(if summary.is_empty() {
-                            name.clone()
-                        } else {
-                            format!("{name}: {summary}")
-                        });
+                        running_tool_label = Some(activity_state::active_tool_summary(name, input));
                     }
                 }
                 _ => {}
@@ -4145,11 +4293,26 @@ impl Panel {
             format!("{}, +{}", tool_names[..4].join(", "), tool_names.len() - 4)
         };
         let zh = jcode_desktop_i18n::is_zh();
+        let phase = self.connection_phase.trim();
+        let has_request_phase = !phase.is_empty() && !matches!(phase, "connected" | "streaming");
+        let (live_prefix, is_live) = if turn_live && has_request_phase {
+            (Some(self.status_line()), true)
+        } else if let Some(tool_label) = running_tool_label {
+            (Some(tool_label), true)
+        } else if streaming_reasoning_active {
+            (Some(crate::tr("Thinking").into()), true)
+        } else if turn_live {
+            (Some(self.activity_summary_line()), true)
+        } else {
+            (None, false)
+        };
+        let thinking_only_live = live_prefix.as_deref() == Some(crate::tr("Thinking"))
+            && stats.tools == 0
+            && notes == 0
+            && stats.thinking == 1;
         let mut parts: Vec<String> = Vec::new();
-        let thinking_only_live =
-            active_label.is_some() && stats.tools == 0 && notes == 0 && stats.thinking == 1;
-        if active_label.is_some() && !thinking_only_live {
-            parts.push(if zh { "执行中".into() } else { "Working".into() });
+        if let Some(prefix) = live_prefix {
+            parts.push(prefix);
         }
         if stats.thinking > 0 && !thinking_only_live {
             parts.push(if zh {
@@ -4182,8 +4345,31 @@ impl Panel {
                 format!("{notes} updates")
             });
         }
-        if let Some(active) = &active_label {
-            parts.push(active.clone());
+        if parts.is_empty() && bg_tasks > 0 {
+            parts.push(if zh {
+                if bg_tasks == 1 {
+                    "后台任务".into()
+                } else {
+                    format!("{bg_tasks} 个后台任务")
+                }
+            } else if bg_tasks == 1 {
+                "1 background task".into()
+            } else {
+                format!("{bg_tasks} background tasks")
+            });
+        }
+        if parts.is_empty() && cache_misses > 0 {
+            parts.push(if zh {
+                if cache_misses == 1 {
+                    "缓存未命中".into()
+                } else {
+                    format!("{cache_misses} 次缓存未命中")
+                }
+            } else if cache_misses == 1 {
+                "1 cache miss".into()
+            } else {
+                format!("{cache_misses} cache misses")
+            });
         }
         let summary = if parts.is_empty() {
             crate::tr("Process steps").to_owned()
@@ -4192,7 +4378,7 @@ impl Panel {
         };
         let first_index = run.first().map(|row| row.index).unwrap_or(0);
         let key = process_group_key(first_index);
-        let expanded = self.process_group_expanded(&key, stats.errors > 0);
+        let expanded = self.process_group_expanded(&key);
         let header = TranscriptRenderRow {
             index: usize::MAX - 2 - ordinal,
             source: TranscriptRowSource::Owned(Box::new(Item::Tool {
@@ -4200,7 +4386,7 @@ impl Panel {
                 name: PROCESS_GROUP_TOOL.to_owned(),
                 input: summary,
                 output: stats.encode(),
-                done: active_label.is_none(),
+                done: !is_live,
                 error: first_error,
             })),
             role: None,
@@ -4214,6 +4400,7 @@ impl Panel {
         &self,
         turn_rows: Vec<TranscriptRenderRow>,
         display: &crate::config::DisplayConfig,
+        is_last_turn: bool,
         ordinal: &mut usize,
         out: &mut Vec<TranscriptRenderRow>,
     ) {
@@ -4224,22 +4411,45 @@ impl Panel {
             .iter()
             .map(|row| matches!(self.row_item(row), Item::Assistant(_)))
             .collect();
-        // An assistant narration is intermediate whenever any tool or
-        // reasoning step follows it in the same turn. Only the final answer
-        // (after the last process step) stays visible outside the fold,
-        // regardless of whether it is Chinese or English.
-        let last_process_pos = turn_rows.iter().enumerate().rev().find_map(|(idx, row)| {
-            match self.row_item(row) {
-                Item::Tool { .. } | Item::Reasoning(_) => Some(idx),
-                _ => None,
-            }
-        });
+        let is_collapsible: Vec<bool> = turn_rows
+            .iter()
+            .map(|row| self.row_is_process_collapsible(self.row_item(row), display))
+            .collect();
+        // Cache-miss notices and detached background-task cards fold with the
+        // turn's process group, but must not turn a preceding final assistant
+        // reply (with no later reply) into intermediate narration.
+        let last_collapsible_step_pos =
+            turn_rows.iter().enumerate().rev().find_map(|(idx, row)| {
+                (is_collapsible[idx]
+                    && !matches!(
+                        self.row_item(row),
+                        Item::CacheMiss(_) | Item::BackgroundTask { .. }
+                    ))
+                .then_some(idx)
+            });
+        let last_tool_or_reasoning_pos =
+            turn_rows.iter().enumerate().rev().find_map(|(idx, row)| {
+                match self.row_item(row) {
+                    Item::Tool { .. } | Item::Reasoning(_) | Item::BackgroundTask { .. } => {
+                        Some(idx)
+                    }
+                    _ => None,
+                }
+            });
+        let last_assistant_pos = is_assistant.iter().rposition(|&a| a);
+        // An assistant narration is intermediate when a collapsible process
+        // step follows it, or when a rich/diff tool card follows it and a
+        // later assistant reply appears after that card. An explanation right
+        // before a rich card with no later reply stays visible outside the fold.
         let foldable: Vec<bool> = turn_rows
             .iter()
             .enumerate()
-            .map(|(idx, row)| {
-                self.row_is_process_collapsible(self.row_item(row), display)
-                    || (is_assistant[idx] && last_process_pos.is_some_and(|last| idx < last))
+            .map(|(idx, _)| {
+                is_collapsible[idx]
+                    || (is_assistant[idx]
+                        && (last_collapsible_step_pos.is_some_and(|last| idx < last)
+                            || (last_tool_or_reasoning_pos.is_some_and(|last| idx < last)
+                                && last_assistant_pos.is_some_and(|last| idx < last))))
             })
             .collect();
         let Some(last_foldable) = foldable.iter().rposition(|&fold| fold) else {
@@ -4271,9 +4481,13 @@ impl Panel {
                 trailing_visible.push(row);
             }
         }
+        let has_trailing_assistant = trailing_visible
+            .iter()
+            .any(|row| matches!(self.row_item(row), Item::Assistant(_)));
+        let turn_live = is_last_turn && !has_trailing_assistant && self.activity_active();
         let process_rows: Vec<TranscriptRenderRow> =
             process_entries.into_iter().map(|(_, row)| row).collect();
-        let (header, expanded) = self.process_group_header(&process_rows, *ordinal);
+        let (header, expanded) = self.process_group_header(&process_rows, *ordinal, turn_live);
         *ordinal += 1;
         out.extend(leading_visible);
         out.push(header);
@@ -4287,9 +4501,9 @@ impl Panel {
     }
 
     /// Consolidate each conversation turn's intermediate reasoning, routine
-    /// tools, and non-Chinese mid-turn narrations into a single compact
-    /// collapsible group, while keeping Chinese assistant prose,
-    /// interactive/rich/diff cards and the final reply visible.
+    /// tools, cache-miss diagnostics, and mid-turn narrations into a single
+    /// compact collapsible group, while keeping interactive/rich/diff cards
+    /// and the final reply visible.
     fn collapse_process_rows(
         &self,
         rows: Vec<TranscriptRenderRow>,
@@ -4303,6 +4517,7 @@ impl Panel {
                 self.collapse_turn_process_rows(
                     std::mem::take(&mut turn),
                     display,
+                    false,
                     &mut ordinal,
                     &mut out,
                 );
@@ -4311,7 +4526,7 @@ impl Panel {
                 turn.push(row);
             }
         }
-        self.collapse_turn_process_rows(turn, display, &mut ordinal, &mut out);
+        self.collapse_turn_process_rows(turn, display, true, &mut ordinal, &mut out);
         out
     }
 
@@ -4361,27 +4576,59 @@ impl Panel {
             sum ^ (self.process_expanded.len() as u64) << 32
                 ^ (self.process_collapsed.len() as u64) << 48
         };
+        let display = crate::config::display();
+        let live_process_status = (display.collapse_process
+            && !display.screenshot_mode
+            && self.activity_active())
+        .then(|| self.activity_summary_line());
+        let kv_cache_miss_notices = cfg!(test)
+            || display.screenshot_mode
+            || jcode_base::config::config().features.kv_cache_miss_notices;
         let key = TranscriptDerivedKey {
             items_revision: self.items.revision(),
             applet_rows_version: self.applet_rows_version,
             streaming,
             expansions,
             process_expansions,
-            display: crate::config::display(),
+            live_process_status,
+            kv_cache_miss_notices,
+            display,
         };
         if self
             .transcript_derived
             .as_ref()
             .is_none_or(|derived| derived.key != key)
         {
-            if self
-                .transcript_derived
-                .as_ref()
-                .is_some_and(|derived| derived.key.display != key.display)
-            {
+            if self.transcript_derived.as_ref().is_some_and(|derived| {
+                derived.key.display != key.display
+                    || derived.key.kv_cache_miss_notices != key.kv_cache_miss_notices
+            }) {
                 self.transcript_measurements.dirty = true;
             }
             let rows = Arc::new(self.transcript_render_rows());
+            let live_process_group_id = if key.live_process_status.is_some() {
+                let last_turn_start = rows
+                    .iter()
+                    .rposition(|row| matches!(self.row_item(row), Item::User(_)))
+                    .map(|idx| idx + 1)
+                    .unwrap_or(0);
+                rows[last_turn_start..].iter().rev().find_map(|row| {
+                    if let Item::Tool {
+                        call_id,
+                        name,
+                        done: false,
+                        ..
+                    } = self.row_item(row)
+                        && name == PROCESS_GROUP_TOOL
+                    {
+                        Some(call_id.clone())
+                    } else {
+                        None
+                    }
+                })
+            } else {
+                None
+            };
             if let Some(document) = self.transcript_text_document.sync(
                 &self.items,
                 &rows,
@@ -4404,6 +4651,7 @@ impl Panel {
                         && derived.key.display.diff_display == key.display.diff_display
                         && derived.key.display.collapse_process == key.display.collapse_process
                         && derived.key.process_expansions == key.process_expansions
+                        && derived.key.kv_cache_miss_notices == key.kv_cache_miss_notices
                 })
                 .map(|derived| derived.prompt_rows.clone())
                 .unwrap_or_else(|| {
@@ -4440,9 +4688,16 @@ impl Panel {
                 prompt_rows,
                 latest_todo,
                 tail_headers,
+                live_process_group_id,
             });
         }
         self.transcript_derived.as_ref().unwrap()
+    }
+
+    pub(super) fn live_process_group_id(&self) -> Option<&str> {
+        self.transcript_derived
+            .as_ref()
+            .and_then(|derived| derived.live_process_group_id.as_deref())
     }
 
     #[cfg(test)]
@@ -4493,6 +4748,13 @@ impl Panel {
                 continue;
             }
             if display.screenshot_mode && matches!(item, Item::ResponseStats(_)) {
+                continue;
+            }
+            if matches!(item, Item::CacheMiss(_))
+                && !cfg!(test)
+                && !display.screenshot_mode
+                && !jcode_base::config::config().features.kv_cache_miss_notices
+            {
                 continue;
             }
             if matches!(item, Item::Todos(_))
@@ -4632,35 +4894,29 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let stats = ProcessGroupStats::decode(output);
-        let expanded = self.process_group_expanded(call_id, error.is_some());
+        let expanded = self.process_group_expanded(call_id);
         let active = !done;
+        let is_live_owner = self.live_process_group_id() == Some(call_id);
         let toggle_key = call_id.to_owned();
         let theme = Theme::global();
+        let mut hover_bg = theme.TEXT;
+        hover_bg.a = 0.045;
+        let mut error_pill_bg = theme.ERROR_BG;
+        error_pill_bg.a = error_pill_bg.a.min(0.75);
         div()
             .id(("process-group", index))
             .debug_selector(|| "process-group".into())
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_row()
             .items_center()
-            .gap_2()
-            .px_2p5()
-            .py(crate::ui_scale::px(4.0))
-            .rounded_lg()
-            .border_1()
-            .border_color(if active {
-                theme.ACCENT.opacity(0.22)
-            } else if stats.errors > 0 {
-                theme.ERROR.opacity(0.28)
-            } else {
-                theme.PANEL_BORDER.opacity(0.35)
-            })
-            .bg(if active {
-                theme.ACCENT.opacity(0.04)
-            } else {
-                theme.TOOL_BG.opacity(0.22)
-            })
+            .gap_1p5()
+            .px_1p5()
+            .py(crate::ui_scale::px(3.0))
+            .rounded_md()
             .cursor_pointer()
-            .hover(|style| style.bg(Theme::global().INLINE_CODE_BG))
+            .hover(move |style| style.bg(hover_bg))
             .text_size(crate::ui_scale::px(11.5))
             .line_height(crate::ui_scale::px(16.0))
             .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4675,13 +4931,14 @@ impl Panel {
                     .text_color(theme.TEXT_DIM)
                     .child(if expanded { "\u{25be}" } else { "\u{25b8}" }),
             )
-            .when(active, |el| {
+            .when(is_live_owner, |el| el.child(self.activity_spinner.clone()))
+            .when(active && !is_live_owner, |el| {
                 el.child(
                     div()
                         .debug_selector(|| "process-group-active".into())
                         .flex_none()
-                        .w(crate::ui_scale::px(7.0))
-                        .h(crate::ui_scale::px(7.0))
+                        .w(crate::ui_scale::px(6.0))
+                        .h(crate::ui_scale::px(6.0))
                         .rounded_full()
                         .bg(theme.ACCENT),
                 )
@@ -4707,10 +4964,10 @@ impl Panel {
                     div()
                         .debug_selector(|| "process-group-error".into())
                         .flex_none()
-                        .px_2()
-                        .py(crate::ui_scale::px(2.0))
-                        .rounded_full()
-                        .bg(theme.ERROR_BG)
+                        .px_1p5()
+                        .py(crate::ui_scale::px(1.0))
+                        .rounded_md()
+                        .bg(error_pill_bg)
                         .text_color(theme.ERROR)
                         .child(format!("{} {}", stats.errors, crate::tr("Error"))),
                 )
@@ -4721,7 +4978,7 @@ impl Panel {
                         .debug_selector(|| "process-group-error-detail".into())
                         .flex_shrink(1.0)
                         .min_w_0()
-                        .max_w(crate::ui_scale::px(280.0))
+                        .max_w(crate::ui_scale::px(240.0))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_color(theme.ERROR)
@@ -4732,6 +4989,22 @@ impl Panel {
                             window,
                             cx,
                         )),
+                )
+            })
+            .when(is_live_owner, |el| {
+                let elapsed = self
+                    .activity_started_at
+                    .map(|started| started.elapsed())
+                    .unwrap_or(Duration::ZERO);
+                let elapsed_label = activity_state::format_elapsed_compact(elapsed);
+                el.child(
+                    div()
+                        .debug_selector(|| "activity-elapsed".into())
+                        .flex_none()
+                        .text_size(crate::ui_scale::px(11.0))
+                        .font_family(theme.FONT_MONO)
+                        .text_color(theme.TEXT_DIM)
+                        .child(elapsed_label),
                 )
             })
             .into_any_element()
@@ -6113,7 +6386,7 @@ impl Render for Panel {
         }
         // A separate virtual row keeps activity below text, reasoning, and tools.
         // Only the small Spinner entity ticks, never the transcript itself.
-        let row_count = rows.len() + usize::from(self.activity_active());
+        let row_count = rows.len();
         // Derive the empty state from session content, not the draft. Typing,
         // pasting attachments, and reconnecting must not move the composer.
         // Production also leaves the welcome state as soon as a prompt is
@@ -6265,12 +6538,6 @@ impl Render for Panel {
         let end_visible = std::rc::Rc::new(std::cell::Cell::new(false));
         let row_end_visible = end_visible.clone();
         let end_list = self.transcript_list.clone();
-        let steady_cell = self.steady_activity.clone();
-        // Smooth the spinner only while it rides the gliding tail. Manual
-        // scrolling must move it exactly with the content.
-        let steady_enabled = self.stick_to_bottom
-            && !instant_motion
-            && !crate::config::get().appearance.reduce_motion;
         let short_viewport = window.viewport_size().height < px(400.);
         let transcript = if fresh_session {
             div()
@@ -6314,6 +6581,8 @@ impl Render for Panel {
                                 .gap_2()
                                 .children(self.render_prompt_queue(cx))
                                 .children(self.render_voice_pending())
+                                .children(self.render_unified_activity_bar(cx))
+                                .children(self.render_ask_card(window, cx))
                                 .child(self.render_composer(window, cx))
                                 .child(startup::input_marker(input_bounds.clone())),
                         ),
@@ -6343,12 +6612,6 @@ impl Render for Panel {
                                 return div()
                                     .relative()
                                     .pb(px(end_pad))
-                                    .child(steady_activity::steady_row(
-                                        panel.read(cx).render_transcript_activity(),
-                                        steady_cell.clone(),
-                                        steady_enabled,
-                                        end_pad,
-                                    ))
                                     .child(latest::end_marker(
                                         row_end_visible.clone(),
                                         end_list.clone(),
@@ -6518,6 +6781,8 @@ impl Render for Panel {
                                     .gap_2()
                                     .children(self.render_prompt_queue(cx))
                                     .children(self.render_voice_pending())
+                                    .children(self.render_unified_activity_bar(cx))
+                                    .children(self.render_ask_card(window, cx))
                                     .child(self.render_composer(window, cx))
                                     .child(startup::input_marker(input_bounds.clone())),
                             ),
@@ -6632,7 +6897,9 @@ impl Render for Panel {
                     };
                     let actionable = {
                         let this = panel.read(cx);
-                        this.has_transcript_context_menu()
+                        (this.has_active_ask_card()
+                            && !this.is_ask_card_input_composing(window, cx))
+                            || this.has_transcript_context_menu()
                             || this.input_chrome.read(cx).has_context_menu
                             || this.model_popover.is_some()
                             || this.effort_popover_open
@@ -6645,7 +6912,12 @@ impl Render for Panel {
                         return;
                     }
                     panel.update(cx, |this, cx| {
-                        if event.keystroke.key == "escape"
+                        if this.has_active_ask_card() && event.keystroke.key == "escape" {
+                            if !this.is_ask_card_input_composing(window, cx) {
+                                this.cancel_active_ask_card(cx);
+                                cx.stop_propagation();
+                            }
+                        } else if event.keystroke.key == "escape"
                             && (this.has_transcript_context_menu()
                                 || this.input_chrome.read(cx).has_context_menu)
                         {
@@ -6871,17 +7143,6 @@ impl Render for Panel {
                                                 this.jump_to_latest(cx);
                                             }),
                                         )
-                                        .when(self.activity_active(), |el| {
-                                            el.child(
-                                                div()
-                                                    .debug_selector(|| "latest-activity".into())
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .text_color(Theme::global().ACCENT)
-                                                    .child(self.latest_activity_spinner.clone()),
-                                            )
-                                        })
                                         .child("↓")
                                         .child(shortcuts::jump_to_latest_keycaps(
                                             Theme::global().TEXT_DIM.into(),
@@ -10710,16 +10971,72 @@ mod tests {
         });
 
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("transcript-activity").is_some());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_some());
         vcx.simulate_keystrokes("escape");
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("transcript-activity").is_none());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_none());
         panel.read_with(vcx, |panel, _| assert!(!panel.activity_active()));
 
         assert!(matches!(
             commands.recv_timeout(std::time::Duration::from_millis(100)),
             Ok(Command::Cancel { session_id }) if session_id == "session-a"
         ));
+    }
+
+    #[gpui::test]
+    fn can_host_ask_card_excludes_non_conversation_panels(cx: &mut gpui::TestAppContext) {
+        let panel = cx.new(|cx| {
+            Panel::new(
+                "session-ask".into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            )
+        });
+        panel.update(cx, |panel, _| {
+            assert!(panel.can_host_ask_card());
+            panel.unfinished_work = Some(Vec::new());
+            assert!(!panel.can_host_ask_card());
+            panel.unfinished_work = None;
+            assert!(panel.can_host_ask_card());
+        });
+        let todoist = cx.new(|cx| Panel::new_todoist(crate::harness::spawn_inert(), cx));
+        todoist.read_with(cx, |panel, _| assert!(!panel.can_host_ask_card()));
+        let accounts = cx.new(|cx| {
+            Panel::new_accounts("session-ask", None, crate::harness::spawn_inert(), cx)
+        });
+        accounts.read_with(cx, |panel, _| assert!(!panel.can_host_ask_card()));
+        let machines = cx.new(|cx| {
+            Panel::new(
+                Panel::MACHINES_SESSION_ID.into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            )
+        });
+        machines.read_with(cx, |panel, _| assert!(!panel.can_host_ask_card()));
+        let changelog = cx.new(|cx| {
+            Panel::new(
+                Panel::CHANGELOG_SESSION_ID.into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            )
+        });
+        changelog.read_with(cx, |panel, _| assert!(!panel.can_host_ask_card()));
+        let default_dir = cx.new(|cx| {
+            Panel::new(
+                Panel::DEFAULT_DIRECTORY_SESSION_ID.into(),
+                None,
+                None,
+                crate::harness::spawn_inert(),
+                cx,
+            )
+        });
+        default_dir.read_with(cx, |panel, _| assert!(!panel.can_host_ask_card()));
     }
 
     /// Nested inline markdown used to produce overlapping highlight ranges,

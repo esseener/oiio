@@ -1,4 +1,7 @@
 //! Keeps the live activity row steady while the transcript tail glides.
+// Kept while legacy easing unit tests remain and `lib.rs` is not modified
+// during the transition to the unified bottom status bar.
+#![allow(dead_code)]
 //!
 //! The activity row is the last virtual row, so its laid-out position follows
 //! the transcript's end. When a streamed block is released, that end jumps

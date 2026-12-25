@@ -134,7 +134,7 @@ fn all_stop_categories_preserve_partial_output_settle_tools_and_pause_queue(
             vcx.debug_bounds("response-stop-notice").is_some(),
             "{reason:?}"
         );
-        assert!(vcx.debug_bounds("transcript-activity").is_none());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_none());
         assert!(vcx.debug_bounds("panel-activity-spinner").is_none());
     }
 }
@@ -157,7 +157,7 @@ fn natural_done_preserves_output_without_a_stop_notice(cx: &mut gpui::TestAppCon
     });
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("response-stop-notice").is_none());
-    assert!(vcx.debug_bounds("transcript-activity").is_none());
+    assert!(vcx.debug_bounds("unified-activity-bar").is_none());
     assert!(vcx.debug_bounds("panel-activity-spinner").is_none());
 }
 
@@ -279,7 +279,7 @@ fn active_disconnect_reports_unknown_outcome_not_a_confirmed_crash(cx: &mut gpui
     });
     vcx.run_until_parked();
     assert!(vcx.debug_bounds("response-stop-notice").is_some());
-    assert!(vcx.debug_bounds("transcript-activity").is_none());
+    assert!(vcx.debug_bounds("unified-activity-bar").is_none());
     assert!(vcx.debug_bounds("panel-activity-spinner").is_none());
 }
 

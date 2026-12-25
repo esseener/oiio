@@ -198,12 +198,12 @@ ConfirmDeleteSharedFileTitle=删除共享文件？
 
 
 [UninstallRun]
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM jcode-desktop.exe"; Flags: runhidden; RunOnceId: "kill-desktop"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM oiio-desktop.exe"; Flags: runhidden; RunOnceId: "kill-oiio-desktop"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM OiiO.exe"; Flags: runhidden; RunOnceId: "kill-oiio-exe"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM jcode-weixin-bridge.exe"; Flags: runhidden; RunOnceId: "kill-weixin"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM jcode-harness-api-bridge.exe"; Flags: runhidden; RunOnceId: "kill-bridge"
-Filename: "{sys}\taskkill.exe"; Parameters: "/F /T /IM jcode.exe"; Flags: runhidden; RunOnceId: "kill-engine"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM OiiO.exe"; Flags: runhidden; RunOnceId: "kill-oiio-exe"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM jcode-desktop.exe"; Flags: runhidden; RunOnceId: "kill-desktop"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM oiio-desktop.exe"; Flags: runhidden; RunOnceId: "kill-oiio-desktop"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM jcode.exe"; Flags: runhidden; RunOnceId: "kill-engine"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM jcode-harness-api-bridge.exe"; Flags: runhidden; RunOnceId: "kill-bridge"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM jcode-weixin-bridge.exe"; Flags: runhidden; RunOnceId: "kill-weixin"
 
 [Code]
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -215,12 +215,14 @@ begin
   WizardForm.StatusLabel.Caption := '正在关闭旧的 oiio / JCode 进程...';
   for I := 1 to 3 do
   begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM jcode-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM oiio-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM OiiO.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM jcode-weixin-bridge.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM jcode-harness-api-bridge.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM jcode.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    // 不使用 /T：从 OiiO 聊天窗口点击安装链接时，安装程序本身位于 OiiO.exe 子进程树下，
+    // 带 /T 会把安装程序自己和用户打开的外部程序一并强杀。
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM OiiO.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM jcode-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM oiio-desktop.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM jcode.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM jcode-harness-api-bridge.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM jcode-weixin-bridge.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Sleep(400);
   end;
   Result := '';

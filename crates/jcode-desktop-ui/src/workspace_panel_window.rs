@@ -116,6 +116,10 @@ pub(crate) fn open_panel_window_at(
 }
 
 impl PanelWindow {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
     /// An agent deletion must not activate the source of a background document.
     pub(super) fn remove_document(&mut self, window: &mut Window) {
         self.finished = true;
@@ -130,11 +134,17 @@ impl PanelWindow {
         let source = self.source.clone();
         let source_session = self.source_session.clone();
         let origin = self.source_window;
+        let closed_panel = self.panel.clone();
         let accounts = self.panel.read(cx).is_accounts_panel();
         // Release the child window update before focusing its originating window.
         cx.defer(move |cx| {
             let _ = origin.update(cx, |root, window, cx| {
                 let workspace = root.downcast::<Workspace>().ok();
+                if let Some(workspace) = workspace.as_ref() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.notify_ask_host_panel_closed(&closed_panel, cx);
+                    });
+                }
                 let source = workspace
                     .as_ref()
                     .and_then(|workspace| {

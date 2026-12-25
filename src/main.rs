@@ -414,6 +414,82 @@ fn restore_window(
     Ok(())
 }
 
+fn hide_window(
+    manager: &Rc<RefCell<ReloadManager>>,
+    current_window: &Rc<RefCell<Option<gpui::AnyWindowHandle>>>,
+    cx: &mut App,
+) {
+    if let Some(handle) = *current_window.borrow() {
+        let _ = handle.update(cx, |_, window, cx| {
+            if let Err(error) = manager.borrow_mut().suspend(window, cx) {
+                eprintln!("failed to suspend desktop workspace: {error:#}");
+                return;
+            }
+            *current_window.borrow_mut() = None;
+            window.remove_window();
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_app_foreground_visible(
+    current_window: &Rc<RefCell<Option<gpui::AnyWindowHandle>>>,
+    cx: &mut App,
+) -> bool {
+    let Some(handle) = *current_window.borrow() else {
+        return false;
+    };
+    let main_window_active = handle
+        .update(cx, |_, window, _| window.is_window_active())
+        .unwrap_or(false);
+    if !main_window_active {
+        return false;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    };
+    // SAFETY: Standard Win32 query APIs with valid stack output pointer.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_null() {
+            return false;
+        }
+        if IsWindowVisible(fg) == 0 || IsIconic(fg) != 0 {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(fg, &mut pid);
+        pid == std::process::id()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn is_app_foreground_visible(
+    current_window: &Rc<RefCell<Option<gpui::AnyWindowHandle>>>,
+    cx: &mut App,
+) -> bool {
+    let Some(handle) = *current_window.borrow() else {
+        return false;
+    };
+    handle
+        .update(cx, |_, window, _| window.is_window_active())
+        .unwrap_or(false)
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+fn toggle_window(
+    manager: &Rc<RefCell<ReloadManager>>,
+    current_window: &Rc<RefCell<Option<gpui::AnyWindowHandle>>>,
+    cx: &mut App,
+) -> anyhow::Result<()> {
+    if is_app_foreground_visible(current_window, cx) {
+        hide_window(manager, current_window, cx);
+        Ok(())
+    } else {
+        dispatch_instance_command(InstanceCommand::Show, manager, current_window, cx)
+    }
+}
+
 /// The red close button hides the app rather than losing the workspace: the
 /// UI state is suspended so a later reopen resumes exactly where the user
 /// left off. Refusing to close on a failed suspend keeps the workspace alive
@@ -687,6 +763,9 @@ fn detach_console() {
 fn detach_console() {}
 
 fn main() {
+    if env::args_os().nth(1).is_some_and(|arg| arg == "--ask-mcp") {
+        std::process::exit(jcode_desktop_model::ask_bridge::run_stdio_mcp_server());
+    }
     host::startup_policy::configure();
     attach_parent_console();
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--form-mermaid-license")) {
@@ -882,12 +961,9 @@ fn main() {
                 move |event, cx| {
                     use host::global_shortcut::ShortcutEvent;
                     match event {
-                        ShortcutEvent::Activate => dispatch_instance_command(
-                            InstanceCommand::Show,
-                            &manager,
-                            &current_window,
-                            cx,
-                        ),
+                        ShortcutEvent::Activate => {
+                            toggle_window(&manager, &current_window, cx)
+                        }
                         ShortcutEvent::VoicePress => dispatch_global_voice(
                             GlobalVoiceEdge::Press,
                             &manager,
@@ -926,16 +1002,7 @@ fn main() {
                         }
                     }
                     host::tray::TrayEvent::Hide => {
-                        if let Some(handle) = *current_window.borrow() {
-                            let _ = handle.update(cx, |_, window, cx| {
-                                if let Err(error) = manager.borrow_mut().suspend(window, cx) {
-                                    eprintln!("failed to suspend desktop workspace: {error:#}");
-                                    return;
-                                }
-                                *current_window.borrow_mut() = None;
-                                window.remove_window();
-                            });
-                        }
+                        hide_window(&manager, &current_window, cx);
                     }
                     host::tray::TrayEvent::Quit => {
                         let _ = tray_guard.borrow_mut().take();

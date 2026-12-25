@@ -96,6 +96,213 @@ pub(super) fn phase_label(phase: &str) -> String {
     }
 }
 
+/// Compact tabular elapsed label for the unified bottom activity bar:
+/// `0s`, `12s`, `1m 05s`, `1h 02m`.
+pub(super) fn format_elapsed_compact(elapsed: Duration) -> String {
+    let total_secs = elapsed.as_secs();
+    if total_secs < 60 {
+        format!("{total_secs}s")
+    } else if total_secs < 3600 {
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}m {secs:02}s")
+    } else {
+        let hours = total_secs / 3600;
+        let mins = (total_secs % 3600) / 60;
+        format!("{hours}h {mins:02}m")
+    }
+}
+
+/// Matches `oiio-ask`'s `ask_user` tool name across direct and MCP-prefixed forms.
+pub(super) fn is_ask_user_tool_name(name: &str) -> bool {
+    let trimmed = name.trim().to_ascii_lowercase();
+    if trimmed == "ask_user" {
+        return true;
+    }
+    if matches!(
+        trimmed.as_str(),
+        "mcp__oiio-ask__ask_user"
+            | "mcp__oiio_ask__ask_user"
+            | "oiio-ask:ask_user"
+            | "oiio_ask:ask_user"
+            | "oiio-ask/ask_user"
+            | "oiio_ask/ask_user"
+    ) {
+        return true;
+    }
+    trimmed.ends_with("__ask_user") || trimmed.ends_with(":ask_user")
+}
+
+/// Truncate a single-line snippet to at most `max_chars` characters.
+pub(super) fn truncate_single_line(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}…")
+    } else {
+        collected
+    }
+}
+
+/// Short basename or tail path snippet for status bar summaries.
+fn short_path_label(path: &str) -> String {
+    let trimmed = path.trim().trim_matches('"').trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    trimmed
+        .rsplit_once(['/', '\\'])
+        .map(|(_, name)| name)
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Extract a concise single-line target from raw JSON tool input.
+pub(super) fn tool_arg_preview(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(obj) = value.as_object() {
+            for key in [
+                "file_path",
+                "path",
+                "FilePath",
+                "Path",
+                "intent",
+                "toolSummary",
+                "command",
+                "CommandLine",
+                "query",
+                "pattern",
+                "url",
+            ] {
+                if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                    let s = s.trim();
+                    if !s.is_empty() {
+                        if matches!(key, "file_path" | "path" | "FilePath" | "Path") {
+                            return short_path_label(s);
+                        }
+                        return truncate_single_line(s, 42);
+                    }
+                }
+            }
+        }
+    }
+    truncate_single_line(trimmed, 42)
+}
+
+/// Concise single-line action summary for an active tool call.
+pub(super) fn active_tool_summary(name: &str, input: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    let arg = tool_arg_preview(input);
+    match lower.as_str() {
+        "read" | "read_file" | "view_file" if !arg.is_empty() => {
+            crate::tr("Reading {}").replace("{}", &arg)
+        }
+        "edit" | "edit_file" | "write" | "write_file" | "apply_patch" if !arg.is_empty() => {
+            crate::tr("Editing {}").replace("{}", &arg)
+        }
+        "agentgrep" | "grep" | "search" | "grep_search" | "websearch" | "search_web"
+            if !arg.is_empty() =>
+        {
+            crate::tr("Searching {}").replace("{}", &arg)
+        }
+        "bash" | "run_command" | "shell" => {
+            if !arg.is_empty() {
+                format!("{} · {arg}", crate::tr("Running command"))
+            } else {
+                crate::tr("Running command").into()
+            }
+        }
+        _ if !arg.is_empty() => crate::tr("Running {}").replace("{}", &format!("{name} · {arg}")),
+        _ if !name.trim().is_empty() => crate::tr("Running {}").replace("{}", name.trim()),
+        _ => crate::tr("Running tools").into(),
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct TurnToolEntry {
+    pub(super) name: String,
+    pub(super) preview: String,
+    pub(super) done: bool,
+    pub(super) has_error: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(super) struct TurnActivityDetails {
+    pub(super) tools: Vec<TurnToolEntry>,
+    pub(super) reasoning_tail: Option<String>,
+}
+
+impl TurnActivityDetails {
+    pub(super) fn has_details(&self) -> bool {
+        !self.tools.is_empty() || self.reasoning_tail.is_some()
+    }
+}
+
+pub(super) fn collect_turn_activity_details(
+    items: &[Item],
+    streaming_reasoning: &str,
+) -> TurnActivityDetails {
+    let start = items
+        .iter()
+        .rposition(|item| matches!(item, Item::User(_)))
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let mut tools = Vec::new();
+    for item in &items[start..] {
+        if let Item::Tool {
+            name,
+            input,
+            done,
+            error,
+            ..
+        } = item
+        {
+            if name == PROCESS_GROUP_TOOL {
+                continue;
+            }
+            let preview = tool_arg_preview(input);
+            tools.push(TurnToolEntry {
+                name: name.clone(),
+                preview,
+                done: *done,
+                has_error: error.is_some(),
+            });
+        }
+    }
+    // Keep the most recent 12 tools so the drawer stays snappy and focused.
+    if tools.len() > 12 {
+        let drop_count = tools.len() - 12;
+        tools.drain(0..drop_count);
+    }
+    let reasoning_tail = {
+        let trimmed = streaming_reasoning.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            let lines: Vec<&str> = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            let tail = if lines.len() > 3 {
+                lines[lines.len() - 3..].join(" ")
+            } else {
+                lines.join(" ")
+            };
+            Some(truncate_single_line(&tail, 180))
+        }
+    };
+    TurnActivityDetails {
+        tools,
+        reasoning_tail,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -342,7 +549,7 @@ mod tests {
             });
             vcx.run_until_parked();
             assert!(
-                vcx.debug_bounds("transcript-activity").is_some(),
+                vcx.debug_bounds("unified-activity-bar").is_some(),
                 "{event:?}"
             );
             assert!(
@@ -364,7 +571,7 @@ mod tests {
             );
         });
         vcx.run_until_parked();
-        assert!(vcx.debug_bounds("transcript-activity").is_none());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_none());
     }
 
     #[gpui::test]
@@ -421,5 +628,26 @@ mod tests {
                 assert!(!panel.activity_active());
             });
         }
+    }
+
+    #[test]
+    fn format_elapsed_compact_handles_seconds_and_minutes() {
+        assert_eq!(format_elapsed_compact(std::time::Duration::ZERO), "0s");
+        assert_eq!(format_elapsed_compact(std::time::Duration::from_secs(7)), "7s");
+        assert_eq!(format_elapsed_compact(std::time::Duration::from_secs(59)), "59s");
+        assert_eq!(format_elapsed_compact(std::time::Duration::from_secs(60)), "1m 00s");
+        assert_eq!(format_elapsed_compact(std::time::Duration::from_secs(125)), "2m 05s");
+        assert_eq!(format_elapsed_compact(std::time::Duration::from_secs(3605)), "1h 00m");
+    }
+
+    #[test]
+    fn is_ask_user_tool_name_matches_expected_variants() {
+        assert!(is_ask_user_tool_name("ask_user"));
+        assert!(is_ask_user_tool_name("mcp__oiio-ask__ask_user"));
+        assert!(is_ask_user_tool_name("oiio-ask:ask_user"));
+        assert!(is_ask_user_tool_name("ASK_USER"));
+        assert!(!is_ask_user_tool_name("bash"));
+        assert!(!is_ask_user_tool_name("read_file"));
+        assert!(!is_ask_user_tool_name("ask_question"));
     }
 }

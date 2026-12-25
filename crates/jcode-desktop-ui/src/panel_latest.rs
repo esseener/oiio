@@ -107,7 +107,8 @@ mod tests {
         });
         vcx.run_until_parked();
         assert!(vcx.debug_bounds("jump-to-latest").is_some());
-        assert!(vcx.debug_bounds("latest-activity").is_some());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_some());
+        assert!(vcx.debug_bounds("latest-activity").is_none());
         vcx.simulate_window_resize(handle, gpui::size(px(600.), px(1600.)));
         vcx.run_until_parked();
         assert!(
@@ -121,7 +122,8 @@ mod tests {
             vcx.debug_bounds("jump-to-latest").is_some(),
             "resizing to clip the end shows Latest again"
         );
-        assert!(vcx.debug_bounds("latest-activity").is_some());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_some());
+        assert!(vcx.debug_bounds("latest-activity").is_none());
     }
 
     #[gpui::test]
@@ -170,7 +172,7 @@ mod tests {
             });
             vcx.run_until_parked();
             let activity = vcx
-                .debug_bounds("latest-activity")
+                .debug_bounds("unified-activity-bar")
                 .expect("pinned activity paints");
             let chip = vcx.debug_bounds("jump-to-latest").unwrap();
             let transcript = vcx.debug_bounds("transcript").unwrap();
@@ -188,11 +190,10 @@ mod tests {
                 (f32::from(chip.center().x - transcript.center().x)).abs() <= 1.0,
                 "status pill is centered in the conversation"
             );
-            assert!(activity.left() >= chip.left() && activity.right() <= chip.right());
-            assert!(activity.top() >= transcript.top() && activity.bottom() <= transcript.bottom());
+            assert!(activity.bottom() <= meta.top());
             assert!(
-                vcx.debug_bounds("transcript-activity").is_none(),
-                "tail is offscreen"
+                vcx.debug_bounds("latest-activity").is_none(),
+                "unified bar replaces the pinned latest spinner"
             );
             assert!(!panel.read_with(vcx, |panel, _| panel.stick_to_bottom));
         }
@@ -202,7 +203,7 @@ mod tests {
         vcx.run_until_parked();
         assert!(panel.read_with(vcx, |panel, _| panel.stick_to_bottom));
         assert!(vcx.debug_bounds("latest-activity").is_none());
-        assert!(vcx.debug_bounds("transcript-activity").is_some());
+        assert!(vcx.debug_bounds("unified-activity-bar").is_some());
 
         for terminal in ["done", "idle", "cancelled", "error"] {
             panel.update(vcx, |panel, cx| {
@@ -218,7 +219,8 @@ mod tests {
                 );
             });
             vcx.run_until_parked();
-            assert!(vcx.debug_bounds("latest-activity").is_some());
+            assert!(vcx.debug_bounds("unified-activity-bar").is_some());
+            assert!(vcx.debug_bounds("latest-activity").is_none());
             panel.update(vcx, |panel, cx| {
                 let event = match terminal {
                     "done" => jcode_desktop_harness::synthetic_turn_done("latest-activity"),
@@ -235,6 +237,7 @@ mod tests {
                 panel.apply(&event, cx);
             });
             vcx.run_until_parked();
+            assert!(vcx.debug_bounds("unified-activity-bar").is_none(), "{terminal}");
             assert!(vcx.debug_bounds("latest-activity").is_none(), "{terminal}");
             assert!(
                 vcx.debug_bounds("jump-to-latest").is_some(),

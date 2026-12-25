@@ -1027,6 +1027,8 @@ impl Panel {
                             .children(self.render_prompt_queue(cx))
                             .children(self.render_jarvis_pill(cx))
                             .children(self.render_voice_pending())
+                            .children(self.render_unified_activity_bar(cx))
+                            .children(self.render_ask_card(window, cx))
                             .child(self.render_composer(window, cx))
                             .child(startup::input_marker(input_bounds)),
                     ),

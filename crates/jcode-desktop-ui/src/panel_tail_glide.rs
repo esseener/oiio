@@ -619,7 +619,7 @@ mod pinned_header_tests {
         let tops = |vcx: &mut gpui::VisualTestContext| {
             (
                 f32::from(vcx.debug_bounds("transcript-row-59").unwrap().top()),
-                vcx.debug_bounds("transcript-activity")
+                vcx.debug_bounds("unified-activity-bar")
                     .map(|bounds| f32::from(bounds.top())),
             )
         };

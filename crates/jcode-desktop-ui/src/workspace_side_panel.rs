@@ -299,6 +299,7 @@ impl Workspace {
                 documents.insert(id, (handle, panel));
             } else {
                 let _ = handle.update(cx, |root, window, _| root.remove_document(window));
+                self.notify_ask_host_panel_closed(&panel, cx);
             }
         }
         let mut seen = HashSet::new();
