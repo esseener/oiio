@@ -47,6 +47,7 @@ pub(crate) struct InlineImage {
     metadata: Option<SharedString>,
     fit_scroll: Option<FitScroll>,
     on_gesture: Option<GestureHandler>,
+    pub(crate) on_open_preview: Option<GestureHandler>,
 }
 
 impl InlineImage {
@@ -58,6 +59,7 @@ impl InlineImage {
             metadata: None,
             fit_scroll: None,
             on_gesture: None,
+            on_open_preview: None,
         }
     }
 }
@@ -76,6 +78,7 @@ impl InlineImage {
             metadata: Some("Mermaid diagram".into()),
             fit_scroll: None,
             on_gesture: None,
+            on_open_preview: None,
         }
     }
 
@@ -108,6 +111,14 @@ impl InlineImage {
         self.on_gesture = Some(Rc::new(callback));
         self
     }
+
+    pub(crate) fn on_open_preview(
+        mut self,
+        callback: impl Fn(&mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_open_preview = Some(Rc::new(callback));
+        self
+    }
 }
 
 impl RenderOnce for InlineImage {
@@ -123,6 +134,7 @@ impl RenderOnce for InlineImage {
             metadata: self.metadata.clone(),
             fit_scroll: self.fit_scroll.clone(),
             on_gesture: self.on_gesture.clone(),
+            on_open_preview: self.on_open_preview.clone(),
             expanded: false,
             zoom: 1.0,
             pinch_active: false,
@@ -138,6 +150,7 @@ impl RenderOnce for InlineImage {
             state.metadata = self.metadata;
             state.fit_scroll = self.fit_scroll;
             state.on_gesture = self.on_gesture;
+            state.on_open_preview = self.on_open_preview;
         });
         state
     }
@@ -173,6 +186,7 @@ struct ImageView {
     metadata: Option<SharedString>,
     fit_scroll: Option<FitScroll>,
     on_gesture: Option<GestureHandler>,
+    on_open_preview: Option<GestureHandler>,
     expanded: bool,
     zoom: f32,
     pinch_active: bool,
@@ -322,8 +336,12 @@ impl Render for ImageView {
                                 begin(window, cx);
                             }
                             if !this.select_at(event.position()) {
-                                this.expanded = !this.expanded;
-                                this.reset_view();
+                                if let Some(open) = this.on_open_preview.clone() {
+                                    open(window, cx);
+                                } else {
+                                    this.expanded = !this.expanded;
+                                    this.reset_view();
+                                }
                             }
                         }
                         this.drag = None;
@@ -401,7 +419,11 @@ impl Render for ImageView {
                 view.child(toolbar)
             })
             .when(
-                !flow && (self.metadata.is_some() || self.expanded || self.zoom > 1.0),
+                !flow
+                    && (self.metadata.is_some()
+                        || self.expanded
+                        || self.zoom > 1.0
+                        || self.on_open_preview.is_some()),
                 |view| {
                     view.child(
                         div()
@@ -425,6 +447,9 @@ impl Render for ImageView {
                                         .child(metadata),
                                 )
                             })
+                            .when(self.metadata.is_none(), |row| {
+                                row.child(div().flex_1())
+                            })
                             .when(self.expanded || self.zoom > 1.0, |row| {
                                 row.child(
                                     div()
@@ -436,7 +461,11 @@ impl Render for ImageView {
                                         .rounded_full()
                                         .cursor_pointer()
                                         .hover(|s| s.bg(Theme::global().QUOTE_BG))
-                                        .child("Fit")
+                                        .child(if jcode_desktop_i18n::is_zh() {
+                                            "适应"
+                                        } else {
+                                            "Fit"
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.expanded = false;
                                             this.drag = None;
@@ -450,6 +479,34 @@ impl Render for ImageView {
                                         .debug_selector(|| "inline-image-zoom".into())
                                         .flex_none()
                                         .child(format!("{:.0}%", self.zoom * 100.0)),
+                                )
+                            })
+                            .when(self.on_open_preview.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .id("inline-image-open")
+                                        .debug_selector(|| "inline-image-open".into())
+                                        .flex_none()
+                                        .px_2()
+                                        .py_1()
+                                        .rounded_full()
+                                        .bg(Theme::global().QUOTE_BG)
+                                        .border_1()
+                                        .border_color(Theme::global().PANEL_BORDER)
+                                        .text_color(Theme::global().TEXT)
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(Theme::global().PANEL_BORDER_FOCUS))
+                                        .child(if jcode_desktop_i18n::is_zh() {
+                                            "全屏放大"
+                                        } else {
+                                            "Expand"
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(open) = this.on_open_preview.clone() {
+                                                open(window, cx);
+                                            }
+                                            cx.stop_propagation();
+                                        })),
                                 )
                             }),
                     )
@@ -960,5 +1017,51 @@ mod zoom_guard_tests {
             (global_after_outside - 1.1).abs() < 1e-4,
             "ctrl+wheel away from the image must zoom globally, got {global_after_outside}"
         );
+    }
+
+    #[gpui::test]
+    fn on_open_preview_handles_image_and_expand_button_clicks(cx: &mut TestAppContext) {
+        let opened = Rc::new(std::cell::Cell::new(0usize));
+        struct PreviewProbe {
+            image: Arc<Image>,
+            opened: Rc<std::cell::Cell<usize>>,
+        }
+        impl Render for PreviewProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let opened = self.opened.clone();
+                div().size_full().child(
+                    InlineImage::new(0, self.image.clone())
+                        .metadata("chart.png")
+                        .on_open_preview(move |_, _| {
+                            opened.set(opened.get() + 1);
+                        }),
+                )
+            }
+        }
+        let (_, vcx) = cx.add_window_view(|_, _| PreviewProbe {
+            image: crate::image_cache::encoded(
+                ImageFormat::Png,
+                include_bytes!("../../../assets/previews/image-preview.png").to_vec(),
+            ),
+            opened: opened.clone(),
+        });
+        vcx.run_until_parked();
+        let viewport = vcx
+            .debug_bounds("inline-image-viewport")
+            .expect("image viewport paints");
+        let open_btn = vcx
+            .debug_bounds("inline-image-open")
+            .expect("expand button paints when on_open_preview is set");
+        vcx.simulate_click(viewport.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(opened.get(), 1, "clicking image must open preview");
+        assert_eq!(
+            vcx.debug_bounds("inline-image-viewport").unwrap().size,
+            viewport.size,
+            "preview callback must not toggle inline expansion"
+        );
+        vcx.simulate_click(open_btn.center(), Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(opened.get(), 2, "clicking expand button must open preview");
     }
 }

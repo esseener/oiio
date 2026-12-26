@@ -25,5 +25,8 @@ tempfile = "3"
 # PDF tests decode the rendered PNG. Same features as jcode-desktop-ui.
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif"] }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage_Streams", "Graphics_Imaging"] }
+
 [lints]
 workspace = true

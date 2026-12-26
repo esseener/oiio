@@ -19,6 +19,13 @@ static CLIENT_VERSION: OnceLock<&'static str> = OnceLock::new();
 
 /// Probe once on a connection worker, not on the GPUI thread. Rendering is
 /// local even when the agent runs on an SSH or managed-cloud machine.
+#[cfg(target_os = "windows")]
+fn supports_inline_html() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(jcode_desktop_sys::has_webview2_runtime)
+}
+
+#[cfg(not(target_os = "windows"))]
 fn supports_inline_html() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {

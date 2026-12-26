@@ -100,7 +100,11 @@ impl PdfViewer {
         let payload = self.payload.clone();
         let work = cx.background_executor().spawn(async move {
             let payload = payload.ok_or_else(|| {
-                anyhow::anyhow!("PDF data is unavailable. Ask the agent to reload this panel.")
+                anyhow::anyhow!(if jcode_desktop_i18n::is_zh() {
+                    "PDF 数据不可用，请让助手重新加载此面板。"
+                } else {
+                    "PDF data is unavailable. Ask the agent to reload this panel."
+                })
             })?;
             PdfDocument::from_base64(&payload).map(Arc::new)
         });
@@ -199,6 +203,7 @@ impl PdfViewer {
 impl Render for PdfViewer {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _render_scope = crate::render_stats::scope("PdfViewer");
+        let zh = jcode_desktop_i18n::is_zh();
         let count = self.document.as_ref().map(|document| document.page_count());
         let toolbar = div()
             .flex_none()
@@ -212,8 +217,12 @@ impl Render for PdfViewer {
             .text_color(Theme::global().TEXT)
             .children(
                 [
-                    ("pdf-previous", "Previous", -1isize),
-                    ("pdf-next", "Next", 1),
+                    (
+                        "pdf-previous",
+                        if zh { "上一页" } else { "Previous" },
+                        -1isize,
+                    ),
+                    ("pdf-next", if zh { "下一页" } else { "Next" }, 1),
                 ]
                 .into_iter()
                 .map(|(id, label, delta)| {
@@ -251,14 +260,24 @@ impl Render for PdfViewer {
             .child(
                 div().id("pdf-page-number").px_2().child(
                     count
-                        .map(|count| format!("Page {} of {count}", self.state.page))
+                        .map(|count| {
+                            if zh {
+                                format!("第 {} / {count} 页", self.state.page)
+                            } else {
+                                format!("Page {} of {count}", self.state.page)
+                            }
+                        })
                         .unwrap_or_else(|| "PDF".into()),
                 ),
             )
             .children(
                 [
                     ("pdf-zoom-out", "−", -0.25f32),
-                    ("pdf-fit-width", "Fit width", 0.),
+                    (
+                        "pdf-fit-width",
+                        if zh { "适应宽度" } else { "Fit width" },
+                        0.,
+                    ),
                     ("pdf-zoom-in", "+", 0.25),
                 ]
                 .into_iter()
@@ -328,14 +347,18 @@ impl Render for PdfViewer {
                     .flex_col()
                     .gap_3()
                     .text_color(Theme::global().TEXT)
-                    .child("Cannot display this PDF")
+                    .child(if zh {
+                        "无法显示此 PDF"
+                    } else {
+                        "Cannot display this PDF"
+                    })
                     .child(error.clone())
                     .child(
                         div()
                             .id("pdf-retry")
                             .debug_selector(|| "pdf-retry".into())
                             .cursor_pointer()
-                            .child("Retry")
+                            .child(if zh { "重试" } else { "Retry" })
                             .on_click(cx.listener(|viewer, _, _, cx| {
                                 if viewer.document.is_some() {
                                     viewer.render_page(cx)
@@ -349,7 +372,11 @@ impl Render for PdfViewer {
             contents = contents.child(
                 div()
                     .text_color(Theme::global().TEXT_DIM)
-                    .child("Rendering PDF page…"),
+                    .child(if zh {
+                        "正在渲染 PDF 页面…"
+                    } else {
+                        "Rendering PDF page…"
+                    }),
             );
         }
         div()
@@ -367,8 +394,8 @@ impl Render for PdfViewer {
             )
             .on_key_down(cx.listener(|viewer, event: &gpui::KeyDownEvent, _, cx| {
                 match event.keystroke.key.as_str() {
-                    "pagedown" => viewer.navigate(1, cx),
-                    "pageup" => viewer.navigate(-1, cx),
+                    "pagedown" | "right" => viewer.navigate(1, cx),
+                    "pageup" | "left" => viewer.navigate(-1, cx),
                     _ => return,
                 }
                 cx.stop_propagation();

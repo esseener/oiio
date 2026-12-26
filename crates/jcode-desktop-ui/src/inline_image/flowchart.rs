@@ -30,6 +30,7 @@ impl InlineImage {
             metadata: None,
             fit_scroll: None,
             on_gesture: None,
+            on_open_preview: None,
         }
     }
 }

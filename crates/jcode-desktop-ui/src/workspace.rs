@@ -9970,6 +9970,7 @@ impl Workspace {
                 )
             });
         let collapse_process = crate::config::display().collapse_process;
+        let show_response_stats = crate::config::display().show_response_stats;
         settings = settings.child(self.settings_group_section(
             cx,
             "appearance",
@@ -10170,6 +10171,72 @@ impl Workspace {
                                     Theme::global().TEXT_DIM
                                 })
                                 .child(if collapse_process {
+                                    if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
+                                } else if jcode_desktop_i18n::is_zh() {
+                                    "关"
+                                } else {
+                                    "Off"
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("settings-show-response-stats")
+                        .debug_selector(|| "settings-show-response-stats".into())
+                        .flex_none()
+                        .px_2()
+                        .py_2()
+                        .rounded_sm()
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .bg(Theme::global().PANEL_BG)
+                        .hover(|el| el.bg(Theme::global().TOOL_BG))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|_, _, _, cx| {
+                                let value = if crate::config::display().show_response_stats {
+                                    "off"
+                                } else {
+                                    "on"
+                                };
+                                if let Err(error) =
+                                    crate::config::set_display("show_response_stats", value)
+                                {
+                                    eprintln!(
+                                        "failed to persist show_response_stats setting: {error}"
+                                    );
+                                }
+                                cx.refresh_windows();
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .child(crate::tr("Show response stats (duration & tokens)"))
+                                .child(
+                                    div()
+                                        .text_size(crate::ui_scale::px(10.0))
+                                        .text_color(Theme::global().TEXT_DIM)
+                                        .child(crate::tr(
+                                            "Show duration, token counts, cache hit rate, and tool count below replies",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_color(if show_response_stats {
+                                    Theme::global().ACCENT
+                                } else {
+                                    Theme::global().TEXT_DIM
+                                })
+                                .child(if show_response_stats {
                                     if jcode_desktop_i18n::is_zh() { "开" } else { "On" }
                                 } else if jcode_desktop_i18n::is_zh() {
                                     "关"

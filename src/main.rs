@@ -766,6 +766,9 @@ fn main() {
     if env::args_os().nth(1).is_some_and(|arg| arg == "--ask-mcp") {
         std::process::exit(jcode_desktop_model::ask_bridge::run_stdio_mcp_server());
     }
+    if let Some(code) = jcode_desktop_sys::run_html_worker_if_requested() {
+        std::process::exit(code);
+    }
     host::startup_policy::configure();
     attach_parent_console();
     if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--form-mermaid-license")) {

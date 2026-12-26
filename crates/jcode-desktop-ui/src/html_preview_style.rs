@@ -54,6 +54,23 @@ pub(super) fn pill(id: &'static str, label: &'static str, active: bool) -> State
         .child(label)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn pill_accent(id: &'static str, label: &'static str) -> Stateful<Div> {
+    let theme = Theme::global();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded_full()
+        .px_2p5()
+        .py(px(3.))
+        .text_size(crate::ui_scale::px(11.))
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(theme.PANEL_BG)
+        .bg(theme.ACCENT)
+        .hover(|el| el.bg(theme.ACCENT.opacity(0.85)))
+        .child(label)
+}
+
 pub(super) struct Styles {
     pub open: bool,
     pub themed: bool,

@@ -32,3 +32,26 @@ pub fn set_taskbar_progress(_hwnd: isize, _progress: TaskbarProgress) {}
 mod unix;
 #[cfg(unix)]
 pub use unix::*;
+
+#[cfg(windows)]
+mod webview2;
+
+/// Whether the Microsoft Edge WebView2 runtime is available on this system.
+#[cfg(windows)]
+pub use webview2::has_webview2_runtime;
+
+/// Whether the Microsoft Edge WebView2 runtime is available on this system.
+#[cfg(not(windows))]
+pub fn has_webview2_runtime() -> bool {
+    false
+}
+
+/// Run the detached HTML preview/capture worker if invoked with its CLI flags.
+#[cfg(windows)]
+pub use webview2::run_html_worker_if_requested;
+
+/// Run the detached HTML preview/capture worker if invoked with its CLI flags.
+#[cfg(not(windows))]
+pub fn run_html_worker_if_requested() -> Option<i32> {
+    None
+}

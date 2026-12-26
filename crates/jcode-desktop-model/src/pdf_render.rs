@@ -1,4 +1,8 @@
-//! Payload-only PDF previews. Poppler never receives a caller-supplied path.
+//! Payload-only PDF previews. External renderers never receive a caller-supplied path.
+#[cfg(windows)]
+#[path = "pdf_render_win.rs"]
+mod win;
+
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use std::{
@@ -63,11 +67,21 @@ impl Drop for CommandPermit<'_> {
 }
 
 /// An immutable document whose private payload survives until the last Arc drops.
-/// Rendering is concurrency-safe: every call owns a separate output directory.
+/// Rendering is concurrency-safe: Windows renders in memory per call, and Poppler
+/// uses a separate output directory for every call.
+#[derive(Debug)]
+enum PdfBackend {
+    #[cfg(windows)]
+    Windows(win::WinPdfDocument),
+    Poppler {
+        directory: TempDir,
+        pages: usize,
+    },
+}
+
 #[derive(Debug)]
 pub struct PdfDocument {
-    directory: TempDir,
-    pages: usize,
+    backend: PdfBackend,
 }
 
 impl PdfDocument {
@@ -86,6 +100,22 @@ impl PdfDocument {
             bytes.starts_with(b"%PDF-"),
             "PDF payload has no %PDF signature"
         );
+        #[cfg(windows)]
+        {
+            match win::WinPdfDocument::from_bytes(bytes.clone()) {
+                Ok(document) => {
+                    return Ok(Self {
+                        backend: PdfBackend::Windows(document),
+                    });
+                }
+                Err(win::LoadError::Rejected(error)) => return Err(error),
+                Err(win::LoadError::Unavailable(_)) => {}
+            }
+        }
+        Self::from_bytes_poppler(&bytes)
+    }
+
+    fn from_bytes_poppler(bytes: &[u8]) -> Result<Self> {
         let mut builder = tempfile::Builder::new();
         builder.prefix("jcode-pdf-");
         #[cfg(unix)]
@@ -98,7 +128,7 @@ impl PdfDocument {
             .context("Could not create private PDF storage")?;
         // NamedTempFile is mode 0600 on Unix, inside a mode 0700 directory.
         let mut file = tempfile::NamedTempFile::new_in(directory.path())?;
-        file.write_all(&bytes)?;
+        file.write_all(bytes)?;
         file.persist(directory.path().join("document.pdf"))
             .context("Could not store private PDF payload")?;
         let mut command = poppler_command("pdfinfo");
@@ -120,51 +150,65 @@ impl PdfDocument {
             .parse()
             .context("Invalid PDF page count")?;
         ensure!(pages > 0, "PDF contains no pages");
-        Ok(Self { directory, pages })
+        Ok(Self {
+            backend: PdfBackend::Poppler { directory, pages },
+        })
     }
 
     pub fn page_count(&self) -> usize {
-        self.pages
+        match &self.backend {
+            #[cfg(windows)]
+            PdfBackend::Windows(document) => document.page_count(),
+            PdfBackend::Poppler { pages, .. } => *pages,
+        }
     }
 
     /// Render exactly one 1-indexed page. `longest_edge` must be in 1..=4096.
     pub fn render_page(&self, page: usize, longest_edge: u32) -> Result<Vec<u8>> {
+        let pages = self.page_count();
         ensure!(
-            (1..=self.pages).contains(&page),
-            "PDF page is outside 1..={}",
-            self.pages
+            (1..=pages).contains(&page),
+            "PDF page is outside 1..={pages}"
         );
         ensure!(
             (1..=MAX_EDGE).contains(&longest_edge),
             "PDF raster edge must be in 1..=4096"
         );
-        let output = tempfile::Builder::new()
-            .prefix("render-")
-            .tempdir_in(self.directory.path())?;
-        let prefix = output.path().join("page");
-        let png = prefix.with_extension("png");
-        let mut command = poppler_command("pdftoppm");
-        command
-            .args([
-                "-f",
-                &page.to_string(),
-                "-l",
-                &page.to_string(),
-                "-singlefile",
-                "-scale-to",
-                &longest_edge.to_string(),
-                "-png",
-            ])
-            .arg(self.directory.path().join("document.pdf"))
-            .arg(prefix);
-        run_poppler(&mut command, output.path(), Some(&png), COMMAND_TIMEOUT)?;
-        let bytes =
-            read_bounded(&png, MAX_PNG_BYTES).context("Could not read rendered PDF page")?;
-        ensure!(
-            bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-            "PDF renderer did not produce a PNG"
-        );
-        Ok(bytes)
+        match &self.backend {
+            #[cfg(windows)]
+            PdfBackend::Windows(document) => {
+                document.render_page(page, longest_edge, MAX_PNG_BYTES)
+            }
+            PdfBackend::Poppler { directory, .. } => {
+                let output = tempfile::Builder::new()
+                    .prefix("render-")
+                    .tempdir_in(directory.path())?;
+                let prefix = output.path().join("page");
+                let png = prefix.with_extension("png");
+                let mut command = poppler_command("pdftoppm");
+                command
+                    .args([
+                        "-f",
+                        &page.to_string(),
+                        "-l",
+                        &page.to_string(),
+                        "-singlefile",
+                        "-scale-to",
+                        &longest_edge.to_string(),
+                        "-png",
+                    ])
+                    .arg(directory.path().join("document.pdf"))
+                    .arg(prefix);
+                run_poppler(&mut command, output.path(), Some(&png), COMMAND_TIMEOUT)?;
+                let bytes = read_bounded(&png, MAX_PNG_BYTES)
+                    .context("Could not read rendered PDF page")?;
+                ensure!(
+                    bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                    "PDF renderer did not produce a PNG"
+                );
+                Ok(bytes)
+            }
+        }
     }
 }
 
@@ -421,7 +465,11 @@ mod tests {
     #[test]
     fn private_payload_lives_until_last_owner_drops() {
         let document = Arc::new(document());
-        let path = document.directory.path().to_owned();
+        let PdfBackend::Poppler { directory, .. } = &document.backend else {
+            // Native Windows backend keeps validated bytes in memory only.
+            return;
+        };
+        let path = directory.path().to_owned();
         let other = document.clone();
         drop(document);
         assert!(path.join("document.pdf").exists());
@@ -472,5 +520,43 @@ mod tests {
         .unwrap_err();
         assert!(error.to_string().contains("poppler-utils"));
         assert!(error.to_string().contains("brew install poppler"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_native_renders_minimal_one_page_pdf_to_png() {
+        let mut pdf = String::from("%PDF-1.4\n");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Resources << >> >>",
+        ];
+        let mut offsets = vec![0];
+        for (index, object) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", index + 1));
+        }
+        let xref = pdf.len();
+        pdf.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len()));
+        for offset in &offsets[1..] {
+            pdf.push_str(&format!("{offset:010} 00000 n \n"));
+        }
+        pdf.push_str(&format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            offsets.len()
+        ));
+        let document = PdfDocument::from_base64(&STANDARD.encode(pdf)).unwrap();
+        assert!(matches!(document.backend, PdfBackend::Windows(_)));
+        assert_eq!(document.page_count(), 1);
+        let png = document.render_page(1, 400).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let image = image::load_from_memory(&png).unwrap();
+        assert_eq!((image.width(), image.height()), (300, 400));
+        println!(
+            "windows_native_pdf_png bytes={} width={} height={}",
+            png.len(),
+            image.width(),
+            image.height()
+        );
     }
 }

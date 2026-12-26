@@ -92,11 +92,40 @@ error card with source/copy still available. No sandbox-disabling fallback exist
 
 ## Runtime
 
-Currently Linux-only. Arch packages: `python-gobject`, `xorg-server-xvfb`, and
-either `webkitgtk-6.0` with `libxtst` or `webkit2gtk-4.1` with `python-cairo`.
-The runtime is embedded in the UI library,
-so installation does not require finding a source checkout. macOS/Windows need
-an equivalent isolated backend before interactive rendering is enabled there.
+### Linux
+
+Arch packages: `python-gobject`, `xorg-server-xvfb`, and either `webkitgtk-6.0`
+with `libxtst` or `webkit2gtk-4.1` with `python-cairo`. The runtime is embedded
+in the UI library, so installation does not require finding a source checkout.
+
+### Windows (Microsoft Edge WebView2)
+
+Windows uses the system Microsoft Edge WebView2 Runtime through isolated
+worker invocations of `jcode-desktop.exe`:
+
+- `--html-capture`: offscreen PerMonitorV2 WebView2 snapshot exported as PNG
+  to populate the inline chat preview card (up to 3 concurrent captures, 12s
+  watchdog timeout, `CREATE_NO_WINDOW`).
+- `--html-popup`: independent, centered, resizable native Win32 window with
+  DWM immersive dark/light title bar and full interactive WebView2 rendering
+  (up to 4 active popup windows). Supports `--auto-close-ms <ms>` for automated
+  smoke testing.
+
+Both modes create an ephemeral `oiio-wv2-*` `userDataFolder` cleaned up on exit
+and enforce a double-layer sandbox: strict outer CSP, `<iframe sandbox="allow-scripts" srcdoc="...">`,
+disabled DevTools/HostObjects/context menu/error pages, blocked navigation and
+new windows, denied permissions, and a whitelisted `WebMessageReceived` bridge
+(`ready`, `copy` <= 64 KiB, `open_url` limited to `http://`/`https://` <= 2048
+bytes with no control characters).
+
+Users can toggle automatic popup on newly completed `inline_html` tool calls
+directly from the card header (**Auto-popup / 自动弹出**, persisted via
+`auto_popup_html` in workspace config). History replay, hot-reload recovery, and
+screenshot mode never auto-popup.
+
+
+
+
 
 ## Verification
 

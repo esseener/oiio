@@ -321,6 +321,18 @@ mod tests {
     fn response_stats_appear_only_after_completion_and_paint_below_answer(
         cx: &mut gpui::TestAppContext,
     ) {
+        struct RestoreShowStats(bool);
+        impl Drop for RestoreShowStats {
+            fn drop(&mut self) {
+                let _ = crate::config::set_display(
+                    "show_response_stats",
+                    if self.0 { "on" } else { "off" },
+                );
+            }
+        }
+        let _restore = RestoreShowStats(crate::config::display().show_response_stats);
+        let _ = crate::config::set_display("show_response_stats", "on");
+
         let (workspace, vcx) = cx.add_window_view(|_, cx| {
             let mut workspace =
                 crate::workspace::Workspace::for_test(crate::learning::Coach::new(), cx);
@@ -392,6 +404,45 @@ mod tests {
             footer.top() >= answer.bottom(),
             "footer must follow the response"
         );
+    }
+
+    #[gpui::test]
+    fn response_stats_hidden_by_default_and_shown_when_enabled(cx: &mut gpui::TestAppContext) {
+        let (workspace, vcx) = cx.add_window_view(|_, cx| {
+            let mut workspace =
+                crate::workspace::Workspace::for_test(crate::learning::Coach::new(), cx);
+            workspace.push_test_panel("stats-default", cx);
+            workspace
+        });
+        let panel = workspace.read_with(vcx, |w, _| w.test_panel(0).unwrap());
+        panel.update(vcx, |panel, _| {
+            panel.items.clear();
+            panel.items.push(Item::Assistant("Completed answer.".into()));
+            panel.items.push(Item::ResponseStats(fixture()));
+
+            let is_response_stats = |row: &TranscriptRenderRow| match &row.source {
+                TranscriptRowSource::Settled(index) => {
+                    matches!(panel.items[*index], Item::ResponseStats(_))
+                }
+                TranscriptRowSource::Owned(item) => matches!(item.as_ref(), Item::ResponseStats(_)),
+            };
+
+            let default_display = crate::config::DisplayConfig::default();
+            assert!(!default_display.show_response_stats);
+            let default_rows = panel.transcript_render_rows_with_display(&default_display);
+            assert!(
+                default_rows.iter().all(|row| !is_response_stats(row)),
+                "default display must hide ResponseStats rows"
+            );
+
+            let mut enabled_display = default_display;
+            enabled_display.show_response_stats = true;
+            let enabled_rows = panel.transcript_render_rows_with_display(&enabled_display);
+            assert!(
+                enabled_rows.iter().any(is_response_stats),
+                "enabling show_response_stats must restore ResponseStats rows"
+            );
+        });
     }
 
     #[test]

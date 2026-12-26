@@ -571,6 +571,21 @@ impl TranscriptImage {
         transcript
     }
 
+    pub(crate) fn from_local_preview(
+        media_type: String,
+        label: Option<String>,
+        preview: Arc<gpui::Image>,
+    ) -> Self {
+        Self {
+            media_type,
+            data: String::new(),
+            label,
+            preview: Some(preview),
+            source: jcode_sdk::RenderedImageSource::UserInput,
+            anchor: None,
+        }
+    }
+
     fn model_input_caption(&self) -> Option<&'static str> {
         matches!(
             self.source,
@@ -708,6 +723,7 @@ pub struct Panel {
     image_preview_zoom: f32,
     image_preview_scroll: gpui::ScrollHandle,
     image_preview_drag: Option<gpui::Point<gpui::Pixels>>,
+    image_preview_feedback: Option<(String, bool, Instant)>,
     pub focus_handle: FocusHandle,
     transcript_list: ListState,
     transcript_row_count: usize,
@@ -1265,6 +1281,7 @@ impl Panel {
             image_preview_zoom: 1.0,
             image_preview_scroll: gpui::ScrollHandle::new(),
             image_preview_drag: None,
+            image_preview_feedback: None,
             focus_handle: cx.focus_handle(),
             transcript_list,
             transcript_row_count: 0,
@@ -3497,6 +3514,7 @@ impl Panel {
                         error: error.clone(),
                     });
                 }
+                crate::html_preview::mark_live_tool_done(call_id, name, error.is_none());
             }
             ApiEvent::BackgroundProgress {
                 task_id,
@@ -4650,6 +4668,8 @@ impl Panel {
                         && derived.key.display.screenshot_mode == key.display.screenshot_mode
                         && derived.key.display.diff_display == key.display.diff_display
                         && derived.key.display.collapse_process == key.display.collapse_process
+                        && derived.key.display.show_response_stats
+                            == key.display.show_response_stats
                         && derived.key.process_expansions == key.process_expansions
                         && derived.key.kv_cache_miss_notices == key.kv_cache_miss_notices
                 })
@@ -4747,7 +4767,9 @@ impl Panel {
             {
                 continue;
             }
-            if display.screenshot_mode && matches!(item, Item::ResponseStats(_)) {
+            if (display.screenshot_mode || !display.show_response_stats)
+                && matches!(item, Item::ResponseStats(_))
+            {
                 continue;
             }
             if matches!(item, Item::CacheMiss(_))
@@ -5098,6 +5120,8 @@ impl Panel {
                     .when_some(image.preview.clone(), |el, preview| {
                         let scroll_panel = panel.clone();
                         let gesture_panel = panel.clone();
+                        let open_panel = panel.clone();
+                        let preview_image = image.clone();
                         el.child(
                             crate::inline_image::InlineImage::new(index, preview)
                                 .metadata(label.clone())
@@ -5125,6 +5149,11 @@ impl Panel {
                                 .on_gesture(move |_, cx| {
                                     let _ = gesture_panel.update(cx, |panel, _| {
                                         panel.cancel_transcript_momentum();
+                                    });
+                                })
+                                .on_open_preview(move |window, cx| {
+                                    let _ = open_panel.update(cx, |panel, cx| {
+                                        panel.open_image_preview(preview_image.clone(), window, cx);
                                     });
                                 }),
                         )

@@ -40,6 +40,11 @@ enum Block {
         body: String,
     },
     HtmlPreview(String),
+    Image {
+        alt: String,
+        target: String,
+        title: Option<String>,
+    },
     Table {
         header: Vec<String>,
         rows: Vec<Vec<String>>,
@@ -263,6 +268,9 @@ impl Block {
             Self::Code { lang, body } | Self::Mermaid { lang, body } => {
                 lang.capacity() + body.capacity()
             }
+            Self::Image { alt, target, title } => {
+                alt.capacity() + target.capacity() + title.as_ref().map_or(0, String::capacity)
+            }
             Self::Table { header, rows } => {
                 strings_bytes(header)
                     + rows.capacity() * std::mem::size_of::<Vec<String>>()
@@ -481,6 +489,11 @@ fn parse_with_line_breaks(source: &str, preserve_line_breaks: bool) -> Vec<Block
                 lines.next();
             }
             blocks.push(Block::Quote(quoted));
+        } else if let Some((alt, target, title)) = parse_standalone_image(trimmed)
+            && parse_safe_local_image_path(&target).is_some()
+        {
+            flush(&mut paragraph, &mut blocks);
+            blocks.push(Block::Image { alt, target, title });
         } else if trimmed.is_empty() {
             flush(&mut paragraph, &mut blocks);
         } else {
@@ -1684,6 +1697,346 @@ fn code_block_with_selection(
 pub(crate) struct MediaPreviewHandler {
     pub(crate) fit_scroll: Option<crate::inline_image::FitScroll>,
     pub(crate) on_gesture: Option<crate::inline_image::GestureHandler>,
+    pub(crate) on_open_image: Option<
+        std::rc::Rc<dyn Fn(crate::panel::TranscriptImage, &mut gpui::Window, &mut gpui::App)>,
+    >,
+}
+
+const MAX_LOCAL_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
+const LOCAL_IMAGE_CACHE_MAX_ENTRIES: usize = 32;
+const LOCAL_IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+struct CachedLocalImage {
+    path: std::path::PathBuf,
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    media_type: &'static str,
+    image: Arc<gpui::Image>,
+}
+
+#[derive(Default)]
+struct LocalImageCache {
+    entries: VecDeque<CachedLocalImage>,
+    total_bytes: usize,
+}
+
+impl LocalImageCache {
+    fn get(
+        &mut self,
+        path: &std::path::Path,
+        size: u64,
+        modified: Option<std::time::SystemTime>,
+    ) -> Option<(&'static str, Arc<gpui::Image>)> {
+        let index = self.entries.iter().position(|entry| {
+            entry.path == path && entry.size == size && entry.modified == modified
+        })?;
+        let entry = self.entries.remove(index)?;
+        let out = (entry.media_type, Arc::clone(&entry.image));
+        self.entries.push_back(entry);
+        Some(out)
+    }
+
+    fn insert(&mut self, entry: CachedLocalImage) {
+        if let Some(index) = self.entries.iter().position(|item| item.path == entry.path) {
+            if let Some(old) = self.entries.remove(index) {
+                self.total_bytes = self.total_bytes.saturating_sub(old.size as usize);
+            }
+        }
+        let added = entry.size as usize;
+        self.total_bytes = self.total_bytes.saturating_add(added);
+        self.entries.push_back(entry);
+        while self.entries.len() > LOCAL_IMAGE_CACHE_MAX_ENTRIES
+            || self.total_bytes > LOCAL_IMAGE_CACHE_MAX_BYTES
+        {
+            if let Some(evicted) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.size as usize);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static LOCAL_IMAGE_CACHE: LazyLock<Mutex<LocalImageCache>> =
+    LazyLock::new(|| Mutex::new(LocalImageCache::default()));
+
+/// Parse a standalone Markdown image block: `![alt](target)`, `![alt](<target>)`,
+/// optionally followed by `"title"` or `'title'`.
+fn parse_standalone_image(line: &str) -> Option<(String, String, Option<String>)> {
+    let rest = line.strip_prefix("![")?;
+    let mut alt_end = None;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b']' {
+            alt_end = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let alt_end = alt_end?;
+    let alt = rest[..alt_end].to_string();
+    let after_bracket = rest.get(alt_end + 1..)?.strip_prefix('(')?;
+    let inner_end = after_bracket.rfind(')')?;
+    if !after_bracket[inner_end + 1..].trim().is_empty() {
+        return None;
+    }
+    let inner = after_bracket[..inner_end].trim();
+    if inner.is_empty() {
+        return None;
+    }
+    let (target, after_target) = if let Some(angle) = inner.strip_prefix('<') {
+        let close = angle.find('>')?;
+        (&angle[..close], angle[close + 1..].trim())
+    } else {
+        match inner.find(|c: char| c.is_whitespace()) {
+            Some(ws) => (&inner[..ws], inner[ws..].trim()),
+            None => (inner, ""),
+        }
+    };
+    if target.is_empty() {
+        return None;
+    }
+    let title = if after_target.is_empty() {
+        None
+    } else if after_target.len() >= 2
+        && ((after_target.starts_with('"') && after_target.ends_with('"'))
+            || (after_target.starts_with('\'') && after_target.ends_with('\'')))
+    {
+        Some(after_target[1..after_target.len() - 1].to_string())
+    } else {
+        return None;
+    };
+    Some((alt, target.to_string(), title))
+}
+
+fn percent_decode_utf8(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn image_format_from_extension(path: &std::path::Path) -> Option<(gpui::ImageFormat, &'static str)> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "png" => Some((gpui::ImageFormat::Png, "image/png")),
+        "jpg" | "jpeg" => Some((gpui::ImageFormat::Jpeg, "image/jpeg")),
+        "webp" => Some((gpui::ImageFormat::Webp, "image/webp")),
+        "gif" => Some((gpui::ImageFormat::Gif, "image/gif")),
+        _ => None,
+    }
+}
+
+fn has_valid_image_magic(format: gpui::ImageFormat, header: &[u8]) -> bool {
+    match format {
+        gpui::ImageFormat::Png => header.starts_with(b"\x89PNG\r\n\x1a\n"),
+        gpui::ImageFormat::Jpeg => header.len() >= 3 && header.starts_with(&[0xFF, 0xD8, 0xFF]),
+        gpui::ImageFormat::Gif => header.starts_with(b"GIF87a") || header.starts_with(b"GIF89a"),
+        gpui::ImageFormat::Webp => {
+            header.len() >= 12 && header.starts_with(b"RIFF") && &header[8..12] == b"WEBP"
+        }
+        _ => false,
+    }
+}
+
+fn starts_with_double_separator(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    matches!(
+        (chars.next(), chars.next()),
+        (Some('\\' | '/'), Some('\\' | '/'))
+    )
+}
+
+fn is_forbidden_raw_prefix(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("smb://")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("vbscript:")
+        || lower.starts_with("blob:")
+    {
+        return true;
+    }
+    // Reject UNC network paths and Windows device namespaces including mixed
+    // slash variants (`\\server\share`, `//server/share`, `\/server\share`,
+    // `/\server\share`, `\\.\...`, `/\.\...`, `\\?\...`, `/\?\...`, `\/?\...`).
+    starts_with_double_separator(raw)
+}
+
+fn has_safe_absolute_components(candidate: &std::path::Path) -> bool {
+    use std::path::Component;
+    #[cfg(windows)]
+    {
+        let mut components = candidate.components();
+        match (components.next(), components.next()) {
+            (Some(Component::Prefix(prefix)), Some(Component::RootDir)) => {
+                if !matches!(prefix.kind(), std::path::Prefix::Disk(_)) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+        // Reject parent traversal (`..`) and any other unexpected prefix/root
+        // components after the disk root.
+        components.all(|component| matches!(component, Component::Normal(_) | Component::CurDir))
+    }
+    #[cfg(not(windows))]
+    {
+        candidate.is_absolute()
+            && candidate
+                .components()
+                .all(|component| !matches!(component, Component::ParentDir))
+    }
+}
+
+/// Pure, zero-I/O syntactic and security allowlist check for a Markdown local
+/// image target. Rejects network URLs, data URIs, UNC paths, Windows device
+/// paths (including mixed slash variants), parent traversal, and non-image
+/// extensions without touching the filesystem.
+fn parse_safe_local_image_path(target: &str) -> Option<std::path::PathBuf> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() || is_forbidden_raw_prefix(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let candidate = if lower.starts_with("file:") {
+        let rest = &trimmed[5..];
+        let path_part = if let Some(after) = rest.strip_prefix("///") {
+            after
+        } else if let Some(after) = rest.strip_prefix("//") {
+            let lower_after = after.to_ascii_lowercase();
+            lower_after
+                .strip_prefix("localhost/")
+                .map(|_| &after["localhost/".len()..])?
+        } else {
+            return None;
+        };
+        let decoded = percent_decode_utf8(path_part)?;
+        if starts_with_double_separator(&decoded) {
+            return None;
+        }
+        // Normalize Windows drive URIs like `/C:/...` (or `C:/...`).
+        let normalized = if decoded.len() >= 3
+            && matches!(decoded.as_bytes()[0], b'/' | b'\\')
+            && decoded.as_bytes()[1].is_ascii_alphabetic()
+            && decoded.as_bytes()[2] == b':'
+        {
+            decoded[1..].to_string()
+        } else if decoded.len() >= 2
+            && decoded.as_bytes()[0].is_ascii_alphabetic()
+            && decoded.as_bytes()[1] == b':'
+        {
+            decoded
+        } else {
+            format!("/{decoded}")
+        };
+        std::path::PathBuf::from(normalized)
+    } else {
+        // Reject any other URI scheme like `custom://foo`.
+        if let Some(colon) = trimmed.find("://")
+            && colon > 0
+            && trimmed[..colon]
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        {
+            return None;
+        }
+        std::path::PathBuf::from(trimmed)
+    };
+
+    let candidate_str = candidate.to_string_lossy();
+    if starts_with_double_separator(&candidate_str) || !has_safe_absolute_components(&candidate) {
+        return None;
+    }
+
+    let _ = image_format_from_extension(&candidate)?;
+    Some(candidate)
+}
+
+/// Strictly validate and resolve a Markdown local image target, verifying file
+/// metadata, size limit (20 MiB), and magic bytes via a single opened handle.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn resolve_safe_local_image_path(target: &str) -> Option<std::path::PathBuf> {
+    let candidate = parse_safe_local_image_path(target)?;
+    let (format, _) = image_format_from_extension(&candidate)?;
+    use std::io::Read;
+    let mut file = std::fs::File::open(&candidate).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header).ok()?;
+    if !has_valid_image_magic(format, &header[..n]) {
+        return None;
+    }
+    Some(candidate)
+}
+
+/// Open, validate (metadata + 20 MiB limit + magic bytes), and load a local
+/// image using a single file handle, caching by path/size/mtime.
+fn load_local_image(target: &str) -> Option<(std::path::PathBuf, &'static str, Arc<gpui::Image>)> {
+    let path = parse_safe_local_image_path(target)?;
+    let (format, media_type) = image_format_from_extension(&path)?;
+    use std::io::Read;
+    let mut file = std::fs::File::open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    let size = meta.len();
+    if !meta.is_file() || size == 0 || size > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    let modified = meta.modified().ok();
+    if let Ok(mut cache) = LOCAL_IMAGE_CACHE.lock()
+        && let Some((cached_type, cached_image)) = cache.get(&path, size, modified)
+    {
+        return Some((path, cached_type, cached_image));
+    }
+    let mut header = [0u8; 16];
+    let n = file.read(&mut header).ok()?;
+    if !has_valid_image_magic(format, &header[..n]) {
+        return None;
+    }
+    let capacity = usize::try_from(size).ok()?.min(MAX_LOCAL_IMAGE_BYTES as usize);
+    let mut bytes = Vec::with_capacity(capacity);
+    bytes.extend_from_slice(&header[..n]);
+    let remaining_limit = MAX_LOCAL_IMAGE_BYTES.saturating_sub(n as u64);
+    file.take(remaining_limit + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.is_empty() || (bytes.len() as u64) > MAX_LOCAL_IMAGE_BYTES {
+        return None;
+    }
+    let image = crate::image_cache::encoded(format, bytes);
+    if let Ok(mut cache) = LOCAL_IMAGE_CACHE.lock() {
+        cache.insert(CachedLocalImage {
+            path: path.clone(),
+            size,
+            modified,
+            media_type,
+            image: Arc::clone(&image),
+        });
+    }
+    Some((path, media_type, image))
 }
 
 mod mermaid;
@@ -1766,6 +2119,10 @@ fn collect_selection_segments(
             | Block::Mermaid { body, .. }
             | Block::Math(body) => {
                 segments.push((key.into(), body.clone().into()));
+            }
+            Block::Image { alt, target, .. } => {
+                let text = if alt.is_empty() { target } else { alt };
+                segments.push((key.into(), text.clone().into()));
             }
             Block::Rule => {}
         }
@@ -2173,6 +2530,44 @@ fn render_document_with_prompt_background(
                 navigation: on_preview.clone().unwrap_or_default(),
             }
             .into_any_element(),
+            Block::Image { alt, target, title } => {
+                if let Some((path, media_type, image)) = load_local_image(target) {
+                    let display_label = if !alt.is_empty() {
+                        alt.clone()
+                    } else if let Some(title) = title.as_deref().filter(|t| !t.is_empty()) {
+                        title.to_string()
+                    } else {
+                        path.file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("image")
+                            .to_string()
+                    };
+                    let handler = on_preview.clone().unwrap_or_default();
+                    let preview_image = crate::panel::TranscriptImage::from_local_preview(
+                        media_type.to_string(),
+                        Some(display_label.clone()),
+                        Arc::clone(&image),
+                    );
+                    let mut inline = crate::inline_image::InlineImage::new(
+                        row.wrapping_mul(1000).wrapping_add(block_index),
+                        image,
+                    )
+                    .metadata(display_label)
+                    .navigation(handler.fit_scroll, handler.on_gesture);
+                    if let Some(open_image) = handler.on_open_image {
+                        inline = inline.on_open_preview(move |window, cx| {
+                            open_image(preview_image.clone(), window, cx);
+                        });
+                    }
+                    inline.into_any_element()
+                } else {
+                    let fallback = if alt.is_empty() { target } else { alt };
+                    div()
+                        .line_height(relative(1.55))
+                        .child(inline_text(fallback))
+                        .into_any_element()
+                }
+            }
             Block::Table { header, rows } => table(header, rows, selection, text_key(), window, cx),
             Block::Math(source) => math_block(&source, selection, text_key(), window, cx),
             Block::Rule => div()
@@ -3801,5 +4196,168 @@ mod tests {
         let inline = inline_spans(r"a \* b");
         assert_eq!(inline.plain, "a * b");
         assert!(inline.highlights.is_empty());
+    }
+
+    #[test]
+    fn parses_standalone_image_syntax_variants() {
+        assert_eq!(
+            parse_standalone_image("![chart](C:\\tmp\\chart.png)"),
+            Some(("chart".into(), "C:\\tmp\\chart.png".into(), None))
+        );
+        assert_eq!(
+            parse_standalone_image("![logo](<C:/my images/logo.png> \"Brand logo\")"),
+            Some((
+                "logo".into(),
+                "C:/my images/logo.png".into(),
+                Some("Brand logo".into())
+            ))
+        );
+        assert_eq!(
+            parse_standalone_image("![shot](<D:/shots/a.webp> 'Preview')"),
+            Some(("shot".into(), "D:/shots/a.webp".into(), Some("Preview".into())))
+        );
+        assert_eq!(parse_standalone_image("before ![a](b.png)"), None);
+        assert_eq!(parse_standalone_image("![a](b.png) after"), None);
+    }
+
+    #[test]
+    fn resolve_safe_local_image_path_enforces_security_allowlist() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png_path = dir.path().join("hello world.png");
+        let png_bytes = include_bytes!("../../../assets/previews/image-preview.png");
+        std::fs::write(&png_path, png_bytes).expect("write png");
+
+        // Accepts real local absolute path.
+        assert_eq!(
+            resolve_safe_local_image_path(&png_path.to_string_lossy()).as_deref(),
+            Some(png_path.as_path())
+        );
+
+        // Accepts percent-encoded file:/// URI.
+        let file_uri = {
+            let normalized = png_path.to_string_lossy().replace('\\', "/");
+            let encoded = normalized.replace(' ', "%20");
+            if encoded.starts_with('/') {
+                format!("file://{encoded}")
+            } else {
+                format!("file:///{encoded}")
+            }
+        };
+        assert!(resolve_safe_local_image_path(&file_uri).is_some());
+
+        // Rejects network URLs, data URIs, UNC paths, device paths, and relative paths.
+        for bad in [
+            "http://example.com/a.png",
+            "https://example.com/a.png",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "ftp://example.com/a.png",
+            "smb://server/share/a.png",
+            r"\\server\share\a.png",
+            "//server/share/a.png",
+            r"\/server\share\a.png",
+            r"/\server\share\a.png",
+            r"\\.\PhysicalDrive0",
+            r"/\.\PhysicalDrive0",
+            r"\\?\UNC\server\share\a.png",
+            r"/\?\UNC\server\share\a.png",
+            r"\/?\UNC\server\share\a.png",
+            "file:///\\/server/share/a.png",
+            "file:///%5C%5Cserver%5Cshare%5Ca.png",
+            "file://evil-host/share/a.png",
+            r"C:\safe\..\secret.png",
+            "relative/path.png",
+            "",
+        ] {
+            assert!(
+                parse_safe_local_image_path(bad).is_none(),
+                "must reject unsafe target before I/O: {bad}"
+            );
+            assert!(
+                resolve_safe_local_image_path(bad).is_none(),
+                "must reject unsafe target: {bad}"
+            );
+        }
+
+        // Rejects non-image extension.
+        let txt_path = dir.path().join("note.txt");
+        std::fs::write(&txt_path, b"hello").unwrap();
+        assert!(resolve_safe_local_image_path(&txt_path.to_string_lossy()).is_none());
+
+        // Rejects spoofed extension with invalid magic bytes.
+        let fake_png = dir.path().join("fake.png");
+        std::fs::write(&fake_png, b"not actually a png file").unwrap();
+        assert!(resolve_safe_local_image_path(&fake_png.to_string_lossy()).is_none());
+
+        // Rejects files larger than 20 MiB without loading them into memory.
+        let huge_png = dir.path().join("huge.png");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&huge_png).unwrap();
+            file.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
+            file.set_len(MAX_LOCAL_IMAGE_BYTES + 1).unwrap();
+        }
+        assert!(resolve_safe_local_image_path(&huge_png.to_string_lossy()).is_none());
+    }
+
+    #[gpui::test]
+    fn markdown_renders_safe_local_png_and_triggers_preview_callback(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let png_path = dir.path().join("sample.png");
+        std::fs::write(
+            &png_path,
+            include_bytes!("../../../assets/previews/image-preview.png"),
+        )
+        .expect("write sample png");
+        let source = format!("![Sample](<{}>)", png_path.to_string_lossy());
+        let blocks = parse(&source);
+        assert!(matches!(&blocks[0], Block::Image { alt, .. } if alt == "Sample"));
+
+        let bad_blocks = parse("![Remote](https://example.com/pixel.png)");
+        assert!(matches!(&bad_blocks[0], Block::Paragraph(_)));
+
+        let opened = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        struct MarkdownImageProbe {
+            source: String,
+            selection: gpui::Entity<TextSelection>,
+            opened: std::rc::Rc<std::cell::Cell<usize>>,
+        }
+        impl gpui::Render for MarkdownImageProbe {
+            fn render(
+                &mut self,
+                window: &mut gpui::Window,
+                cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                let opened = self.opened.clone();
+                let handler = MediaPreviewHandler {
+                    on_open_image: Some(std::rc::Rc::new(move |_, _, _| {
+                        opened.set(opened.get() + 1);
+                    })),
+                    ..Default::default()
+                };
+                div().size_full().child(render_interactive(
+                    &self.source,
+                    0,
+                    &self.selection,
+                    window,
+                    cx,
+                    false,
+                    handler,
+                ))
+            }
+        }
+        let (_, vcx) = cx.add_window_view(|_, cx| MarkdownImageProbe {
+            source,
+            selection: cx.new(TextSelection::new),
+            opened: opened.clone(),
+        });
+        vcx.run_until_parked();
+        let viewport = vcx
+            .debug_bounds("inline-image-viewport")
+            .expect("markdown local image renders InlineImage");
+        vcx.simulate_click(viewport.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert_eq!(opened.get(), 1, "clicking markdown image opens Lightbox");
     }
 }

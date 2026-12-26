@@ -118,6 +118,38 @@ pub fn from_bytes(media_type: String, bytes: Vec<u8>) -> Result<ClipboardImage, 
     decode_metadata(media_type, bytes)
 }
 
+/// Decode encoded image bytes (PNG/JPEG/WebP/GIF) and write RGBA data to the
+/// system clipboard. Tests validate decoding without touching the host clipboard.
+pub fn write_encoded_image(bytes: &[u8]) -> Result<(), String> {
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|error| format!("could not identify image: {error}"))?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|error| format!("could not read image dimensions: {error}"))?;
+    validate_image_size(width, height, bytes.len())?;
+    let decoded = image::load_from_memory(bytes)
+        .map_err(|error| format!("could not decode image: {error}"))?
+        .to_rgba8();
+    let (w, h) = (decoded.width() as usize, decoded.height() as usize);
+    #[cfg(test)]
+    {
+        let _ = (w, h, decoded);
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    {
+        let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
+        clipboard
+            .set_image(arboard::ImageData {
+                width: w,
+                height: h,
+                bytes: Cow::Owned(decoded.into_raw()),
+            })
+            .map_err(|error| error.to_string())
+    }
+}
+
 fn preferred_type<'a>(offered: impl IntoIterator<Item = &'a str>) -> Option<&'static str> {
     let offered: Vec<_> = offered.into_iter().collect();
     IMAGE_TYPES.into_iter().find(|wanted| {

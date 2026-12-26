@@ -607,6 +607,13 @@ pub struct WorkspaceConfig {
     pub quota_display_mode: QuotaDisplayMode,
     /// Close the main window to the system tray instead of exiting.
     pub close_to_tray: bool,
+    /// Auto-open interactive HTML tool outputs in a popup window on Windows.
+    #[serde(default = "default_auto_popup_html")]
+    pub auto_popup_html: bool,
+}
+
+fn default_auto_popup_html() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -674,6 +681,7 @@ impl Default for WorkspaceConfig {
             hidden_quota_entries: Vec::new(),
             quota_display_mode: QuotaDisplayMode::default(),
             close_to_tray: cfg!(target_os = "windows"),
+            auto_popup_html: default_auto_popup_html(),
         }
     }
 }
@@ -801,6 +809,9 @@ pub struct DisplayConfig {
     /// Antigravity/OpenCode-style process blocks while keeping active work,
     /// interactive cards, and assistant conclusions clearly visible.
     pub collapse_process: bool,
+    /// Show the per-reply technical statistics footer (duration, token usage,
+    /// cache hit rate, and tool count) below assistant responses.
+    pub show_response_stats: bool,
 }
 
 impl DisplayConfig {
@@ -828,6 +839,7 @@ impl Default for DisplayConfig {
             } else {
                 Self::default_collapse_process_in_app()
             },
+            show_response_stats: false,
         }
     }
 }
@@ -910,6 +922,9 @@ impl DisplayConfig {
             "debug_visual" => next.debug_visual = boolean(self.debug_visual)?,
             "screenshot_mode" => next.screenshot_mode = boolean(self.screenshot_mode)?,
             "collapse_process" => next.collapse_process = boolean(self.collapse_process)?,
+            "show_response_stats" => {
+                next.show_response_stats = boolean(self.show_response_stats)?
+            }
             _ => return Err("Unknown Desktop display setting.".into()),
         }
         Ok(next)
@@ -968,6 +983,7 @@ struct WorkspacePrefs {
     hidden_quota_entries: Vec<String>,
     quota_display_mode: QuotaDisplayMode,
     close_to_tray: bool,
+    auto_popup_html: bool,
 }
 
 fn workspace_prefs() -> &'static std::sync::RwLock<WorkspacePrefs> {
@@ -981,6 +997,7 @@ fn workspace_prefs() -> &'static std::sync::RwLock<WorkspacePrefs> {
             hidden_quota_entries: workspace.hidden_quota_entries.clone(),
             quota_display_mode: workspace.quota_display_mode,
             close_to_tray: workspace.close_to_tray,
+            auto_popup_html: workspace.auto_popup_html,
         })
     })
 }
@@ -1372,6 +1389,23 @@ pub fn set_close_to_tray(enabled: bool) -> Result<(), String> {
     }
     persist_workspace_value("close_to_tray", if enabled { "true" } else { "false" })?;
     prefs.close_to_tray = enabled;
+    Ok(())
+}
+
+pub fn auto_popup_html_enabled() -> bool {
+    snapshot_workspace_prefs().auto_popup_html
+}
+
+pub fn set_auto_popup_html(enabled: bool) -> Result<(), String> {
+    let lock = workspace_prefs();
+    let mut prefs = lock
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if prefs.auto_popup_html == enabled {
+        return Ok(());
+    }
+    persist_workspace_value("auto_popup_html", if enabled { "true" } else { "false" })?;
+    prefs.auto_popup_html = enabled;
     Ok(())
 }
 
@@ -2658,6 +2692,7 @@ mod tests {
             "debug_visual",
             "screenshot_mode",
             "collapse_process",
+            "show_response_stats",
         ] {
             assert_eq!(
                 defaults
@@ -3702,6 +3737,26 @@ mod workspace_preference_tests {
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.matches("collapse_process =").count(), 1);
         assert!(!parse(&text, false).unwrap().display.collapse_process);
+    }
+
+    #[test]
+    fn show_response_stats_defaults_disabled_and_roundtrips_toml() {
+        assert!(!DisplayConfig::default().show_response_stats);
+        let legacy = parse("[desktop.display]\ntool_call_details = false\n", false).unwrap();
+        assert!(!legacy.display.show_response_stats);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "# keep me\n[desktop.display]\n").unwrap();
+        persist_value_at(&path, false, "display", "show_response_stats", "true").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep me"));
+        assert!(parse(&text, false).unwrap().display.show_response_stats);
+
+        persist_value_at(&path, false, "display", "show_response_stats", "false").unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches("show_response_stats =").count(), 1);
+        assert!(!parse(&text, false).unwrap().display.show_response_stats);
     }
 
     #[test]

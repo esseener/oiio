@@ -18,6 +18,7 @@ impl Panel {
     ) -> markdown::MediaPreviewHandler {
         let scroll_panel = cx.entity().downgrade();
         let gesture_panel = scroll_panel.clone();
+        let open_panel = scroll_panel.clone();
         markdown::MediaPreviewHandler {
             fit_scroll: Some(std::rc::Rc::new(move |event, window, cx| {
                 let _ = scroll_panel.update(cx, |panel, cx| {
@@ -38,6 +39,11 @@ impl Panel {
             on_gesture: Some(std::rc::Rc::new(move |_, cx| {
                 let _ = gesture_panel.update(cx, |panel, _| panel.cancel_transcript_momentum());
             })),
+            on_open_image: Some(std::rc::Rc::new(move |image, window, cx| {
+                let _ = open_panel.update(cx, |panel, cx| {
+                    panel.open_image_preview(image, window, cx);
+                });
+            })),
         }
     }
 
@@ -54,6 +60,7 @@ impl Panel {
         self.image_preview_zoom = 1.0;
         self.image_preview_scroll = gpui::ScrollHandle::new();
         self.image_preview_drag = None;
+        self.image_preview_feedback = None;
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
@@ -61,8 +68,114 @@ impl Panel {
     pub(super) fn close_image_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.image_preview = None;
         self.image_preview_drag = None;
+        self.image_preview_feedback = None;
         self.focus_input(window, cx);
         cx.notify();
+    }
+
+    fn preview_image_bytes(image: &TranscriptImage, preview: &gpui::Image) -> Vec<u8> {
+        if !image.data.is_empty()
+            && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(&image.data)
+        {
+            return bytes;
+        }
+        preview.bytes.clone()
+    }
+
+    fn suggested_save_name(image: &TranscriptImage) -> String {
+        let ext = match image.media_type.to_ascii_lowercase().as_str() {
+            "image/jpeg" | "image/jpg" => "jpg",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "png",
+        };
+        let raw_stem = image
+            .label
+            .as_deref()
+            .and_then(|label| std::path::Path::new(label).file_stem()?.to_str())
+            .unwrap_or("image");
+        let safe_stem: String = raw_stem
+            .chars()
+            .map(|c| {
+                if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || c.is_control()
+                {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let stem = safe_stem.trim();
+        let stem = if stem.is_empty() { "image" } else { stem };
+        format!("{stem}.{ext}")
+    }
+
+    fn set_image_preview_feedback(
+        &mut self,
+        message: impl Into<String>,
+        ok: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.image_preview_feedback = Some((message.into(), ok, Instant::now()));
+        cx.notify();
+    }
+
+    fn copy_image_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self.image_preview.as_ref() else {
+            return;
+        };
+        let Some(preview) = image.preview.as_ref() else {
+            return;
+        };
+        let bytes = Self::preview_image_bytes(image, preview);
+        let zh = jcode_desktop_i18n::is_zh();
+        match crate::clipboard_image::write_encoded_image(&bytes) {
+            Ok(()) => self.set_image_preview_feedback(if zh { "已复制" } else { "Copied" }, true, cx),
+            Err(_) => {
+                self.set_image_preview_feedback(if zh { "复制失败" } else { "Copy failed" }, false, cx)
+            }
+        }
+    }
+
+    fn save_image_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(image) = self.image_preview.as_ref() else {
+            return;
+        };
+        let Some(preview) = image.preview.as_ref() else {
+            return;
+        };
+        let bytes = Self::preview_image_bytes(image, preview);
+        let suggested = Self::suggested_save_name(image);
+        let start_dir = self
+            .working_dir
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_dir())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let selection = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        let panel = cx.entity().downgrade();
+        cx.spawn(async move |_, cx| {
+            let Ok(Ok(Some(dest))) = selection.await else {
+                return;
+            };
+            let result = std::fs::write(&dest, &bytes);
+            let zh = jcode_desktop_i18n::is_zh();
+            let _ = panel.update(cx, |panel, cx| match result {
+                Ok(()) => panel.set_image_preview_feedback(
+                    if zh { "已保存" } else { "Saved" },
+                    true,
+                    cx,
+                ),
+                Err(_) => panel.set_image_preview_feedback(
+                    if zh { "保存失败" } else { "Save failed" },
+                    false,
+                    cx,
+                ),
+            });
+        })
+        .detach();
     }
 
     fn zoom_image_preview(&mut self, zoom: f32, cx: &mut Context<Self>) {
@@ -106,6 +219,12 @@ impl Panel {
     ) -> Option<gpui::AnyElement> {
         let image = self.image_preview.as_ref()?;
         let preview = image.preview.clone()?;
+        let zh = jcode_desktop_i18n::is_zh();
+        let active_feedback = self
+            .image_preview_feedback
+            .as_ref()
+            .filter(|(_, _, at)| at.elapsed() < std::time::Duration::from_secs(3))
+            .map(|(text, ok, _)| (text.clone(), *ok));
         let overlay = div()
                 .id("image-preview")
                 .debug_selector(|| "image-preview".into())
@@ -142,13 +261,76 @@ impl Panel {
                                     image
                                         .label
                                         .clone()
-                                        .unwrap_or_else(|| "Image preview".into()),
+                                        .unwrap_or_else(|| {
+                                            if zh {
+                                                "图片预览".into()
+                                            } else {
+                                                "Image preview".into()
+                                            }
+                                        }),
                                 ),
+                        )
+                        .when_some(active_feedback, |bar, (text, ok)| {
+                            bar.child(
+                                div()
+                                    .debug_selector(|| "image-preview-feedback".into())
+                                    .flex_none()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(Theme::global().QUOTE_BG)
+                                    .text_color(if ok {
+                                        Theme::global().TEXT
+                                    } else {
+                                        Theme::global().ERROR
+                                    })
+                                    .child(text),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("image-preview-copy")
+                                .debug_selector(|| "image-preview-copy".into())
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(Theme::global().QUOTE_BG)
+                                .text_color(Theme::global().TEXT)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(Theme::global().PANEL_BORDER))
+                                .child(if zh { "复制图片" } else { "Copy" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_image_preview(cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .id("image-preview-save")
+                                .debug_selector(|| "image-preview-save".into())
+                                .flex_none()
+                                .px_3()
+                                .py_1()
+                                .rounded_full()
+                                .bg(Theme::global().QUOTE_BG)
+                                .text_color(Theme::global().TEXT)
+                                .cursor_pointer()
+                                .hover(|style| style.bg(Theme::global().PANEL_BORDER))
+                                .child(if zh { "另存为" } else { "Save" })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.save_image_preview(cx);
+                                    cx.stop_propagation();
+                                })),
                         )
                         .children(
                             [
                                 ("image-preview-zoom-out", "−", -0.5),
-                                ("image-preview-fit", "Fit", 0.0),
+                                (
+                                    "image-preview-fit",
+                                    if zh { "适应" } else { "Fit" },
+                                    0.0,
+                                ),
                                 ("image-preview-zoom-in", "+", 0.5),
                             ]
                             .into_iter()
@@ -158,7 +340,7 @@ impl Panel {
                                     .debug_selector(move || id.into())
                                     .px_2()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .hover(|style| style.bg(Theme::global().QUOTE_BG))
                                     .child(label)
@@ -174,17 +356,21 @@ impl Panel {
                             }),
                         )
                         .child(format!("{:.0}%", self.image_preview_zoom * 100.0))
-                        .child("Esc to close")
+                        .child(if zh {
+                            "按 Esc 关闭"
+                        } else {
+                            "Esc to close"
+                        })
                         .child(
                             div()
                                 .id("image-preview-close")
                                 .debug_selector(|| "image-preview-close".into())
                                 .px_3()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .hover(|style| style.bg(Theme::global().QUOTE_BG))
-                                .child("Close ×")
+                                .child(if zh { "关闭 ×" } else { "Close ×" })
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_image_preview(window, cx);
                                     cx.stop_propagation();
@@ -283,7 +469,11 @@ impl Panel {
                         .flex_none()
                         .text_size(crate::ui_scale::px(11.0))
                         .text_color(Theme::global().TEXT_DIM)
-                        .child("Pinch or Ctrl+scroll to zoom · Drag or scroll to pan · Click image to close"),
+                        .child(if zh {
+                            "双指捏合或 Ctrl+滚轮缩放 · 拖拽或滚轮平移 · 点击图片关闭"
+                        } else {
+                            "Pinch or Ctrl+scroll to zoom · Drag or scroll to pan · Click image to close"
+                        }),
                 )
                 .into_any_element();
         // Defer beyond panel clipping and anchor in window coordinates so the
@@ -472,7 +662,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn image_click_expands_inline_and_preserves_draft(cx: &mut gpui::TestAppContext) {
+    fn image_click_opens_lightbox_and_preserves_draft(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| crate::input::bind_keys(cx));
         let (workspace, vcx) = cx.add_window_view(|_, cx| {
             let mut workspace =
@@ -495,25 +685,29 @@ mod tests {
         });
         vcx.run_until_parked();
         let before = vcx.debug_bounds("inline-image-viewport").unwrap();
+        assert!(vcx.debug_bounds("inline-image-open").is_some());
         vcx.simulate_click(before.center(), gpui::Modifiers::default());
         vcx.run_until_parked();
-        let expanded = vcx.debug_bounds("inline-image-viewport").unwrap();
-        assert!(expanded.size.width > before.size.width);
-        assert!(expanded.size.height > before.size.height);
+        assert!(panel.read_with(vcx, |panel, _| panel.image_preview.is_some()));
+        assert!(vcx.debug_bounds("image-preview").is_some());
+        let copy_btn = vcx
+            .debug_bounds("image-preview-copy")
+            .expect("copy button paints");
+        assert!(vcx.debug_bounds("image-preview-save").is_some());
+        vcx.simulate_click(copy_btn.center(), gpui::Modifiers::default());
+        vcx.run_until_parked();
+        assert!(panel.read_with(vcx, |panel, _| {
+            matches!(panel.image_preview_feedback, Some((_, true, _)))
+        }));
+        assert!(vcx.debug_bounds("image-preview-feedback").is_some());
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
         assert!(panel.read_with(vcx, |panel, _| panel.image_preview.is_none()));
         assert!(vcx.debug_bounds("image-preview").is_none());
         vcx.simulate_keystrokes("x");
         assert_eq!(
             panel.read_with(vcx, |panel, cx| panel.input.read(cx).snapshot().content),
             "draftx"
-        );
-        let fit = vcx.debug_bounds("inline-image-fit").unwrap();
-        assert!(fit.top() >= expanded.bottom());
-        vcx.simulate_click(fit.center(), gpui::Modifiers::default());
-        vcx.run_until_parked();
-        assert_eq!(
-            vcx.debug_bounds("inline-image-viewport").unwrap().size,
-            before.size
         );
     }
 

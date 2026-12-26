@@ -38,7 +38,17 @@ impl Panel {
         panel.todoist = None;
         // Even a detached input submitted programmatically must never send to
         // the synthetic document identity.
-        panel.input = cx.new(|cx| PromptInput::new(cx, "Read-only document", |_, _, _, _| {}));
+        panel.input = cx.new(|cx| {
+            PromptInput::new(
+                cx,
+                if jcode_desktop_i18n::is_zh() {
+                    "只读文档"
+                } else {
+                    "Read-only document"
+                },
+                |_, _, _, _| {},
+            )
+        });
         panel.refresh_input_handles(cx);
         panel.side_document = Some(SideDocument {
             snapshot: SideDocumentSnapshot {
@@ -211,10 +221,15 @@ impl Panel {
         let page = &document.snapshot.page;
         let selection = document.selection.clone();
         let selection_focus = selection.read(cx).focus_handle();
-        let source = if page.file_path.is_empty() {
-            format!("{} · read-only", page.source.as_str())
+        let read_only = if jcode_desktop_i18n::is_zh() {
+            "只读"
         } else {
-            format!("{} · read-only", page.file_path)
+            "read-only"
+        };
+        let source = if page.file_path.is_empty() {
+            format!("{} · {read_only}", page.source.as_str())
+        } else {
+            format!("{} · {read_only}", page.file_path)
         };
         div()
             .id("side-document")
@@ -330,6 +345,7 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use base64::Engine as _;
+        #[cfg(not(windows))]
         if std::process::Command::new("pdfinfo")
             .arg("-v")
             .output()
