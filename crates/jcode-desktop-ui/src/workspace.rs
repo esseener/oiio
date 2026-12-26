@@ -3077,13 +3077,18 @@ impl Workspace {
                 messages,
                 images,
             } => {
+                let mut loaded = false;
                 for slot in &self.slots {
                     if slot.panel.read(cx).session_id == session_id {
                         slot.panel.update(cx, |panel, cx| {
                             panel.load_history(messages, images, cx);
                         });
+                        loaded = true;
                         break;
                     }
+                }
+                if loaded {
+                    self.bridge.send(Command::TodoState { session_id });
                 }
             }
             Update::Event { session_id, event } => {
@@ -3114,12 +3119,23 @@ impl Workspace {
                         Some(display_title.clone())
                     }
                     jcode_sdk::ApiEvent::ToolDone { name, error, .. }
-                        if name == "todo" && error.is_none() =>
+                        if crate::panel::is_todo_tool_name(name) && error.is_none() =>
                     {
                         // Todo-derived titles are SDK session metadata rather
                         // than explicit RenameSession events. Refresh the list
                         // as soon as the SDK reports a successful todo write.
                         self.bridge.send(Command::RefreshSessions);
+                        self.bridge.send(Command::TodoState {
+                            session_id: session_id.clone(),
+                        });
+                        None
+                    }
+                    jcode_sdk::ApiEvent::ToolDone { name, error, .. }
+                        if crate::panel::is_swarm_tool_name(name) && error.is_none() =>
+                    {
+                        self.bridge.send(Command::TodoState {
+                            session_id: session_id.clone(),
+                        });
                         None
                     }
                     _ => None,
@@ -3149,6 +3165,14 @@ impl Workspace {
                                     &mut self.recent_accounts,
                                     accounts::credential_id(provider, panel.auth_method.as_deref()),
                                 );
+                            }
+                            if !panel.awaiting_todo_state()
+                                && (panel.has_authoritative_todo()
+                                    || panel.latest_todo_progress().is_some())
+                            {
+                                self.bridge.send(Command::TodoState {
+                                    session_id: session_id.clone(),
+                                });
                             }
                         }
                         break;

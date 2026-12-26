@@ -74,6 +74,7 @@ fn every_display_preference_participates_in_derived_cache_key() {
         expansions: 4,
         process_expansions: 5,
         live_process_status: None,
+        authoritative_todo_version: 0,
         kv_cache_miss_notices: true,
         display: crate::config::DisplayConfig::default(),
     };

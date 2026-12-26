@@ -289,12 +289,22 @@ impl Panel {
         });
     }
 
-    /// The harness answered a todo-state request. Decide and act.
+    pub(crate) fn awaiting_todo_state(&self) -> bool {
+        self.prompt_queue.auto_poke.awaiting_state.is_some()
+            || self.prompt_queue.auto_poke.ready.is_some()
+    }
+
+    /// The harness answered a todo-state request. Always refresh the pinned
+    /// card from an authoritative snapshot, then run auto-poke only when a
+    /// turn-boundary check requested it.
     pub(crate) fn todo_state_received(
         &mut self,
         state: Option<TodoSnapshot>,
         cx: &mut Context<Self>,
     ) {
+        if let Some(snapshot) = state.as_ref() {
+            self.apply_authoritative_todo(snapshot, cx);
+        }
         let poke = &mut self.prompt_queue.auto_poke;
         let Some(check) = poke.awaiting_state.take() else {
             return;
@@ -322,7 +332,7 @@ impl Panel {
                             done: true,
                             error: None,
                             ..
-                        } if name == "todo" => parse_todo_tool_output(output),
+                        } if is_todo_tool_name(name) => parse_todo_tool_output(output),
                         _ => None,
                     })
                     .unwrap_or_default(),

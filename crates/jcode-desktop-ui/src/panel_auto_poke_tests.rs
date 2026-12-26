@@ -661,3 +661,15 @@ fn auto_poke_is_not_restored_from_window_snapshot() {
         serde_json::from_value(serde_json::to_value(queue).unwrap()).unwrap();
     assert_eq!(restored.auto_poke, AutoPoke::default());
 }
+
+#[gpui::test]
+fn turn_done_with_ready_auto_poke_reports_awaiting_todo_state(cx: &mut gpui::TestAppContext) {
+    let (panel, _commands) = panel(cx);
+    panel.update(cx, |p, cx| {
+        p.submit_or_queue("build".into(), vec![], false, cx);
+        turn_done(p, cx);
+        // Before `cx.defer` runs `send_auto_poke`, `ready` is set and
+        // `awaiting_todo_state()` must already return true to prevent double-fetch.
+        assert!(p.awaiting_todo_state());
+    });
+}

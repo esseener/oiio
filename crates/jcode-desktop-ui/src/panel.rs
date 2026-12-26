@@ -383,6 +383,7 @@ struct TranscriptDerivedKey {
     /// Active turn status mirrored into the current turn's collapsed process
     /// header so it stays aligned with the bottom activity bar.
     live_process_status: Option<String>,
+    authoritative_todo_version: u64,
     kv_cache_miss_notices: bool,
     display: crate::config::DisplayConfig,
 }
@@ -815,6 +816,13 @@ pub struct Panel {
     /// Shared by session navigation, tab rings, and minimap reads. None progress
     /// is cached too, so navigation never walks an unchanged todo-free history.
     todo_progress: std::cell::Cell<(u64, Option<(usize, usize)>)>,
+    /// Authoritative todo snapshot pushed by the runtime via `Update::TodoState`,
+    /// paired with the exclusive index after the latest todo item in `self.items`
+    /// when it arrived.
+    authoritative_todo: Option<(usize, TodoCardPayload)>,
+    /// Monotonic counter bumped whenever `authoritative_todo` changes so derived
+    /// chrome caches invalidate without mutating `self.items`.
+    authoritative_todo_version: u64,
     todos_expanded: bool,
     /// Live tool timing: start instants while running, final durations after.
     tool_started: HashMap<String, Instant>,
@@ -1334,6 +1342,8 @@ impl Panel {
             applet_rows_version: 0,
             transcript_derived: None,
             todo_progress: Default::default(),
+            authoritative_todo: None,
+            authoritative_todo_version: 0,
             todos_expanded: false,
             tool_started: HashMap::new(),
             tool_durations: HashMap::new(),
@@ -2560,6 +2570,11 @@ impl Panel {
                     self.startup_layout = None;
                     self.image_pane_selected = None;
                     self.items.clear();
+                    if self.authoritative_todo.take().is_some() {
+                        self.authoritative_todo_version =
+                            self.authoritative_todo_version.wrapping_add(1);
+                        self.todo_progress.set((u64::MAX, None));
+                    }
                     self.response_stats = response_stats::Tracker::default();
                     self.reset_cached_api_cost();
                     self.streaming_text.clear();
@@ -2757,7 +2772,65 @@ impl Panel {
         cache.1.clone()
     }
 
+    fn latest_todo_item_index(&self) -> Option<usize> {
+        self.items.iter().rposition(|item| match item {
+            Item::Todos(_) => true,
+            Item::Tool {
+                name,
+                done: true,
+                error: None,
+                ..
+            } => is_todo_tool_name(name),
+            _ => false,
+        })
+    }
+
+    pub(crate) fn has_authoritative_todo(&self) -> bool {
+        self.authoritative_todo.is_some()
+    }
+
+    pub(crate) fn apply_authoritative_todo(
+        &mut self,
+        snapshot: &jcode_sdk::todo::TodoSnapshot,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = todo_payload_from_snapshot(snapshot);
+        let seen_todo_end = self.latest_todo_item_index().map_or(0, |index| index + 1);
+        if let Some((prev_end, prev_payload)) = &self.authoritative_todo
+            && *prev_end == seen_todo_end
+            && *prev_payload == payload
+        {
+            return;
+        }
+        self.authoritative_todo = Some((seen_todo_end, payload));
+        self.authoritative_todo_version = self.authoritative_todo_version.wrapping_add(1);
+        self.todo_progress.set((u64::MAX, None));
+        cx.notify();
+    }
+
     fn latest_todo_payload(&self) -> Option<TodoCardPayload> {
+        if let Some((seen_todo_end, auth_payload)) = &self.authoritative_todo {
+            // Only scan items at or after `seen_todo_end` so history already
+            // superseded by the authoritative snapshot is never re-parsed or re-read.
+            let newer = self
+                .items
+                .get(*seen_todo_end..)
+                .unwrap_or(&[])
+                .iter()
+                .rev()
+                .find_map(|item| match item {
+                    Item::Todos(payload) => Some(payload.clone()),
+                    Item::Tool {
+                        name,
+                        output,
+                        done: true,
+                        error: None,
+                        ..
+                    } if is_todo_tool_name(name) => parse_todo_tool_output(output),
+                    _ => None,
+                });
+            return newer.or_else(|| Some(auth_payload.clone()));
+        }
         self.items.iter().rev().find_map(|item| match item {
             Item::Todos(payload) => Some(payload.clone()),
             Item::Tool {
@@ -2766,7 +2839,7 @@ impl Panel {
                 done: true,
                 error: None,
                 ..
-            } if name == "todo" => parse_todo_tool_output(output),
+            } if is_todo_tool_name(name) => parse_todo_tool_output(output),
             _ => None,
         })
     }
@@ -3103,6 +3176,9 @@ impl Panel {
             return true;
         }
         self.items.drain(..count);
+        if let Some((seen_todo_end, _)) = &mut self.authoritative_todo {
+            *seen_todo_end = seen_todo_end.saturating_sub(count);
+        }
         self.remap_prompt_rows(|index| index.checked_sub(count));
         self.expanded_prompts.clear();
         false
@@ -3185,6 +3261,9 @@ impl Panel {
         }
         let history_len = items.len();
         self.remap_prompt_rows(|index| Some(index + history_len));
+        if let Some((seen_todo_end, _)) = &mut self.authoritative_todo {
+            *seen_todo_end = seen_todo_end.saturating_add(history_len);
+        }
         items.append(&mut existing);
         self.image_pane_selected = None;
         *self.items = items;
@@ -3919,19 +3998,18 @@ impl Panel {
     }
 
     fn compute_todo_progress(&self) -> Option<(usize, usize)> {
-        self.items.iter().rev().find_map(|item| {
-            let Item::Todos(payload) = item else {
-                return None;
-            };
-            Some((
-                payload
-                    .todos
-                    .iter()
-                    .filter(|todo| todo.status == "completed")
-                    .count(),
-                payload.todos.len(),
-            ))
-        })
+        let payload = self.latest_todo_payload()?;
+        if payload.todos.is_empty() {
+            return None;
+        }
+        Some((
+            payload
+                .todos
+                .iter()
+                .filter(|todo| jcode_sdk::todo::todo_status_is_completed(&todo.status))
+                .count(),
+            payload.todos.len(),
+        ))
     }
 
     pub fn message_failed(&mut self, message: String, cx: &mut Context<Self>) {
@@ -4193,7 +4271,7 @@ impl Panel {
                 error,
             } => {
                 if name == PROCESS_GROUP_TOOL
-                    || name == "todo"
+                    || is_todo_tool_name(name)
                     || self.applet_tool_calls.contains(call_id)
                 {
                     return false;
@@ -4609,6 +4687,7 @@ impl Panel {
             expansions,
             process_expansions,
             live_process_status,
+            authoritative_todo_version: self.authoritative_todo_version,
             kv_cache_miss_notices,
             display,
         };
@@ -4695,7 +4774,10 @@ impl Panel {
             let (latest_todo, tail_headers) = self
                 .transcript_derived
                 .as_ref()
-                .filter(|derived| derived.key.items_revision == key.items_revision)
+                .filter(|derived| {
+                    derived.key.items_revision == key.items_revision
+                        && derived.key.authoritative_todo_version == key.authoritative_todo_version
+                })
                 .map(|derived| (derived.latest_todo.clone(), derived.tail_headers))
                 .unwrap_or_else(|| {
                     let latest_todo = self.latest_todo_payload().map(Arc::new);
@@ -4780,7 +4862,7 @@ impl Panel {
                 continue;
             }
             if matches!(item, Item::Todos(_))
-                || matches!(item, Item::Tool { name, .. } if name == "todo")
+                || matches!(item, Item::Tool { name, .. } if is_todo_tool_name(name))
             {
                 continue;
             }
@@ -5344,7 +5426,7 @@ impl Panel {
                             .into_any_element();
                     }
                 }
-                if name == "todo"
+                if is_todo_tool_name(name)
                     && *done
                     && error.is_none()
                     && let Some(payload) = parse_todo_tool_output(output)
@@ -7705,16 +7787,132 @@ fn strip_ansi(text: &str) -> String {
     output
 }
 
-/// Parse the todo tool's concatenated output format. The tool emits the item
-/// array first, followed by optional `Plan:` and `Goals:` JSON sections.
-fn parse_todo_tool_output(output: &str) -> Option<TodoCardPayload> {
-    let mut stream =
-        serde_json::Deserializer::from_str(output.trim_start()).into_iter::<Vec<TodoCardItem>>();
+/// Match built-in and namespaced MCP/ACP todo tool names without matching
+/// unrelated business tools.
+pub(crate) fn is_todo_tool_name(name: &str) -> bool {
+    name == "todo"
+        || name == "mcp_ide-tools_todo"
+        || name.ends_with("__todo")
+        || name.ends_with(":todo")
+}
+
+/// Match built-in and namespaced MCP/ACP swarm tool names.
+pub(crate) fn is_swarm_tool_name(name: &str) -> bool {
+    name == "swarm"
+        || name == "mcp_ide-tools_swarm"
+        || name.ends_with("__swarm")
+        || name.ends_with(":swarm")
+}
+
+fn todo_payload_from_snapshot(snapshot: &jcode_sdk::todo::TodoSnapshot) -> TodoCardPayload {
+    TodoCardPayload {
+        todos: snapshot
+            .todos
+            .iter()
+            .map(|todo| TodoCardItem {
+                content: todo.content.clone(),
+                status: todo.status.clone(),
+                group: todo.group.clone(),
+                stage: todo.stage,
+                assigned_to: todo.assigned_to.clone(),
+                lane_owner: todo.lane_owner.clone(),
+                requires_user_auth: todo.requires_user_auth.clone(),
+                waiting_on: (!todo.waiting_on.is_empty()).then(|| todo.waiting_on.clone()),
+                waiting_reason: todo.waiting_reason.clone(),
+                blocked_by: todo.blocked_by.clone(),
+                confidence: todo.confidence,
+                completion_confidence: todo.completion_confidence,
+            })
+            .collect(),
+        plan: TodoCardPlan {
+            title: snapshot.plan.title.clone(),
+            user_intention: snapshot.plan.user_intention.clone(),
+            understands_user_intent: snapshot.plan.understands_user_intent,
+        },
+        goals: snapshot.goals.clone(),
+    }
+}
+
+const MAX_SPILLED_TODO_BYTES: u64 = 2 * 1024 * 1024;
+const SPILLED_OUTPUT_MARKER: &str = "full output saved to ";
+
+fn strip_tool_timing_prefix(output: &str) -> &str {
+    let trimmed = output.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("[tool timing:")
+        && let Some(end) = rest.find(']')
+    {
+        return rest[end + 1..].trim_start();
+    }
+    trimmed
+}
+
+fn extract_spilled_output_path(output: &str) -> Option<&str> {
+    let idx = output.find(SPILLED_OUTPUT_MARKER)?;
+    let rest = &output[idx + SPILLED_OUTPUT_MARKER.len()..];
+    let mut bytes_end = None;
+    let mut offset = 0;
+    while let Some(rel) = rest[offset..].find(" (") {
+        let start = offset + rel;
+        let after_paren = &rest[start + 2..];
+        if let Some(close) = after_paren.find(" bytes)") {
+            let digits = &after_paren[..close];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                bytes_end = Some(start);
+                break;
+            }
+        }
+        offset = start + 2;
+    }
+    let end = bytes_end
+        .or_else(|| rest.find(']'))
+        .or_else(|| rest.find('\n'))
+        .unwrap_or(rest.len());
+    let path = rest[..end].trim();
+    (!path.is_empty()).then_some(path)
+}
+
+fn read_spilled_todo_output_in_dir(
+    output: &str,
+    allowed_dir: &std::path::Path,
+) -> Option<String> {
+    use std::io::Read;
+    let raw_path = extract_spilled_output_path(output)?;
+    let path = std::path::Path::new(raw_path);
+    let link_meta = std::fs::symlink_metadata(path).ok()?;
+    if link_meta.file_type().is_symlink() {
+        return None;
+    }
+    let allowed_root = std::fs::canonicalize(allowed_dir).ok()?;
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !canonical.starts_with(&allowed_root) || canonical.parent() != Some(allowed_root.as_path()) {
+        return None;
+    }
+    let file_name = canonical.file_name()?.to_str()?;
+    let allowed_prefix =
+        file_name.starts_with("todo-") || file_name.starts_with("mcp_ide-tools_todo-");
+    if !allowed_prefix || !file_name.ends_with(".txt") {
+        return None;
+    }
+    let file = std::fs::File::open(&canonical).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_SPILLED_TODO_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity(metadata.len().min(MAX_SPILLED_TODO_BYTES) as usize);
+    file.take(MAX_SPILLED_TODO_BYTES + 1)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() as u64 > MAX_SPILLED_TODO_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn parse_todo_tool_output_json(output: &str) -> Option<TodoCardPayload> {
+    let body = strip_tool_timing_prefix(output);
+    let mut stream = serde_json::Deserializer::from_str(body).into_iter::<Vec<TodoCardItem>>();
     let todos = stream.next()?.ok()?;
-    let mut remainder = output
-        .trim_start()
-        .get(stream.byte_offset()..)?
-        .trim_start();
+    let mut remainder = body.get(stream.byte_offset()..)?.trim_start();
     let plan = if let Some(json) = remainder.strip_prefix("Plan:") {
         let json = json.trim_start();
         let mut plan_stream = serde_json::Deserializer::from_str(json).into_iter::<TodoCardPlan>();
@@ -7737,6 +7935,33 @@ fn parse_todo_tool_output(output: &str) -> Option<TodoCardPayload> {
         })
         .unwrap_or_default();
     Some(TodoCardPayload { todos, plan, goals })
+}
+
+fn parse_todo_tool_output_with_spill_dir(
+    output: &str,
+    allowed_dir: Option<&std::path::Path>,
+) -> Option<TodoCardPayload> {
+    if let Some(payload) = parse_todo_tool_output_json(output) {
+        return Some(payload);
+    }
+    if output.contains(SPILLED_OUTPUT_MARKER)
+        && let Some(allowed_dir) = allowed_dir
+        && let Some(full_output) = read_spilled_todo_output_in_dir(output, allowed_dir)
+    {
+        return parse_todo_tool_output_json(&full_output);
+    }
+    None
+}
+
+/// Parse the todo tool's concatenated output format. The tool emits the item
+/// array first, followed by optional `Plan:` and `Goals:` JSON sections.
+/// Also accepts a leading `[tool timing: ...]` line and safely resolves
+/// middle-truncated outputs spilled under `<jcode_dir>/tool-outputs/todo-*.txt`.
+fn parse_todo_tool_output(output: &str) -> Option<TodoCardPayload> {
+    let allowed_dir = jcode_base::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("tool-outputs"));
+    parse_todo_tool_output_with_spill_dir(output, allowed_dir.as_deref())
 }
 
 fn todo_status_color(todo: &TodoCardItem) -> gpui::Rgba {
@@ -11430,6 +11655,256 @@ Goals: []"#,
             payload.plan.user_intention.as_deref(),
             Some("See progress at a glance")
         );
+    }
+
+    #[test]
+    fn todo_tool_name_matches_builtin_and_namespaced_only() {
+        assert!(is_todo_tool_name("todo"));
+        assert!(is_todo_tool_name("mcp_ide-tools_todo"));
+        assert!(is_todo_tool_name("server__todo"));
+        assert!(is_todo_tool_name("ns:todo"));
+        assert!(!is_todo_tool_name("my_todo_helper"));
+        assert!(!is_todo_tool_name("todoist"));
+        assert!(!is_todo_tool_name("read_todo_file"));
+    }
+
+    #[test]
+    fn todo_tool_output_strips_tool_timing_prefix() {
+        let output = "[tool timing: start=2026-12-26T07:00:00.000Z finish=2026-12-26T07:00:00.012Z duration=12ms]\n[{\"id\":\"1\",\"content\":\"Fix pinned todo\",\"status\":\"in_progress\"}]\nPlan: {\"user_intention\":\"Keep pinned todo accurate\"}";
+        let payload = parse_todo_tool_output_with_spill_dir(output, None)
+            .expect("timing-prefixed todo output should parse");
+        assert_eq!(payload.todos.len(), 1);
+        assert_eq!(payload.todos[0].content, "Fix pinned todo");
+        assert_eq!(
+            payload.plan.user_intention.as_deref(),
+            Some("Keep pinned todo accurate")
+        );
+    }
+
+    #[test]
+    fn todo_tool_output_resolves_spilled_file_only_within_allowlist() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let allowed = root.path().join("tool-outputs");
+        std::fs::create_dir_all(&allowed).expect("create allowed dir");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+
+        let full = "[tool timing: start=1 finish=2 duration=1ms] [{\"id\":\"1\",\"content\":\"Recovered\",\"status\":\"completed\"}]";
+        let good_path = allowed.join("todo-123-abcd.txt");
+        std::fs::write(&good_path, full).expect("write good spill file");
+        let truncated_good = format!(
+            "[tool timing: start=1 finish=2 duration=1ms] [{{\"id\":\"1\"...\n\n...[omitted 120 chars; full output saved to {} (100 bytes). Use read tool with offset/limit to inspect targeted sections]...\n\n]",
+            good_path.display()
+        );
+        let parsed = parse_todo_tool_output_with_spill_dir(&truncated_good, Some(&allowed))
+            .expect("allowlisted todo spill file should resolve");
+        assert_eq!(parsed.todos.len(), 1);
+        assert_eq!(parsed.todos[0].content, "Recovered");
+
+        let mcp_good_path = allowed.join("mcp_ide-tools_todo-456-ef01.txt");
+        std::fs::write(&mcp_good_path, full).expect("write good mcp spill file");
+        let truncated_mcp_good = format!(
+            "[tool timing: start=1 finish=2 duration=1ms] [{{\"id\":\"1\"...\n\n...[omitted 120 chars; full output saved to {} (100 bytes). Use read tool with offset/limit to inspect targeted sections]...\n\n]",
+            mcp_good_path.display()
+        );
+        let parsed_mcp = parse_todo_tool_output_with_spill_dir(&truncated_mcp_good, Some(&allowed))
+            .expect("allowlisted mcp_ide-tools_todo spill file should resolve");
+        assert_eq!(parsed_mcp.todos.len(), 1);
+        assert_eq!(parsed_mcp.todos[0].content, "Recovered");
+
+        let outside_path = outside.join("todo-999-abcd.txt");
+        std::fs::write(&outside_path, full).expect("write outside file");
+        let truncated_outside = format!(
+            "[...full output saved to {} (100 bytes)...]",
+            outside_path.display()
+        );
+        assert!(
+            parse_todo_tool_output_with_spill_dir(&truncated_outside, Some(&allowed)).is_none(),
+            "outside path must be rejected"
+        );
+
+        let wrong_name = allowed.join("bash-123-abcd.txt");
+        std::fs::write(&wrong_name, full).expect("write non-todo file");
+        let truncated_wrong_name = format!(
+            "[...full output saved to {} (100 bytes)...]",
+            wrong_name.display()
+        );
+        assert!(
+            parse_todo_tool_output_with_spill_dir(&truncated_wrong_name, Some(&allowed)).is_none(),
+            "non todo-*.txt file must be rejected"
+        );
+
+        let wrong_ext = allowed.join("todo-123-abcd.json");
+        std::fs::write(&wrong_ext, full).expect("write non-txt file");
+        let truncated_wrong_ext = format!(
+            "[...full output saved to {} (100 bytes)...]",
+            wrong_ext.display()
+        );
+        assert!(
+            parse_todo_tool_output_with_spill_dir(&truncated_wrong_ext, Some(&allowed)).is_none(),
+            "non .txt file must be rejected"
+        );
+    }
+
+    #[gpui::test]
+    fn mcp_todo_tool_is_recognized_hidden_and_overridden_by_authoritative_state(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "mcp-todo-sync".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            let mut todos = Vec::new();
+            for i in 0..21 {
+                todos.push(serde_json::json!({
+                    "id": format!("t-{i}"),
+                    "content": format!("Task {i}"),
+                    "status": if i < 17 { "completed" } else { "pending" }
+                }));
+            }
+            let raw = format!(
+                "[tool timing: start=1 finish=2 duration=1ms] {}",
+                serde_json::Value::Array(todos)
+            );
+            panel.items.push(Item::Tool {
+                call_id: "call-1".into(),
+                name: "mcp_ide-tools_todo".into(),
+                input: "{}".into(),
+                output: raw,
+                done: true,
+                error: None,
+            });
+
+            // 1. Recognized in latest_todo_payload & latest_todo_progress
+            let payload = panel.latest_todo_payload().expect("mcp todo parsed");
+            assert_eq!(payload.todos.len(), 21);
+            assert!(pinned_todo::has_active_todos(&payload.todos));
+            assert_eq!(panel.latest_todo_progress(), Some((17, 21)));
+
+            // 2. Hidden from transcript rows
+            let rows = panel.transcript_render_rows_with_display(&crate::config::DisplayConfig::default());
+            assert!(
+                rows.is_empty(),
+                "mcp_ide-tools_todo raw tool row must be hidden from transcript"
+            );
+
+            // 3. Authoritative TodoSnapshot with all 21 completed overrides stale 17/21
+            let all_completed = jcode_sdk::todo::TodoSnapshot {
+                todos: (0..21)
+                    .map(|i| jcode_sdk::todo::TodoItem {
+                        id: format!("t-{i}"),
+                        content: format!("Task {i}"),
+                        status: "completed".into(),
+                        priority: "medium".into(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            panel.todo_state_received(Some(all_completed), cx);
+            // Appending a subsequent assistant message must not revert to stale 17/21.
+            panel.items.push(Item::Assistant("All done!".into()));
+            let after = panel.latest_todo_payload().expect("authoritative payload retained");
+            assert!(!pinned_todo::has_active_todos(&after.todos));
+            assert_eq!(panel.latest_todo_progress(), Some((21, 21)));
+        });
+    }
+
+    #[test]
+    fn extract_spilled_output_path_preserves_parentheses_in_directories() {
+        let marker = r#"[tool timing: start=1 finish=2 duration=1ms] [{"id":"1"...
+
+...[omitted 120 chars; full output saved to C:\Users\Alice (work)\.jcode\tool-outputs\todo-123-abcd.txt (4096 bytes). Use read tool with offset/limit to inspect targeted sections]...
+
+]"#;
+        assert_eq!(
+            extract_spilled_output_path(marker),
+            Some(r#"C:\Users\Alice (work)\.jcode\tool-outputs\todo-123-abcd.txt"#)
+        );
+    }
+
+    #[gpui::test]
+    fn authoritative_todo_same_payload_reapplies_and_tracks_item_shifts(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "auth-todo-shifts".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            let snap_done = jcode_sdk::todo::TodoSnapshot {
+                todos: vec![jcode_sdk::todo::TodoItem {
+                    id: "1".into(),
+                    content: "Done".into(),
+                    status: "completed".into(),
+                    priority: "medium".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            panel.apply_authoritative_todo(&snap_done, cx);
+            let v1 = panel.authoritative_todo_version;
+            assert_eq!(panel.latest_todo_progress(), Some((1, 1)));
+
+            // Push a newer pending todo card that overrides the authoritative state.
+            panel.items.push(Item::Todos(TodoCardPayload {
+                todos: vec![TodoCardItem {
+                    content: "New pending".into(),
+                    status: "pending".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }));
+            assert_eq!(panel.latest_todo_progress(), Some((0, 1)));
+
+            // Re-applying the same payload with a new `seen_todo_end` must bump version
+            // and take precedence again instead of early-returning.
+            panel.apply_authoritative_todo(&snap_done, cx);
+            assert!(panel.authoritative_todo_version > v1);
+            assert_eq!(panel.latest_todo_progress(), Some((1, 1)));
+
+            // Prepending history shifts `seen_todo_end` forward.
+            let prev_end = panel.authoritative_todo.as_ref().unwrap().0;
+            panel.history_loaded = false;
+            panel.load_history(
+                vec![jcode_sdk::HistoryMessage {
+                    role: "user".into(),
+                    content: "earlier".into(),
+                    response_stats: None,
+                    tool: None,
+                }],
+                Vec::new(),
+                cx,
+            );
+            assert_eq!(panel.authoritative_todo.as_ref().unwrap().0, prev_end + 1);
+
+            // Draining provisional items shifts `seen_todo_end` backward.
+            panel.provisional_items = 1;
+            let _ = panel.adopt_authoritative_over_provisional(&[]);
+            assert_eq!(panel.authoritative_todo.as_ref().unwrap().0, prev_end);
+
+            // `/cls` clears authoritative_todo and invalidates caches.
+            let v_before_cls = panel.authoritative_todo_version;
+            assert!(panel.handle_slash_command("/cls", cx));
+            assert!(panel.authoritative_todo.is_none());
+            assert!(panel.authoritative_todo_version > v_before_cls);
+            assert_eq!(panel.latest_todo_progress(), None);
+        });
     }
 
     #[test]
