@@ -673,3 +673,40 @@ fn turn_done_with_ready_auto_poke_reports_awaiting_todo_state(cx: &mut gpui::Tes
         assert!(p.awaiting_todo_state());
     });
 }
+
+#[gpui::test]
+fn cls_clears_awaiting_auto_poke_so_discarded_reply_does_not_block_future_checks(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (panel, commands) = panel(cx);
+    panel.update(cx, |p, cx| {
+        p.submit_or_queue("build".into(), vec![], false, cx);
+        turn_done(p, cx);
+    });
+    cx.run_until_parked();
+    assert!(asked_for_state(&drain(&commands)));
+
+    panel.update(cx, |p, cx| {
+        assert!(p.prompt_queue.auto_poke.awaiting_state.is_some());
+        assert!(p.handle_slash_command("/cls", cx));
+        assert!(p.prompt_queue.auto_poke.awaiting_state.is_none());
+        assert!(!p.awaiting_todo_state());
+        // Start a new turn and request a new auto-poke while the pre-`/cls`
+        // reply is still in flight.
+        p.submit_or_queue("retry".into(), vec![], false, cx);
+        turn_done(p, cx);
+    });
+    cx.run_until_parked();
+    assert!(asked_for_state(&drain(&commands)));
+
+    panel.update(cx, |p, cx| {
+        // Stale Discarded reply must not clear the new awaiting_state.
+        let awaiting_before = p.prompt_queue.auto_poke.awaiting_state;
+        assert!(awaiting_before.is_some());
+        p.todo_state_received(snapshot(vec![item("old", "completed")]), cx);
+        assert_eq!(p.prompt_queue.auto_poke.awaiting_state, awaiting_before);
+        // The fresh reply settles normally and clears awaiting_state.
+        p.todo_state_received(snapshot(vec![item("new", "completed")]), cx);
+        assert!(p.prompt_queue.auto_poke.awaiting_state.is_none());
+    });
+}

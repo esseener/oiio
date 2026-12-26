@@ -635,6 +635,14 @@ impl gpui::EventEmitter<AccountsPanelClosed> for Panel {}
 
 impl gpui::EventEmitter<OpenModelProvidersSettings> for Panel {}
 
+const MAX_PENDING_TODO_STATE_REQUESTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingTodoStateRequest {
+    Active(usize),
+    Discarded,
+}
+
 pub struct Panel {
     pub preview_state: Option<PreviewState>,
     /// Scripted onboarding replay: real rendering and motion, never sounds.
@@ -823,6 +831,12 @@ pub struct Panel {
     /// Monotonic counter bumped whenever `authoritative_todo` changes so derived
     /// chrome caches invalidate without mutating `self.items`.
     authoritative_todo_version: u64,
+    /// FIFO queue of `seen_todo_end` indices captured when each
+    /// `Command::TodoState` request was sent, so out-of-order responses never
+    /// suppress newer `ToolDone(todo)` items that arrived in the meantime.
+    /// Entries marked `Discarded` correspond to requests invalidated by `/cls`
+    /// while still in flight.
+    pending_todo_state_ends: VecDeque<PendingTodoStateRequest>,
     todos_expanded: bool,
     /// Live tool timing: start instants while running, final durations after.
     tool_started: HashMap<String, Instant>,
@@ -1344,6 +1358,7 @@ impl Panel {
             todo_progress: Default::default(),
             authoritative_todo: None,
             authoritative_todo_version: 0,
+            pending_todo_state_ends: VecDeque::new(),
             todos_expanded: false,
             tool_started: HashMap::new(),
             tool_durations: HashMap::new(),
@@ -2570,6 +2585,10 @@ impl Panel {
                     self.startup_layout = None;
                     self.image_pane_selected = None;
                     self.items.clear();
+                    for req in &mut self.pending_todo_state_ends {
+                        *req = PendingTodoStateRequest::Discarded;
+                    }
+                    self.clear_awaiting_auto_poke();
                     if self.authoritative_todo.take().is_some() {
                         self.authoritative_todo_version =
                             self.authoritative_todo_version.wrapping_add(1);
@@ -2789,13 +2808,33 @@ impl Panel {
         self.authoritative_todo.is_some()
     }
 
+    pub(crate) fn note_todo_state_requested(&mut self) {
+        if self.pending_todo_state_ends.len() >= MAX_PENDING_TODO_STATE_REQUESTS {
+            self.pending_todo_state_ends.pop_front();
+        }
+        let seen_todo_end = self.latest_todo_item_index().map_or(0, |index| index + 1);
+        self.pending_todo_state_ends
+            .push_back(PendingTodoStateRequest::Active(seen_todo_end));
+    }
+
+    #[cfg(test)]
     pub(crate) fn apply_authoritative_todo(
         &mut self,
         snapshot: &jcode_sdk::todo::TodoSnapshot,
         cx: &mut Context<Self>,
     ) {
+        self.apply_authoritative_todo_at(snapshot, None, cx);
+    }
+
+    pub(crate) fn apply_authoritative_todo_at(
+        &mut self,
+        snapshot: &jcode_sdk::todo::TodoSnapshot,
+        seen_todo_end: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
         let payload = todo_payload_from_snapshot(snapshot);
-        let seen_todo_end = self.latest_todo_item_index().map_or(0, |index| index + 1);
+        let seen_todo_end =
+            seen_todo_end.unwrap_or_else(|| self.latest_todo_item_index().map_or(0, |index| index + 1));
         if let Some((prev_end, prev_payload)) = &self.authoritative_todo
             && *prev_end == seen_todo_end
             && *prev_payload == payload
@@ -3060,14 +3099,27 @@ impl Panel {
                     user_ordinal += 1;
                 }
                 "assistant" => {
-                    if !message.content.trim().is_empty() {
-                        items.push(Item::Assistant(message.content));
-                    }
+                    Self::push_assistant_history_items(message.content, &mut items);
                     if let Some(stats) = message.response_stats {
                         let stats: response_stats::ResponseStats = stats.into();
                         if !stats.is_empty() {
                             items.push(Item::ResponseStats(stats));
                         }
+                    }
+                }
+                "tool" => {
+                    if let Some(tool) = message.tool
+                        && tool.name != jcode_sdk::api::inline_html::NAME
+                        && !tool.id.is_empty()
+                    {
+                        items.push(Item::Tool {
+                            call_id: tool.id,
+                            name: tool.name,
+                            input: tool.input.to_string(),
+                            output: message.content,
+                            done: true,
+                            error: None,
+                        });
                     }
                 }
                 _ => {}
@@ -3085,6 +3137,104 @@ impl Panel {
                 .map(|image| Item::Image(TranscriptImage::from_rendered(image))),
         );
         items
+    }
+
+    /// Split persisted assistant history into `Item::Reasoning` and
+    /// `Item::Assistant` rows in original order while leaving fenced code
+    /// blocks untouched.
+    fn push_assistant_history_items(content: String, items: &mut Vec<Item>) {
+        if content.trim().is_empty() {
+            return;
+        }
+        let mut lines = content.split_inclusive('\n').peekable();
+        let mut buffer = String::new();
+        let mut saw_reasoning = false;
+        let mut fence: Option<(u8, usize)> = None;
+
+        let parse_fence_opening = |trimmed: &str| -> Option<(u8, usize)> {
+            let bytes = trimmed.as_bytes();
+            let marker = *bytes.first()?;
+            if marker != b'`' && marker != b'~' {
+                return None;
+            }
+            let opening_len = bytes.iter().take_while(|&&b| b == marker).count();
+            if opening_len < 3 {
+                return None;
+            }
+            let info = &trimmed[opening_len..];
+            if marker == b'`' && info.contains('`') {
+                return None;
+            }
+            Some((marker, opening_len))
+        };
+
+        let is_fence_closing = |trimmed: &str, marker: u8, opening_len: usize| -> bool {
+            let bytes = trimmed.as_bytes();
+            let closing_len = bytes.iter().take_while(|&&b| b == marker).count();
+            closing_len >= opening_len && trimmed[closing_len..].trim().is_empty()
+        };
+
+        let flush_text = |text: &mut String, items: &mut Vec<Item>| {
+            if !text.trim().is_empty() {
+                let trimmed = text.trim_matches(['\r', '\n']);
+                items.push(Item::Assistant(trimmed.to_string()));
+            }
+            text.clear();
+        };
+
+        while let Some(line) = lines.next() {
+            let line_no_nl = line.trim_end_matches(['\r', '\n']);
+            let trimmed = line_no_nl.trim_start();
+
+            if let Some((marker, opening_len)) = fence {
+                buffer.push_str(line);
+                if is_fence_closing(trimmed, marker, opening_len) {
+                    fence = None;
+                }
+                continue;
+            }
+
+            if let Some(mut reasoning) = jcode_render_core::reasoning_line_content(trimmed) {
+                saw_reasoning = true;
+                flush_text(&mut buffer, items);
+                loop {
+                    let mut ahead = lines.clone();
+                    let mut blank_lines = 0;
+                    while ahead
+                        .peek()
+                        .is_some_and(|next_line| next_line.trim().is_empty())
+                    {
+                        ahead.next();
+                        blank_lines += 1;
+                    }
+                    let Some(next) = ahead.next().and_then(|next_line| {
+                        jcode_render_core::reasoning_line_content(
+                            next_line.trim_end_matches(['\r', '\n']).trim_start(),
+                        )
+                    }) else {
+                        break;
+                    };
+                    for _ in 0..=blank_lines {
+                        lines.next();
+                        reasoning.push('\n');
+                    }
+                    reasoning.push_str(&next);
+                }
+                items.push(Item::Reasoning(reasoning));
+                continue;
+            }
+
+            if let Some(opened) = parse_fence_opening(trimmed) {
+                fence = Some(opened);
+            }
+            buffer.push_str(line);
+        }
+
+        if !saw_reasoning {
+            items.push(Item::Assistant(content));
+        } else {
+            flush_text(&mut buffer, items);
+        }
     }
 
     /// Paint the locally persisted transcript while the runtime attaches.
@@ -3179,6 +3329,11 @@ impl Panel {
         if let Some((seen_todo_end, _)) = &mut self.authoritative_todo {
             *seen_todo_end = seen_todo_end.saturating_sub(count);
         }
+        for req in &mut self.pending_todo_state_ends {
+            if let PendingTodoStateRequest::Active(end) = req {
+                *end = end.saturating_sub(count);
+            }
+        }
         self.remap_prompt_rows(|index| index.checked_sub(count));
         self.expanded_prompts.clear();
         false
@@ -3263,6 +3418,11 @@ impl Panel {
         self.remap_prompt_rows(|index| Some(index + history_len));
         if let Some((seen_todo_end, _)) = &mut self.authoritative_todo {
             *seen_todo_end = seen_todo_end.saturating_add(history_len);
+        }
+        for req in &mut self.pending_todo_state_ends {
+            if let PendingTodoStateRequest::Active(end) = req {
+                *end = end.saturating_add(history_len);
+            }
         }
         items.append(&mut existing);
         self.image_pane_selected = None;
@@ -3999,17 +4159,8 @@ impl Panel {
 
     fn compute_todo_progress(&self) -> Option<(usize, usize)> {
         let payload = self.latest_todo_payload()?;
-        if payload.todos.is_empty() {
-            return None;
-        }
-        Some((
-            payload
-                .todos
-                .iter()
-                .filter(|todo| jcode_sdk::todo::todo_status_is_completed(&todo.status))
-                .count(),
-            payload.todos.len(),
-        ))
+        let (done, total) = pinned_todo::pinned_progress(&payload.todos);
+        (total > 0).then_some((done, total))
     }
 
     pub fn message_failed(&mut self, message: String, cx: &mut Context<Self>) {
@@ -7871,6 +8022,26 @@ fn extract_spilled_output_path(output: &str) -> Option<&str> {
     (!path.is_empty()).then_some(path)
 }
 
+fn is_spilled_todo_file_name(file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".txt") else {
+        return false;
+    };
+    let Some((prefix_with_ts, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    let Some((tool_name, timestamp)) = prefix_with_ts.rsplit_once('-') else {
+        return false;
+    };
+    if timestamp.is_empty()
+        || hash.is_empty()
+        || !timestamp.bytes().all(|b| b.is_ascii_digit())
+        || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    is_todo_tool_name(tool_name)
+}
+
 fn read_spilled_todo_output_in_dir(
     output: &str,
     allowed_dir: &std::path::Path,
@@ -7888,9 +8059,7 @@ fn read_spilled_todo_output_in_dir(
         return None;
     }
     let file_name = canonical.file_name()?.to_str()?;
-    let allowed_prefix =
-        file_name.starts_with("todo-") || file_name.starts_with("mcp_ide-tools_todo-");
-    if !allowed_prefix || !file_name.ends_with(".txt") {
+    if !is_spilled_todo_file_name(file_name) {
         return None;
     }
     let file = std::fs::File::open(&canonical).ok()?;
@@ -11905,6 +12074,466 @@ Goals: []"#,
             assert!(panel.authoritative_todo_version > v_before_cls);
             assert_eq!(panel.latest_todo_progress(), None);
         });
+    }
+
+    #[gpui::test]
+    fn history_items_split_reasoning_restore_tools_and_collapse_process_group(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let reasoning_markup = format!(
+            "{}{}\nFinal **answer**.",
+            jcode_render_core::reasoning_line_markup("Checking history replay"),
+            jcode_render_core::reasoning_line_markup("Inspecting tool rows"),
+        );
+        let messages = vec![
+            jcode_sdk::HistoryMessage {
+                role: "user".into(),
+                content: "Inspect this".into(),
+                response_stats: None,
+                tool: None,
+            },
+            jcode_sdk::HistoryMessage {
+                role: "assistant".into(),
+                content: reasoning_markup,
+                response_stats: None,
+                tool: None,
+            },
+            jcode_sdk::HistoryMessage {
+                role: "tool".into(),
+                content: "file contents".into(),
+                response_stats: None,
+                tool: Some(jcode_sdk::HistoryTool {
+                    id: "call-read".into(),
+                    name: "read".into(),
+                    input: serde_json::json!({"path": "src/lib.rs"}),
+                }),
+            },
+            jcode_sdk::HistoryMessage {
+                role: "tool".into(),
+                content: r#"[{"id":"1","content":"Task","status":"completed"}]"#.into(),
+                response_stats: None,
+                tool: Some(jcode_sdk::HistoryTool {
+                    id: "call-todo".into(),
+                    name: "todo".into(),
+                    input: serde_json::json!({}),
+                }),
+            },
+        ];
+        let items = Panel::history_items(messages, Vec::new());
+        assert_eq!(items.len(), 5);
+        assert!(matches!(&items[0], Item::User(text) if text == "Inspect this"));
+        assert!(matches!(
+            &items[1],
+            Item::Reasoning(text)
+                if text == "Checking history replay\nInspecting tool rows"
+        ));
+        assert!(matches!(&items[2], Item::Assistant(text) if text == "Final **answer**."));
+        assert!(matches!(
+            &items[3],
+            Item::Tool { call_id, name, done: true, error: None, .. }
+                if call_id == "call-read" && name == "read"
+        ));
+        assert!(matches!(
+            &items[4],
+            Item::Tool { call_id, name, done: true, error: None, .. }
+                if call_id == "call-todo" && name == "todo"
+        ));
+
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "history-collapse".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, _| {
+            *panel.items = items;
+            let mut display = crate::config::DisplayConfig::default();
+            display.collapse_process = true;
+            display.thinking_display = crate::config::ThinkingDisplay::Full;
+            let rows = panel.transcript_render_rows_with_display(&display);
+            assert!(
+                rows.iter().any(|row| matches!(
+                    panel.row_item(row),
+                    Item::Tool { name, .. } if name == PROCESS_GROUP_TOOL
+                )),
+                "history reasoning and tools should collapse into a ProcessGroup"
+            );
+            assert!(
+                !rows.iter().any(|row| matches!(
+                    panel.row_item(row),
+                    Item::Tool { name, .. } if name == "todo"
+                )),
+                "todo tool row must remain hidden from transcript"
+            );
+            assert!(
+                !rows.iter().any(|row| matches!(panel.row_item(row), Item::Reasoning(_))),
+                "collapsed ProcessGroup should hide reasoning rows by default"
+            );
+            assert!(
+                !rows.iter().any(|row| matches!(
+                    panel.row_item(row),
+                    Item::Tool { name, .. } if name == "read"
+                )),
+                "collapsed ProcessGroup should hide routine tool rows by default"
+            );
+        });
+    }
+
+    #[test]
+    fn history_items_keep_reasoning_markers_inside_fenced_code_blocks() {
+        let embedded = jcode_render_core::reasoning_line_markup("Not real reasoning");
+        let content = format!("```text\n{embedded}```\nAfter.");
+        let items = Panel::history_items(
+            vec![jcode_sdk::HistoryMessage {
+                role: "assistant".into(),
+                content: content.clone(),
+                response_stats: None,
+                tool: None,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], Item::Assistant(text) if text == &content));
+    }
+
+    #[gpui::test]
+    fn adopt_authoritative_over_provisional_matches_split_history_without_duplication(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "provisional-history".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        let messages = vec![
+            jcode_sdk::HistoryMessage {
+                role: "user".into(),
+                content: "Hi".into(),
+                response_stats: None,
+                tool: None,
+            },
+            jcode_sdk::HistoryMessage {
+                role: "assistant".into(),
+                content: format!(
+                    "{}Done.",
+                    jcode_render_core::reasoning_line_markup("Thinking")
+                ),
+                response_stats: None,
+                tool: None,
+            },
+            jcode_sdk::HistoryMessage {
+                role: "tool".into(),
+                content: "ok".into(),
+                response_stats: None,
+                tool: Some(jcode_sdk::HistoryTool {
+                    id: "t-1".into(),
+                    name: "bash".into(),
+                    input: serde_json::json!({"command": "echo ok"}),
+                }),
+            },
+        ];
+        panel.update(cx, |panel, _| {
+            let provisional = Panel::history_items(messages.clone(), Vec::new());
+            panel.provisional_items = provisional.len();
+            *panel.items = provisional;
+            let authoritative = Panel::history_items(messages, Vec::new());
+            assert!(panel.adopt_authoritative_over_provisional(&authoritative));
+            assert_eq!(panel.items.len(), 4);
+        });
+    }
+
+    #[gpui::test]
+    fn out_of_order_todo_state_does_not_override_newer_tool_done(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "todo-out-of-order".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            // Initial request captured while no todo items existed yet (`seen_todo_end = 0`).
+            panel.note_todo_state_requested();
+            assert_eq!(
+                panel.pending_todo_state_ends,
+                VecDeque::from([PendingTodoStateRequest::Active(0)])
+            );
+
+            // Before the response returns, a newer ToolDone(todo) arrives at index 0.
+            panel.items.push(Item::Tool {
+                call_id: "todo-new".into(),
+                name: "todo".into(),
+                input: "{}".into(),
+                output: r#"[{"id":"1","content":"Fresh","status":"pending"}]"#.into(),
+                done: true,
+                error: None,
+            });
+            assert_eq!(panel.latest_todo_progress(), Some((0, 1)));
+
+            // Stale authoritative response arrives claiming an older completed state.
+            let stale_snapshot = jcode_sdk::todo::TodoSnapshot {
+                todos: vec![jcode_sdk::todo::TodoItem {
+                    id: "1".into(),
+                    content: "Stale".into(),
+                    status: "completed".into(),
+                    priority: "medium".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            panel.todo_state_received(Some(stale_snapshot), cx);
+            assert!(panel.pending_todo_state_ends.is_empty());
+            assert_eq!(panel.authoritative_todo.as_ref().unwrap().0, 0);
+            let latest = panel.latest_todo_payload().expect("latest payload");
+            assert_eq!(latest.todos[0].content, "Fresh");
+            assert_eq!(panel.latest_todo_progress(), Some((0, 1)));
+        });
+    }
+
+    #[gpui::test]
+    fn cls_discards_in_flight_todo_state_without_affecting_new_requests(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "todo-cls-discard".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            // Request #1 is sent before `/cls`.
+            panel.note_todo_state_requested();
+            assert!(panel.handle_slash_command("/cls", cx));
+            assert_eq!(
+                panel.pending_todo_state_ends,
+                VecDeque::from([PendingTodoStateRequest::Discarded])
+            );
+
+            // Request #2 is sent after `/cls` while a new pending todo exists.
+            panel.items.push(Item::Tool {
+                call_id: "todo-after-cls".into(),
+                name: "todo".into(),
+                input: "{}".into(),
+                output: r#"[{"id":"1","content":"AfterCls","status":"pending"}]"#.into(),
+                done: true,
+                error: None,
+            });
+            panel.note_todo_state_requested();
+            assert_eq!(
+                panel.pending_todo_state_ends,
+                VecDeque::from([
+                    PendingTodoStateRequest::Discarded,
+                    PendingTodoStateRequest::Active(1),
+                ])
+            );
+
+            // Stale response for request #1 arrives and must be discarded
+            // without reviving old authoritative state or consuming request #2.
+            let stale_snapshot = jcode_sdk::todo::TodoSnapshot {
+                todos: vec![jcode_sdk::todo::TodoItem {
+                    id: "1".into(),
+                    content: "StaleBeforeCls".into(),
+                    status: "completed".into(),
+                    priority: "medium".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            panel.todo_state_received(Some(stale_snapshot), cx);
+            assert!(panel.authoritative_todo.is_none());
+            assert_eq!(
+                panel.pending_todo_state_ends,
+                VecDeque::from([PendingTodoStateRequest::Active(1)])
+            );
+            assert_eq!(panel.latest_todo_progress(), Some((0, 1)));
+
+            // Response for request #2 arrives and applies cleanly at Active(1).
+            let fresh_snapshot = jcode_sdk::todo::TodoSnapshot {
+                todos: vec![jcode_sdk::todo::TodoItem {
+                    id: "1".into(),
+                    content: "DoneAfterCls".into(),
+                    status: "completed".into(),
+                    priority: "medium".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            panel.todo_state_received(Some(fresh_snapshot), cx);
+            assert!(panel.pending_todo_state_ends.is_empty());
+            assert_eq!(panel.authoritative_todo.as_ref().unwrap().0, 1);
+            assert_eq!(panel.latest_todo_progress(), Some((1, 1)));
+        });
+    }
+
+    #[test]
+    fn history_items_follow_commonmark_fenced_code_rules() {
+        // Inline triple-backtick span at line start must NOT open a code fence.
+        let inline_then_reasoning = format!(
+            "```inline```\n{}Done.",
+            jcode_render_core::reasoning_line_markup("Still reasoning"),
+        );
+        let items = Panel::history_items(
+            vec![jcode_sdk::HistoryMessage {
+                role: "assistant".into(),
+                content: inline_then_reasoning,
+                response_stats: None,
+                tool: None,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(items.len(), 3);
+        assert!(matches!(&items[0], Item::Assistant(text) if text == "```inline```"));
+        assert!(matches!(&items[1], Item::Reasoning(text) if text == "Still reasoning"));
+        assert!(matches!(&items[2], Item::Assistant(text) if text == "Done."));
+
+        // A 4-backtick fence containing a 3-backtick line must not close early.
+        let nested_fence = format!(
+            "````markdown\n```\n{}````\nAfter.",
+            jcode_render_core::reasoning_line_markup("Inside 4-backtick fence"),
+        );
+        let items = Panel::history_items(
+            vec![jcode_sdk::HistoryMessage {
+                role: "assistant".into(),
+                content: nested_fence.clone(),
+                response_stats: None,
+                tool: None,
+            }],
+            Vec::new(),
+        );
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], Item::Assistant(text) if text == &nested_fence));
+    }
+
+    #[gpui::test]
+    fn note_todo_state_requested_after_tool_done_supersedes_completed_todo_item(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "todo-after-tool-done".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, cx| {
+            // Simulate `panel.apply(&ToolDone(todo), cx)` completing before `note_todo_state_requested()`.
+            panel.items.push(Item::Tool {
+                call_id: "todo-call-1".into(),
+                name: "todo".into(),
+                input: "{}".into(),
+                output: r#"[{"id":"1","content":"StaleItem","status":"pending"}]"#.into(),
+                done: true,
+                error: None,
+            });
+            panel.note_todo_state_requested();
+            assert_eq!(
+                panel.pending_todo_state_ends,
+                VecDeque::from([PendingTodoStateRequest::Active(1)])
+            );
+
+            let authoritative = jcode_sdk::todo::TodoSnapshot {
+                todos: vec![jcode_sdk::todo::TodoItem {
+                    id: "1".into(),
+                    content: "AuthoritativeDone".into(),
+                    status: "completed".into(),
+                    priority: "medium".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            panel.todo_state_received(Some(authoritative), cx);
+            assert_eq!(panel.authoritative_todo.as_ref().unwrap().0, 1);
+            let latest = panel.latest_todo_payload().expect("authoritative payload");
+            assert_eq!(latest.todos[0].content, "AuthoritativeDone");
+            assert_eq!(panel.latest_todo_progress(), Some((1, 1)));
+        });
+    }
+
+    #[gpui::test]
+    fn compute_todo_progress_excludes_cancelled_items(cx: &mut gpui::TestAppContext) {
+        let panel = cx.update(|cx| {
+            cx.new(|cx| {
+                Panel::new(
+                    "todo-cancelled-progress".into(),
+                    None,
+                    None,
+                    crate::harness::spawn_inert(),
+                    cx,
+                )
+            })
+        });
+        panel.update(cx, |panel, _| {
+            panel.items.push(Item::Todos(TodoCardPayload {
+                todos: vec![
+                    TodoCardItem {
+                        content: "Done".into(),
+                        status: "completed".into(),
+                        ..Default::default()
+                    },
+                    TodoCardItem {
+                        content: "Open".into(),
+                        status: "pending".into(),
+                        ..Default::default()
+                    },
+                    TodoCardItem {
+                        content: "Dropped".into(),
+                        status: "cancelled".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }));
+            assert_eq!(panel.latest_todo_progress(), Some((1, 2)));
+        });
+    }
+
+    #[test]
+    fn spilled_todo_file_name_matches_namespaced_todo_tools_only() {
+        assert!(is_spilled_todo_file_name("todo-123-abcd.txt"));
+        assert!(is_spilled_todo_file_name("mcp_ide-tools_todo-456-ef01.txt"));
+        assert!(is_spilled_todo_file_name("server__todo-789-0a1b.txt"));
+        assert!(is_spilled_todo_file_name("ns:todo-1735200000-deadbeef.txt"));
+        assert!(!is_spilled_todo_file_name("my_todo_helper-123-abcd.txt"));
+        assert!(!is_spilled_todo_file_name("bash-123-abcd.txt"));
+        assert!(!is_spilled_todo_file_name("todo-notdigits-abcd.txt"));
+        assert!(!is_spilled_todo_file_name("todo-123-nothex.txt"));
+
+        let root = tempfile::tempdir().expect("temp dir");
+        let allowed = root.path().join("tool-outputs");
+        std::fs::create_dir_all(&allowed).expect("create allowed dir");
+        let full = "[{\"id\":\"1\",\"content\":\"Namespaced\",\"status\":\"completed\"}]";
+        let ns_path = allowed.join("server__todo-789-0a1b.txt");
+        std::fs::write(&ns_path, full).expect("write namespaced spill file");
+        let truncated = format!("[...full output saved to {} (60 bytes)...]", ns_path.display());
+        let parsed = parse_todo_tool_output_with_spill_dir(&truncated, Some(&allowed))
+            .expect("namespaced todo spill file should resolve");
+        assert_eq!(parsed.todos[0].content, "Namespaced");
     }
 
     #[test]

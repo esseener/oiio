@@ -76,6 +76,10 @@ impl AutoPoke {
         }
     }
 
+    pub(super) fn clear_awaiting_state(&mut self) {
+        self.awaiting_state = None;
+    }
+
     /// A stop, failure, or cancel ends the cycle until the next local request.
     pub(super) fn stop(&mut self) {
         self.start_index = None;
@@ -284,9 +288,14 @@ impl Panel {
             return;
         }
         self.prompt_queue.auto_poke.awaiting_state = Some(check);
+        self.note_todo_state_requested();
         self.bridge.send(Command::TodoState {
             session_id: self.session_id.clone(),
         });
+    }
+
+    pub(crate) fn clear_awaiting_auto_poke(&mut self) {
+        self.prompt_queue.auto_poke.clear_awaiting_state();
     }
 
     pub(crate) fn awaiting_todo_state(&self) -> bool {
@@ -302,8 +311,13 @@ impl Panel {
         state: Option<TodoSnapshot>,
         cx: &mut Context<Self>,
     ) {
+        let requested_seen_todo_end = match self.pending_todo_state_ends.pop_front() {
+            Some(PendingTodoStateRequest::Discarded) => return,
+            Some(PendingTodoStateRequest::Active(seen_todo_end)) => Some(seen_todo_end),
+            None => None,
+        };
         if let Some(snapshot) = state.as_ref() {
-            self.apply_authoritative_todo(snapshot, cx);
+            self.apply_authoritative_todo_at(snapshot, requested_seen_todo_end, cx);
         }
         let poke = &mut self.prompt_queue.auto_poke;
         let Some(check) = poke.awaiting_state.take() else {

@@ -3082,6 +3082,7 @@ impl Workspace {
                     if slot.panel.read(cx).session_id == session_id {
                         slot.panel.update(cx, |panel, cx| {
                             panel.load_history(messages, images, cx);
+                            panel.note_todo_state_requested();
                         });
                         loaded = true;
                         break;
@@ -3125,21 +3126,17 @@ impl Workspace {
                         // than explicit RenameSession events. Refresh the list
                         // as soon as the SDK reports a successful todo write.
                         self.bridge.send(Command::RefreshSessions);
-                        self.bridge.send(Command::TodoState {
-                            session_id: session_id.clone(),
-                        });
-                        None
-                    }
-                    jcode_sdk::ApiEvent::ToolDone { name, error, .. }
-                        if crate::panel::is_swarm_tool_name(name) && error.is_none() =>
-                    {
-                        self.bridge.send(Command::TodoState {
-                            session_id: session_id.clone(),
-                        });
                         None
                     }
                     _ => None,
                 };
+                let refresh_todo_state_after_tool = matches!(
+                    &event,
+                    jcode_sdk::ApiEvent::ToolDone { name, error, .. }
+                        if error.is_none()
+                            && (crate::panel::is_todo_tool_name(name)
+                                || crate::panel::is_swarm_tool_name(name))
+                );
                 if let Some(display_title) = updated_title
                     && let Some(session) = self
                         .sessions
@@ -3158,7 +3155,13 @@ impl Workspace {
                 for slot in &self.slots {
                     if slot.panel.read(cx).session_id == session_id {
                         slot.panel.update(cx, |panel, cx| panel.apply(&event, cx));
-                        if matches!(event, jcode_sdk::ApiEvent::TurnDone { .. }) {
+                        if refresh_todo_state_after_tool {
+                            slot.panel
+                                .update(cx, |panel, _| panel.note_todo_state_requested());
+                            self.bridge.send(Command::TodoState {
+                                session_id: session_id.clone(),
+                            });
+                        } else if matches!(event, jcode_sdk::ApiEvent::TurnDone { .. }) {
                             let panel = slot.panel.read(cx);
                             if let Some(provider) = panel.provider.as_deref() {
                                 accounts::record_use(
@@ -3170,6 +3173,8 @@ impl Workspace {
                                 && (panel.has_authoritative_todo()
                                     || panel.latest_todo_progress().is_some())
                             {
+                                slot.panel
+                                    .update(cx, |panel, _| panel.note_todo_state_requested());
                                 self.bridge.send(Command::TodoState {
                                     session_id: session_id.clone(),
                                 });
