@@ -27,6 +27,7 @@ const MODEL_PICKER_MAX_HEIGHT: f32 = 280.;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OrchestrationContext {
     pub has_live_chat: bool,
+    pub main_session_id: Option<String>,
     pub model: Option<String>,
     pub provider: Option<String>,
     pub reasoning_effort: Option<String>,
@@ -53,6 +54,8 @@ pub(crate) struct OrchestrationHost {
     pub snapshot: Arc<dyn Fn(gpui::EntityId, &App) -> OrchestrationContext>,
     pub select_main_model: Arc<dyn Fn(String, &mut App)>,
     pub toggle_swarm: Arc<dyn Fn(&mut App) -> bool>,
+    /// Cancel every active swarm/session turn via the bridge without killing the host.
+    pub stop_all_swarm_workers: Arc<dyn Fn(Vec<String>, &mut App) -> usize>,
     pub open_graphvis: Arc<dyn Fn(&mut Window, &mut App)>,
     pub open_swarm_prompt: Arc<dyn Fn(&mut Window, &mut App)>,
     /// Reload every live session's model catalog through the workspace.
@@ -91,6 +94,11 @@ struct WorkflowRoleState {
 struct SwarmConfigState {
     swarm_enabled: bool,
     strict_coordinator: bool,
+    isolate_parallel_worktrees: bool,
+    auto_review: bool,
+    auto_judge: bool,
+    audit_ops_commands: bool,
+    max_worker_budget_tokens: Option<u64>,
     swarm_model: Option<String>,
     swarm_effort: String,
     swarm_root_effort: String,
@@ -102,11 +110,158 @@ struct SwarmConfigState {
     workflow_roles: Vec<WorkflowRoleState>,
 }
 
+const WORKFLOW_ROLE_ACCESS_OPTIONS: &[&str] = &["read_only", "verify", "ops", "edit"];
+const WORKER_BUDGET_OPTIONS: &[Option<u64>] = &[
+    Some(1_000_000),
+    Some(2_000_000),
+    Some(5_000_000),
+    None,
+];
+
+fn normalize_workflow_role_access(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ops" | "operator" | "controlled_ops" | "controlled-ops" => "ops".to_string(),
+        "read_only" | "readonly" | "read-only" => "read_only".to_string(),
+        "verify" | "verify_only" | "verify-only" => "verify".to_string(),
+        "edit" | "write" => "edit".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn load_orchestration_governance_from_toml(source: &str, state: &mut SwarmConfigState) {
+    let Ok(doc) = source.parse::<toml_edit::DocumentMut>() else {
+        return;
+    };
+    let Some(orch) = doc
+        .get("agents")
+        .and_then(|item| item.as_table_like())
+        .and_then(|agents| agents.get("orchestration"))
+        .and_then(|item| item.as_table_like())
+    else {
+        return;
+    };
+    if let Some(value) = orch.get("strict_coordinator").and_then(|i| i.as_bool()) {
+        state.strict_coordinator = value;
+    }
+    if let Some(value) = orch
+        .get("isolate_parallel_worktrees")
+        .and_then(|i| i.as_bool())
+    {
+        state.isolate_parallel_worktrees = value;
+    }
+    if let Some(value) = orch.get("auto_review").and_then(|i| i.as_bool()) {
+        state.auto_review = value;
+    }
+    if let Some(value) = orch.get("auto_judge").and_then(|i| i.as_bool()) {
+        state.auto_judge = value;
+    }
+    if let Some(value) = orch.get("audit_ops_commands").and_then(|i| i.as_bool()) {
+        state.audit_ops_commands = value;
+    }
+    if let Some(value) = orch
+        .get("max_worker_budget_tokens")
+        .and_then(|i| i.as_integer())
+    {
+        state.max_worker_budget_tokens = (value > 0).then_some(value as u64);
+    }
+
+    if let Some(roles_table) = orch.get("roles").and_then(|i| i.as_table_like()) {
+        for role in &mut state.workflow_roles {
+            if let Some(raw_access) = roles_table
+                .get(&role.name)
+                .and_then(|i| i.as_table_like())
+                .and_then(|t| t.get("access"))
+                .and_then(|i| i.as_str())
+            {
+                role.access = normalize_workflow_role_access(raw_access);
+            }
+        }
+    }
+}
+
+fn patch_orchestration_governance_toml(
+    source: &str,
+    state: &SwarmConfigState,
+) -> anyhow::Result<String> {
+    let mut doc = source
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| anyhow::anyhow!("解析 config.toml 失败：{error}"))?;
+    if !doc.contains_key("agents") {
+        doc["agents"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let agents = doc["agents"]
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("config.toml 的 [agents] 不是表"))?;
+    if !agents.contains_key("orchestration") {
+        agents["orchestration"] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    let orch = agents["orchestration"]
+        .as_table_mut()
+        .ok_or_else(|| anyhow::anyhow!("config.toml 的 [agents.orchestration] 不是表"))?;
+
+    orch["strict_coordinator"] = toml_edit::value(state.strict_coordinator);
+    orch["isolate_parallel_worktrees"] = toml_edit::value(state.isolate_parallel_worktrees);
+    orch["auto_review"] = toml_edit::value(state.auto_review);
+    orch["auto_judge"] = toml_edit::value(state.auto_judge);
+    orch["audit_ops_commands"] = toml_edit::value(state.audit_ops_commands);
+    match state.max_worker_budget_tokens {
+        None | Some(0) => {
+            // Persist 0 as an explicit "unlimited" sentinel so oiio_defaults
+            // does not re-seed the default 2M cap on the next restart.
+            orch["max_worker_budget_tokens"] = toml_edit::value(0i64);
+        }
+        Some(tokens) => {
+            orch["max_worker_budget_tokens"] = toml_edit::value(tokens.min(i64::MAX as u64) as i64);
+        }
+    }
+
+    if !state.workflow_roles.is_empty() {
+        if !orch.contains_key("roles") {
+            orch["roles"] = toml_edit::Item::Table(toml_edit::Table::new());
+        }
+        if let Some(roles_table) = orch["roles"].as_table_mut() {
+            for role in &state.workflow_roles {
+                if !roles_table.contains_key(&role.name) {
+                    roles_table[&role.name] = toml_edit::Item::Table(toml_edit::Table::new());
+                }
+                if let Some(entry) = roles_table[&role.name].as_table_mut() {
+                    entry["access"] = toml_edit::value(normalize_workflow_role_access(&role.access));
+                }
+            }
+        }
+    }
+
+    let rendered = doc.to_string();
+    rendered
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|error| anyhow::anyhow!("校验更新后的 config.toml 失败：{error}"))?;
+    Ok(rendered)
+}
+
+fn write_config_toml_atomically(path: &std::path::Path, content: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("config.toml");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp_path, content)?;
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
 impl SwarmConfigState {
     fn fixture() -> Self {
         Self {
             swarm_enabled: true,
             strict_coordinator: true,
+            isolate_parallel_worktrees: true,
+            auto_review: true,
+            auto_judge: false,
+            audit_ops_commands: true,
+            max_worker_budget_tokens: Some(2_000_000),
             swarm_model: None,
             swarm_effort: "low".into(),
             swarm_root_effort: "high".into(),
@@ -125,9 +280,18 @@ impl SwarmConfigState {
             return Self::fixture();
         }
         let cfg = jcode_base::config::Config::load();
-        Self {
+        let mut state = Self {
             swarm_enabled: cfg.features.swarm,
             strict_coordinator: cfg.agents.orchestration.strict_coordinator,
+            isolate_parallel_worktrees: cfg.agents.orchestration.isolate_parallel_worktrees,
+            auto_review: cfg.agents.orchestration.auto_review,
+            auto_judge: cfg.agents.orchestration.auto_judge,
+            audit_ops_commands: cfg.agents.orchestration.audit_ops_commands,
+            max_worker_budget_tokens: cfg
+                .agents
+                .orchestration
+                .max_worker_budget_tokens
+                .filter(|&value| value > 0),
             swarm_model: cfg.agents.swarm_model.clone(),
             swarm_effort: cfg.agents.swarm_effort.clone().unwrap_or_else(|| "low".into()),
             swarm_root_effort: cfg.agents.root_effort_for_swarm().to_string(),
@@ -145,11 +309,16 @@ impl SwarmConfigState {
                     name: name.clone(),
                     model: role.model.clone(),
                     effort: role.effort.clone(),
-                    access: role.access.as_str().to_string(),
+                    access: normalize_workflow_role_access(role.access.as_str()),
                     description: role.description.clone(),
                 })
                 .collect(),
+        };
+        let config_path = crate::config::path();
+        if let Ok(source) = std::fs::read_to_string(&config_path) {
+            load_orchestration_governance_from_toml(&source, &mut state);
         }
+        state
     }
 
     /// Persist the settings. Tests and screenshots are pure in-memory.
@@ -157,9 +326,16 @@ impl SwarmConfigState {
         if cfg!(test) || crate::harness::screenshot_mode() {
             return Ok(());
         }
+        let config_path = crate::config::path();
         let mut cfg = jcode_base::config::Config::load_for_update()?;
         cfg.features.swarm = self.swarm_enabled;
         cfg.agents.orchestration.strict_coordinator = self.strict_coordinator;
+        cfg.agents.orchestration.auto_review = self.auto_review;
+        cfg.agents.orchestration.auto_judge = self.auto_judge;
+        cfg.agents.orchestration.isolate_parallel_worktrees = self.isolate_parallel_worktrees;
+        cfg.agents.orchestration.audit_ops_commands = self.audit_ops_commands;
+        cfg.agents.orchestration.max_worker_budget_tokens =
+            Some(self.max_worker_budget_tokens.unwrap_or(0));
         cfg.agents.swarm_model = self.swarm_model.clone();
         cfg.agents.swarm_root_effort = Some(self.swarm_root_effort.clone());
         cfg.agents.swarm_effort = Some(self.swarm_effort.clone());
@@ -184,7 +360,14 @@ impl SwarmConfigState {
                 )
             })
             .collect();
-        cfg.save()
+        cfg.save()?;
+
+        // Losslessly preserve comments, unknown keys, explicit false flags, and the
+        // max_worker_budget_tokens = 0 unlimited sentinel across config.toml updates.
+        let source = std::fs::read_to_string(&config_path).unwrap_or_default();
+        let patched = patch_orchestration_governance_toml(&source, self)?;
+        write_config_toml_atomically(&config_path, &patched)?;
+        Ok(())
     }
 
     fn model(&self, role: AgentRole) -> Option<&String> {
@@ -226,6 +409,16 @@ impl SwarmConfigState {
             .find(|role| role.name == name)
         {
             role.effort = effort.map(str::to_string);
+        }
+    }
+
+    fn set_workflow_role_access(&mut self, name: &str, access: &str) {
+        if let Some(role) = self
+            .workflow_roles
+            .iter_mut()
+            .find(|role| role.name == name)
+        {
+            role.access = normalize_workflow_role_access(access);
         }
     }
 }
@@ -297,6 +490,7 @@ struct Runtime {
     models_refresh_notice: Option<Notice>,
     role_usage_hours: u64,
     role_usage: Vec<jcode_base::role_usage::RoleUsageSummary>,
+    swarm_worker_ids: HashSet<String>,
 }
 
 impl Default for Runtime {
@@ -320,6 +514,7 @@ impl Default for Runtime {
             models_refresh_notice: None,
             role_usage_hours: initial_hours,
             role_usage: load_role_usage(initial_hours),
+            swarm_worker_ids: HashSet::new(),
         }
     }
 }
@@ -353,13 +548,20 @@ fn format_cost_nanos(nanos: u64) -> String {
 }
 
 fn role_display_name(role: &str) -> &'static str {
-    match role {
+    match role.trim().to_ascii_lowercase().as_str() {
         "coordinator" | "conductor" => crate::tr("Coordinator"),
         "builder" => crate::tr("Builder"),
         "reviewer" => crate::tr("Reviewer"),
         "scout" => crate::tr("Scout"),
         "oracle" => crate::tr("Oracle"),
         "judge" => crate::tr("Judge"),
+        "operator" | "ops" => {
+            if jcode_desktop_i18n::is_zh() {
+                "受控运维"
+            } else {
+                "Operator"
+            }
+        }
         "single" => crate::tr("Single agent"),
         _ => "",
     }
@@ -440,12 +642,19 @@ impl Panel {
             cx.spawn(async move |this, cx| {
                 let mut tick = 0u32;
                 loop {
-                    let sessions = cx
+                    let (sessions, worker_ids) = cx
                         .background_executor()
-                        .spawn(async { crate::harness::live_sessions() })
+                        .spawn(async {
+                            (
+                                crate::harness::live_sessions(),
+                                crate::harness::active_swarm_worker_session_ids(),
+                            )
+                        })
                         .await;
                     if this
-                        .update(cx, |panel, cx| panel.set_live_sessions(sessions, cx))
+                        .update(cx, |panel, cx| {
+                            panel.set_live_sessions_and_workers(sessions, worker_ids, cx)
+                        })
                         .is_err()
                     {
                         break;
@@ -515,6 +724,7 @@ impl Panel {
                 models_refresh_notice: None,
                 role_usage_hours: 24,
                 role_usage: load_role_usage(24),
+                swarm_worker_ids: HashSet::new(),
             },
         );
         panel
@@ -592,6 +802,7 @@ impl Panel {
         });
         OrchestrationContext {
             has_live_chat: true,
+            main_session_id: Some(self.session_id.clone()),
             model: self.model.clone(),
             provider: self.provider.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
@@ -675,10 +886,27 @@ impl Panel {
     }
 
     pub(crate) fn set_live_sessions(&mut self, sessions: Vec<LiveSession>, cx: &mut Context<Self>) {
+        self.set_live_sessions_and_workers(sessions, HashSet::new(), cx);
+    }
+
+    pub(crate) fn set_live_sessions_and_workers(
+        &mut self,
+        sessions: Vec<LiveSession>,
+        swarm_worker_ids: HashSet<String>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(state) = self.orchestration.as_mut() else {
             return;
         };
-        if !state.loaded || state.sessions != sessions {
+        let workers_changed = update_runtime(cx.entity_id(), |runtime| {
+            if runtime.swarm_worker_ids != swarm_worker_ids {
+                runtime.swarm_worker_ids = swarm_worker_ids;
+                true
+            } else {
+                false
+            }
+        });
+        if !state.loaded || state.sessions != sessions || workers_changed {
             state.sessions = sessions;
             state.loaded = true;
             cx.notify();
@@ -722,6 +950,42 @@ impl Panel {
     fn toggle_strict_coordinator(&mut self, cx: &mut Context<Self>) {
         self.apply_config_change(cx, |config| {
             config.strict_coordinator = !config.strict_coordinator;
+        });
+    }
+
+    fn toggle_isolate_parallel_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, |config| {
+            config.isolate_parallel_worktrees = !config.isolate_parallel_worktrees;
+        });
+    }
+
+    fn toggle_auto_review(&mut self, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, |config| {
+            config.auto_review = !config.auto_review;
+        });
+    }
+
+    fn toggle_auto_judge(&mut self, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, |config| {
+            config.auto_judge = !config.auto_judge;
+        });
+    }
+
+    fn toggle_audit_ops_commands(&mut self, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, |config| {
+            config.audit_ops_commands = !config.audit_ops_commands;
+        });
+    }
+
+    fn set_max_worker_budget_tokens(&mut self, tokens: Option<u64>, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, move |config| {
+            config.max_worker_budget_tokens = tokens;
+        });
+    }
+
+    fn set_workflow_role_access(&mut self, role_name: String, access: &'static str, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, move |config| {
+            config.set_workflow_role_access(&role_name, access);
         });
     }
 
@@ -971,7 +1235,17 @@ impl Panel {
         let runtime = self.current_runtime(cx);
         let host = runtime.host.clone();
         let context = current_context(host.as_ref(), cx.entity_id(), cx);
-        let running = state.sessions.iter().filter(|s| s.running).count();
+        let running = state
+            .sessions
+            .iter()
+            .filter(|s| s.running && !s.session_id.trim().is_empty())
+            .count();
+        let stop_target_ids = emergency_stop_worker_ids(
+            &state.sessions,
+            &runtime.swarm_worker_ids,
+            context.main_session_id.as_deref(),
+        );
+        let stop_count = stop_target_ids.len();
         let config = &runtime.config;
         let picking_role = runtime.picking_role;
         let picking_workflow_role = runtime.picking_workflow_role.clone();
@@ -1002,6 +1276,68 @@ impl Panel {
 
         let graph_action = host.as_ref().map(|host| host.open_graphvis.clone());
         let prompt_action = host.as_ref().map(|host| host.open_swarm_prompt.clone());
+        let stop_action = host.as_ref().map(|host| host.stop_all_swarm_workers.clone());
+        let emergency_stop = {
+            let active = stop_count > 0 && stop_action.is_some();
+            let label = if stop_count > 0 {
+                if jcode_desktop_i18n::is_zh() {
+                    format!("一键急停集群 ({stop_count})")
+                } else {
+                    format!("Stop cluster ({stop_count})")
+                }
+            } else if jcode_desktop_i18n::is_zh() {
+                "当前无运行中节点".to_string()
+            } else {
+                "No running nodes".to_string()
+            };
+            let mut pill = div()
+                .id("orchestration-emergency-stop")
+                .debug_selector(|| "orchestration-emergency-stop".into())
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .rounded_full()
+                .bg(if active { theme.ERROR_BG } else { theme.PANEL_BG })
+                .text_color(if active { theme.ERROR } else { theme.TEXT_FAINT })
+                .text_size(crate::ui_scale::px(11.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .child(label);
+            if active {
+                let stop_action = stop_action.expect("checked above");
+                let weak_panel = weak_panel.clone();
+                let stop_target_ids = stop_target_ids.clone();
+                pill = pill
+                    .cursor_pointer()
+                    .hover(|el| el.opacity(0.85))
+                    .on_click(move |_event, _window, cx| {
+                        let count = stop_action(stop_target_ids.clone(), cx);
+                        let notice = Notice {
+                            ok: count > 0,
+                            text: if jcode_desktop_i18n::is_zh() {
+                                if count > 0 {
+                                    format!("已向 {count} 个运行中集群节点发送急停取消指令")
+                                } else {
+                                    "当前没有可急停的运行中集群节点".to_string()
+                                }
+                            } else if count > 0 {
+                                format!("Sent cancel signal to {count} running cluster node(s)")
+                            } else {
+                                "No running cluster nodes to stop".to_string()
+                            },
+                        };
+                        update_runtime(self_id, |runtime| {
+                            runtime.main_notice = Some(notice);
+                        });
+                        let _ = weak_panel.update(cx, |_, cx| cx.notify());
+                        cx.stop_propagation();
+                    });
+            }
+            pill
+        };
         let header = div()
             .debug_selector(|| "orchestration-header".into())
             .flex()
@@ -1047,6 +1383,7 @@ impl Panel {
                             .items_center()
                             .gap_2()
                             .flex_wrap()
+                            .child(emergency_stop)
                             .child(header_button(
                                 "orchestration-open-graphvis",
                                 crate::tr("Swarm graph"),
@@ -1678,33 +2015,78 @@ impl Panel {
         }
 
         let strict_on = config.strict_coordinator;
-        let strict_toggle = div()
-            .id("orchestration-strict-coordinator")
-            .debug_selector(|| "orchestration-strict-coordinator".into())
-            .flex_none()
-            .px(px(10.))
-            .py(px(4.))
-            .rounded_full()
-            .bg(if strict_on {
-                theme.ACCENT_DIM
-            } else {
-                theme.PANEL_BG
-            })
-            .text_color(if strict_on {
-                theme.ACCENT
-            } else {
-                theme.TEXT_DIM
-            })
-            .text_size(crate::ui_scale::px(11.))
-            .cursor_pointer()
-            .hover(|el| {
-                el.bg(Theme::global().ACCENT_DIM)
-                    .text_color(Theme::global().ACCENT)
-            })
-            .on_click(cx.listener(|this, _event, _window, cx| {
+        let strict_toggle = governance_toggle_pill(
+            "orchestration-strict-coordinator",
+            strict_on,
+            cx.listener(|this, _event, _window, cx| {
                 this.toggle_strict_coordinator(cx);
-            }))
-            .child(crate::tr(if strict_on { "Enabled" } else { "Disabled" }));
+            }),
+        );
+        let isolate_worktrees_toggle = governance_toggle_pill(
+            "orchestration-isolate-parallel-worktrees",
+            config.isolate_parallel_worktrees,
+            cx.listener(|this, _event, _window, cx| {
+                this.toggle_isolate_parallel_worktrees(cx);
+            }),
+        );
+        let auto_review_toggle = governance_toggle_pill(
+            "orchestration-auto-review",
+            config.auto_review,
+            cx.listener(|this, _event, _window, cx| {
+                this.toggle_auto_review(cx);
+            }),
+        );
+        let auto_judge_toggle = governance_toggle_pill(
+            "orchestration-auto-judge",
+            config.auto_judge,
+            cx.listener(|this, _event, _window, cx| {
+                this.toggle_auto_judge(cx);
+            }),
+        );
+        let audit_ops_toggle = governance_toggle_pill(
+            "orchestration-audit-ops-commands",
+            config.audit_ops_commands,
+            cx.listener(|this, _event, _window, cx| {
+                this.toggle_audit_ops_commands(cx);
+            }),
+        );
+        let mut budget_group = div().flex().flex_wrap().items_center().gap(px(4.));
+        for (index, option) in WORKER_BUDGET_OPTIONS.iter().enumerate() {
+            let option = *option;
+            let selected = match option {
+                None | Some(0) => config.max_worker_budget_tokens.is_none_or(|v| v == 0),
+                Some(v) => config.max_worker_budget_tokens == Some(v),
+            };
+            let label = worker_budget_label(option);
+            let debug_suffix = worker_budget_debug_suffix(option);
+            let pill = div()
+                .id(("orchestration-worker-budget", index))
+                .debug_selector(move || format!("orchestration-worker-budget-{debug_suffix}"))
+                .px_2()
+                .py(px(2.5))
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(crate::ui_scale::px(11.))
+                .bg(if selected {
+                    theme.ACCENT_DIM
+                } else {
+                    theme.PANEL_BG
+                })
+                .text_color(if selected {
+                    theme.ACCENT
+                } else {
+                    theme.TEXT_DIM
+                })
+                .hover(|el| {
+                    el.bg(Theme::global().ACCENT_DIM)
+                        .text_color(Theme::global().ACCENT)
+                })
+                .on_click(cx.listener(move |this, _event, _window, cx| {
+                    this.set_max_worker_budget_tokens(option, cx);
+                }))
+                .child(label);
+            budget_group = budget_group.child(pill);
+        }
 
         let config_card = div()
             .debug_selector(|| "orchestration-config-card".into())
@@ -1729,9 +2111,11 @@ impl Panel {
                         div()
                             .text_size(crate::ui_scale::px(10.5))
                             .text_color(theme.TEXT_DIM)
-                            .child(crate::tr(
-                                "Turn swarm orchestration on or off and cap parallel subagents.",
-                            )),
+                            .child(if jcode_desktop_i18n::is_zh() {
+                                "配置集群安全与治理开关、并发上限及单节点 Token 预算。"
+                            } else {
+                                "Configure swarm safety governance, concurrency, and worker token budget."
+                            }),
                     ),
             )
             .child(setting_row(
@@ -1739,8 +2123,52 @@ impl Panel {
                 enabled_toggle,
             ))
             .child(setting_row(
-                crate::tr("Strict coordinator guard"),
+                if jcode_desktop_i18n::is_zh() {
+                    "严格主管硬门禁"
+                } else {
+                    "Strict coordinator guard"
+                },
                 strict_toggle,
+            ))
+            .child(setting_row(
+                if jcode_desktop_i18n::is_zh() {
+                    "并行 Worktree 物理隔离"
+                } else {
+                    "Isolate parallel worktrees"
+                },
+                isolate_worktrees_toggle,
+            ))
+            .child(setting_row(
+                if jcode_desktop_i18n::is_zh() {
+                    "多文件自动审查策略"
+                } else {
+                    "Auto review policy"
+                },
+                auto_review_toggle,
+            ))
+            .child(setting_row(
+                if jcode_desktop_i18n::is_zh() {
+                    "高风险自动终验"
+                } else {
+                    "Auto judge"
+                },
+                auto_judge_toggle,
+            ))
+            .child(setting_row(
+                if jcode_desktop_i18n::is_zh() {
+                    "高危运维命令审计台账"
+                } else {
+                    "Audit ops commands"
+                },
+                audit_ops_toggle,
+            ))
+            .child(setting_row(
+                if jcode_desktop_i18n::is_zh() {
+                    "单节点 Token 预算上限"
+                } else {
+                    "Worker token budget"
+                },
+                budget_group,
             ))
             .child(setting_row(
                 crate::tr("Max parallel subagents"),
@@ -2183,6 +2611,7 @@ fn current_context(
     if crate::harness::screenshot_mode() {
         OrchestrationContext {
             has_live_chat: true,
+            main_session_id: None,
             model: Some("claude-opus-4-8".into()),
             provider: Some("anthropic".into()),
             reasoning_effort: Some("high".into()),
@@ -3047,6 +3476,99 @@ const COMPACT_PROVIDER_LIMIT: usize = 4;
 /// Friendly label for the built-in role names. Custom names configured by
 /// the user are shown verbatim; model, effort, access, and description always
 /// come from config.
+fn governance_toggle_pill(
+    id: &'static str,
+    enabled: bool,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let theme = Theme::global();
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .flex_none()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded_full()
+        .bg(if enabled {
+            theme.ACCENT_DIM
+        } else {
+            theme.PANEL_BG
+        })
+        .text_color(if enabled {
+            theme.ACCENT
+        } else {
+            theme.TEXT_DIM
+        })
+        .text_size(crate::ui_scale::px(11.))
+        .cursor_pointer()
+        .hover(|el| {
+            el.bg(Theme::global().ACCENT_DIM)
+                .text_color(Theme::global().ACCENT)
+        })
+        .on_click(on_click)
+        .child(if jcode_desktop_i18n::is_zh() {
+            if enabled { "已开启" } else { "已关闭" }
+        } else if enabled {
+            "Enabled"
+        } else {
+            "Disabled"
+        })
+}
+
+fn emergency_stop_worker_ids(
+    sessions: &[LiveSession],
+    swarm_worker_ids: &HashSet<String>,
+    excluded_main_session_id: Option<&str>,
+) -> Vec<String> {
+    let excluded = excluded_main_session_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for session in sessions {
+        let id = session.session_id.trim();
+        if !session.running || id.is_empty() {
+            continue;
+        }
+        if !swarm_worker_ids.contains(id) {
+            continue;
+        }
+        if excluded == Some(id) {
+            continue;
+        }
+        if seen.insert(id.to_string()) {
+            targets.push(id.to_string());
+        }
+    }
+    targets
+}
+
+fn worker_budget_label(tokens: Option<u64>) -> &'static str {
+    match tokens {
+        Some(1_000_000) => "1M",
+        Some(2_000_000) => "2M",
+        Some(5_000_000) => "5M",
+        None | Some(0) => {
+            if jcode_desktop_i18n::is_zh() {
+                "不限"
+            } else {
+                "Unlimited"
+            }
+        }
+        Some(_) => "Custom",
+    }
+}
+
+fn worker_budget_debug_suffix(tokens: Option<u64>) -> &'static str {
+    match tokens {
+        Some(1_000_000) => "1m",
+        Some(2_000_000) => "2m",
+        Some(5_000_000) => "5m",
+        None | Some(0) => "unlimited",
+        Some(_) => "custom",
+    }
+}
+
 fn workflow_role_display_name(name: &str) -> String {
     if jcode_desktop_i18n::is_zh() {
         let label = match name.trim().to_ascii_lowercase().as_str() {
@@ -3056,6 +3578,7 @@ fn workflow_role_display_name(name: &str) -> String {
             "judge" => Some("验收"),
             "oracle" => Some("顾问"),
             "planner" => Some("规划"),
+            "operator" | "ops" => Some("受控运维"),
             _ => None,
         };
         if let Some(label) = label {
@@ -3065,13 +3588,29 @@ fn workflow_role_display_name(name: &str) -> String {
     name.to_string()
 }
 
-fn workflow_role_access_label(access: &str) -> String {
-    match access.trim().to_ascii_lowercase().as_str() {
-        "edit" => crate::tr("Can edit files").to_string(),
-        "verify" => crate::tr("Read + run verification").to_string(),
-        "read_only" | "readonly" | "read-only" => crate::tr("Read-only").to_string(),
+fn workflow_role_default_description(name: &str, zh: bool) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "operator" | "ops" => Some(if zh {
+            "受控运维：允许只读排查与经确认的运维变更，高危命令强制审计与确认"
+        } else {
+            "Controlled ops: read-only diagnostics and confirmed operational changes with mandatory audit"
+        }),
+        _ => None,
+    }
+}
+
+fn workflow_role_access_label_localized(access: &str, zh: bool) -> String {
+    match normalize_workflow_role_access(access).as_str() {
+        "edit" => if zh { "读写" } else { "Can edit files" }.to_string(),
+        "verify" => if zh { "验证" } else { "Read + run verification" }.to_string(),
+        "ops" => if zh { "受控运维" } else { "Controlled ops" }.to_string(),
+        "read_only" => if zh { "只读" } else { "Read-only" }.to_string(),
         _ => access.to_string(),
     }
+}
+
+fn workflow_role_access_label(access: &str) -> String {
+    workflow_role_access_label_localized(access, jcode_desktop_i18n::is_zh())
 }
 
 /// Compact model id for summary rows: keep the model name and any route
@@ -3216,9 +3755,57 @@ fn render_workflow_role_setting_row(
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                workflow_role_default_description(&role.name, jcode_desktop_i18n::is_zh())
+                    .map(str::to_string)
+            });
         let role_name_for_option = role.name.clone();
+        let role_name_for_access = role.name.clone();
         let role_name_for_debug = role.name.clone();
+        let normalized_access = normalize_workflow_role_access(&role.access);
+        let mut access_pills = div().flex().flex_wrap().items_center().gap(px(4.));
+        for access_value in WORKFLOW_ROLE_ACCESS_OPTIONS.iter().copied() {
+            let selected = normalized_access == access_value;
+            let role_name_click = role_name_for_access.clone();
+            let role_name_debug = role_name_for_access.clone();
+            let pill_label = workflow_role_access_label(access_value);
+            access_pills = access_pills.child(
+                div()
+                    .id(format!(
+                        "orchestration-workflow-role-access-{role_name_debug}-{access_value}"
+                    ))
+                    .debug_selector(move || {
+                        format!(
+                            "orchestration-workflow-role-access-{role_name_debug}-{access_value}"
+                        )
+                    })
+                    .flex_none()
+                    .px_2()
+                    .py(px(2.5))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .text_size(crate::ui_scale::px(10.5))
+                    .bg(if selected {
+                        theme.ACCENT_DIM
+                    } else {
+                        theme.PANEL_BG
+                    })
+                    .text_color(if selected {
+                        theme.ACCENT
+                    } else {
+                        theme.TEXT_DIM
+                    })
+                    .hover(|el| {
+                        el.bg(Theme::global().ACCENT_DIM)
+                            .text_color(Theme::global().ACCENT)
+                    })
+                    .on_click(cx.listener(move |this, _event, _window, cx| {
+                        this.set_workflow_role_access(role_name_click.clone(), access_value, cx);
+                    }))
+                    .child(pill_label),
+            );
+        }
         let mut details = div()
             .flex()
             .flex_col()
@@ -3260,6 +3847,24 @@ fn render_workflow_role_setting_row(
             ));
         }
         row = row.child(details.child(
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(crate::ui_scale::px(10.5))
+                        .text_color(theme.TEXT_DIM)
+                        .child(if jcode_desktop_i18n::is_zh() {
+                            "权限边界"
+                        } else {
+                            "Access"
+                        }),
+                )
+                .child(access_pills),
+        ).child(
             div()
                 .flex()
                 .items_center()
@@ -4573,5 +5178,113 @@ mod tests {
             effort_tooltip(Some("max")),
             "Max (maximum reasoning)"
         );
+    }
+
+    #[test]
+    fn operator_ops_access_labels_and_default_description() {
+        assert_eq!(normalize_workflow_role_access("ops"), "ops");
+        assert_eq!(normalize_workflow_role_access("operator"), "ops");
+        assert_eq!(normalize_workflow_role_access("read-only"), "read_only");
+        assert_eq!(normalize_workflow_role_access("write"), "edit");
+
+        assert_eq!(workflow_role_access_label_localized("ops", true), "受控运维");
+        assert_eq!(
+            workflow_role_access_label_localized("ops", false),
+            "Controlled ops"
+        );
+        assert_eq!(
+            workflow_role_access_label_localized("read_only", true),
+            "只读"
+        );
+        assert_eq!(
+            workflow_role_access_label_localized("verify", true),
+            "验证"
+        );
+        assert_eq!(workflow_role_access_label_localized("edit", true), "读写");
+
+        assert!(workflow_role_default_description("operator", true)
+            .is_some_and(|desc| desc.contains("受控运维")));
+        assert!(workflow_role_default_description("builder", true).is_none());
+    }
+
+    #[test]
+    fn orchestration_governance_toml_round_trips_losslessly() {
+        let initial = r#"# User comment preserved
+[provider]
+default_model = "gpt-5.4"
+
+[agents.orchestration]
+strict_coordinator = false
+custom_flag = "keep-me"
+
+[agents.orchestration.roles.operator]
+model = "claude-sonnet"
+access = "ops"
+"#;
+        let mut state = SwarmConfigState::fixture();
+        state.workflow_roles = vec![WorkflowRoleState {
+            name: "operator".into(),
+            model: Some("claude-sonnet".into()),
+            effort: None,
+            access: "edit".into(),
+            description: None,
+        }];
+        load_orchestration_governance_from_toml(initial, &mut state);
+        assert!(!state.strict_coordinator);
+        assert_eq!(state.workflow_roles[0].access, "ops");
+
+        state.strict_coordinator = true;
+        state.isolate_parallel_worktrees = true;
+        state.auto_review = true;
+        state.auto_judge = true;
+        state.audit_ops_commands = true;
+        state.max_worker_budget_tokens = Some(2_000_000);
+
+        let updated = patch_orchestration_governance_toml(initial, &state).unwrap();
+        assert!(updated.contains("# User comment preserved"));
+        assert!(updated.contains("custom_flag = \"keep-me\""));
+        assert!(updated.contains("strict_coordinator = true"));
+        assert!(updated.contains("isolate_parallel_worktrees = true"));
+        assert!(updated.contains("auto_review = true"));
+        assert!(updated.contains("auto_judge = true"));
+        assert!(updated.contains("audit_ops_commands = true"));
+        assert!(updated.contains("max_worker_budget_tokens = 2000000"));
+        assert!(updated.contains("access = \"ops\""));
+
+        // Selecting unlimited persists explicit 0 sentinel and reloads as None.
+        state.max_worker_budget_tokens = None;
+        let unlimited = patch_orchestration_governance_toml(&updated, &state).unwrap();
+        assert!(unlimited.contains("max_worker_budget_tokens = 0"));
+        assert!(unlimited.contains("auto_judge = true"));
+        assert!(unlimited.contains("access = \"ops\""));
+
+        let mut reloaded = SwarmConfigState::fixture();
+        reloaded.auto_judge = false;
+        reloaded.max_worker_budget_tokens = Some(2_000_000);
+        load_orchestration_governance_from_toml(&unlimited, &mut reloaded);
+        assert!(reloaded.auto_judge);
+        assert_eq!(reloaded.max_worker_budget_tokens, None);
+        assert_eq!(worker_budget_debug_suffix(reloaded.max_worker_budget_tokens), "unlimited");
+        assert_eq!(worker_budget_debug_suffix(Some(0)), "unlimited");
+    }
+
+    #[test]
+    fn emergency_stop_targets_only_running_swarm_workers() {
+        let sessions = fixture_sessions();
+        let mut workers = HashSet::new();
+        workers.insert("session_fox_1789000000000_a".to_string()); // running
+        workers.insert("session_owl_1788000000000_b".to_string()); // idle
+        workers.insert("session_elk_1787000000000_c".to_string()); // running, excluded as main
+
+        let targets = emergency_stop_worker_ids(
+            &sessions,
+            &workers,
+            Some("session_elk_1787000000000_c"),
+        );
+        assert_eq!(targets, vec!["session_fox_1789000000000_a".to_string()]);
+
+        // With no active swarm worker IDs, nothing ordinary is ever targeted.
+        let empty = emergency_stop_worker_ids(&sessions, &HashSet::new(), None);
+        assert!(empty.is_empty());
     }
 }

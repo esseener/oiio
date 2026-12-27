@@ -243,7 +243,255 @@ fn action_pill(id: &'static str, index: usize, label: &'static str) -> gpui::Sta
         .child(label)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ResumeSafetyAssessment {
+    pub is_remote_ssh: bool,
+    pub is_operator_role: bool,
+    pub has_shell_or_mutation: bool,
+}
+
+impl ResumeSafetyAssessment {
+    pub(super) fn needs_safe_verification(self) -> bool {
+        self.is_remote_ssh || self.is_operator_role || self.has_shell_or_mutation
+    }
+}
+
+fn text_has_operator_context(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("role: operator")
+        || lower.contains("role=operator")
+        || lower.contains("access = \"ops\"")
+        || lower.contains("access=\"ops\"")
+        || lower.contains("[operator]")
+        || text.contains("受控运维")
+}
+
+fn is_cmd_boundary(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, ';' | '|' | '&' | '(' | '`' | '"' | '\'' | '/')
+}
+
+fn contains_command_token(haystack: &str, token: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(token) {
+        let idx = start + rel;
+        let prev_ok = haystack[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(is_cmd_boundary);
+        let end = idx + token.len();
+        let next_ok = haystack[end..].chars().next().is_none_or(|ch| {
+            ch.is_whitespace()
+                || matches!(ch, '-' | '/' | ';' | '|' | '&' | ')' | '`' | '"' | '\'' | ':')
+        });
+        if prev_ok && next_ok {
+            return true;
+        }
+        start = idx + token.len().max(1);
+    }
+    false
+}
+
+fn tool_input_has_non_idempotent_ops(input: &str) -> bool {
+    let lower = input.to_ascii_lowercase();
+    [
+        "rm",
+        "del",
+        "remove-item",
+        "delete",
+        "drop",
+        "alter",
+        "truncate",
+        "systemctl",
+        "service",
+        "restart",
+        "reload",
+        "stop",
+        "start",
+        "kill",
+        "pkill",
+        "deploy",
+        "kubectl",
+        "docker",
+        "ssh",
+        "scp",
+        "rsync",
+        "git push",
+        "migrate",
+        "apt",
+        "yum",
+        "pip install",
+        "npm publish",
+    ]
+    .iter()
+    .any(|kw| contains_command_token(&lower, kw))
+        || [
+            "重启",
+            "停止",
+            "启动",
+            "删除",
+            "部署",
+            "回滚",
+            "迁移",
+            "重载",
+            "杀掉",
+            "卸载",
+            "数据库变更",
+            "写入",
+        ]
+        .iter()
+        .any(|kw| input.contains(kw))
+}
+
+fn tool_is_shell_or_mutation(name: &str, input: &str) -> bool {
+    let lower_name = name.trim().to_ascii_lowercase();
+    let is_exec_or_write = [
+        "bash",
+        "shell",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "exec",
+        "terminal",
+        "ssh",
+        "write",
+        "edit",
+        "apply_patch",
+        "delete",
+        "deploy",
+        "sql",
+        "db",
+    ]
+    .iter()
+    .any(|kw| lower_name.contains(kw));
+    is_exec_or_write || tool_input_has_non_idempotent_ops(input)
+}
+
+pub(super) fn assess_resume_safety(
+    session_id: &str,
+    title: &str,
+    items: &[Item],
+    error_index: usize,
+) -> ResumeSafetyAssessment {
+    let is_remote_ssh = session_id.trim_start().starts_with("ssh://");
+    let mut is_operator_role = session_id.to_ascii_lowercase().contains("operator")
+        || text_has_operator_context(title);
+    let mut has_shell_or_mutation = false;
+
+    let prefix = &items[..error_index.min(items.len())];
+    let turn_start = prefix
+        .iter()
+        .rposition(|item| matches!(item, Item::User(_)))
+        .unwrap_or(0);
+    for item in &prefix[turn_start..] {
+        match item {
+            Item::User(text) | Item::Assistant(text) | Item::Error(text) => {
+                if text_has_operator_context(text) {
+                    is_operator_role = true;
+                }
+                if tool_input_has_non_idempotent_ops(text) {
+                    has_shell_or_mutation = true;
+                }
+            }
+            Item::Tool { name, input, .. } => {
+                if tool_is_shell_or_mutation(name, input) {
+                    has_shell_or_mutation = true;
+                }
+                if text_has_operator_context(input) {
+                    is_operator_role = true;
+                }
+            }
+            Item::BackgroundTask { label, summary, .. } => {
+                if tool_input_has_non_idempotent_ops(label)
+                    || tool_input_has_non_idempotent_ops(summary)
+                {
+                    has_shell_or_mutation = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    ResumeSafetyAssessment {
+        is_remote_ssh,
+        is_operator_role,
+        has_shell_or_mutation,
+    }
+}
+
+fn build_resume_prompt_localized(assessment: ResumeSafetyAssessment, zh: bool) -> String {
+    if assessment.needs_safe_verification() {
+        let mut reasons = Vec::new();
+        if zh {
+            if assessment.is_remote_ssh {
+                reasons.push("远端 ssh:// 会话");
+            }
+            if assessment.is_operator_role {
+                reasons.push("operator 受控运维角色");
+            }
+            if assessment.has_shell_or_mutation {
+                reasons.push("涉及终端命令或非幂等变更");
+            }
+            let reason_text = reasons.join("、");
+            format!(
+                "【受控安全恢复（{reason_text}）】上一轮在执行过程中中断。请严格遵循以下安全恢复指令：\n\
+                 1. 先以只读方式核查当前本地/远端真实状态以及上一步命令或变更是否已经生效；\n\
+                 2. 严禁盲目重复执行已发出的写入、删除、服务启停、部署或数据库变更命令；\n\
+                 3. 如确认确实需要补跑高危或非幂等动作，必须先通过 oiio-ask 请求用户明确确认后再执行。"
+            )
+        } else {
+            if assessment.is_remote_ssh {
+                reasons.push("remote ssh:// session");
+            }
+            if assessment.is_operator_role {
+                reasons.push("operator controlled-ops role");
+            }
+            if assessment.has_shell_or_mutation {
+                reasons.push("shell command or non-idempotent mutation");
+            }
+            let reason_text = reasons.join(", ");
+            format!(
+                "[Safe resume ({reason_text})] The previous turn was interrupted during execution. Follow these safety rules strictly:\n\
+                 1. Verify the current local/remote state read-only first and check whether the previous command or change already took effect.\n\
+                 2. Do not blindly replay any write, delete, service restart/stop, deployment, or database migration command.\n\
+                 3. If a risky or non-idempotent action truly needs to be re-run, ask the user for explicit confirmation via oiio-ask first."
+            )
+        }
+    } else {
+        "Continue the task from where you left off. Do not repeat tool calls or edits that already completed.".to_string()
+    }
+}
+
+pub(super) fn build_resume_prompt(assessment: ResumeSafetyAssessment) -> String {
+    build_resume_prompt_localized(assessment, jcode_desktop_i18n::is_zh())
+}
+
+fn resume_button_label_localized(assessment: ResumeSafetyAssessment, zh: bool) -> &'static str {
+    if assessment.needs_safe_verification() {
+        if zh {
+            "安全核验后继续"
+        } else {
+            "Verify then resume"
+        }
+    } else if zh {
+        "继续"
+    } else {
+        "Resume"
+    }
+}
+
+fn resume_button_label(assessment: ResumeSafetyAssessment) -> &'static str {
+    if assessment.needs_safe_verification() {
+        resume_button_label_localized(assessment, jcode_desktop_i18n::is_zh())
+    } else {
+        crate::tr("Resume")
+    }
+}
+
 impl Panel {
+    fn resume_safety_for(&self, index: usize) -> ResumeSafetyAssessment {
+        assess_resume_safety(&self.session_id, &self.title, &self.items, index)
+    }
+
     fn can_resume_error(&self, index: usize, message: &str) -> bool {
         let confirmed_failure = match self.items.get(index) {
             Some(Item::Error(current)) => current == message,
@@ -276,12 +524,9 @@ impl Panel {
         // Recheck at click time: the runtime may have started retrying since
         // this pill was painted. Never replay the original user payload.
         if self.can_resume_error(index, message) {
-            self.submit_or_queue(
-                "Continue the task from where you left off. Do not repeat tool calls or edits that already completed.".into(),
-                Vec::new(),
-                false,
-                cx,
-            );
+            let assessment = self.resume_safety_for(index);
+            let prompt = build_resume_prompt(assessment);
+            self.submit_or_queue(prompt, Vec::new(), false, cx);
         }
     }
 
@@ -427,6 +672,9 @@ impl Panel {
     ) -> AnyElement {
         let kind = recovery_kind(message);
         let details = message.to_string();
+        let can_resume = self.can_resume_error(index, message);
+        let safety = self.resume_safety_for(index);
+        let resume_label = resume_button_label(safety);
         div()
             .debug_selector(|| "recovery-error".into())
             .flex()
@@ -445,15 +693,28 @@ impl Panel {
                 window,
                 cx,
             ))
+            .when(can_resume && safety.needs_safe_verification(), |el| {
+                el.child(
+                    div()
+                        .debug_selector(|| "recovery-safe-warning".into())
+                        .text_size(crate::ui_scale::px(11.))
+                        .text_color(Theme::global().TEXT_DIM)
+                        .child(if jcode_desktop_i18n::is_zh() {
+                            "检测到远端 SSH、受控运维或命令变更上下文，继续前将强制模型先做只读核查。"
+                        } else {
+                            "Remote SSH, operator role, or mutating command detected. Resume will require read-only state verification first."
+                        }),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_1p5()
                     .child(copy_pill("recovery-copy", index, details))
-                    .when(self.can_resume_error(index, message), |el| {
+                    .when(can_resume, |el| {
                         let message = message.to_owned();
-                        el.child(action_pill("recovery-resume", index, crate::tr("Resume")).on_click(
+                        el.child(action_pill("recovery-resume", index, resume_label).on_click(
                             cx.listener(move |this, _, _, cx| {
                                 this.resume_failed_turn(index, &message, cx);
                                 cx.stop_propagation();
@@ -508,6 +769,91 @@ mod recovery_kind_tests {
             "403 Forbidden: invalid credentials",
         ] {
             assert_eq!(recovery_kind(message), RecoveryKind::Auth, "{message}");
+        }
+    }
+
+    #[test]
+    fn safe_resume_detects_remote_ssh_operator_and_bash_mutations() {
+        let plain_items = vec![
+            Item::User("Summarize README".into()),
+            Item::Error("timeout".into()),
+        ];
+        let plain = assess_resume_safety("session_local", "Notes", &plain_items, 1);
+        assert!(!plain.needs_safe_verification());
+        assert!(build_resume_prompt(plain).contains("Continue the task from where you left off"));
+
+        let ssh = assess_resume_safety("ssh://prod-box/session_1", "Deploy", &plain_items, 1);
+        assert!(ssh.is_remote_ssh);
+        assert!(ssh.needs_safe_verification());
+        let ssh_prompt = build_resume_prompt_localized(ssh, true);
+        assert!(ssh_prompt.contains("只读方式核查"));
+        assert!(ssh_prompt.contains("严禁盲目重复执行"));
+        assert!(ssh_prompt.contains("oiio-ask"));
+        assert!(!ssh_prompt.contains('—'));
+        assert_eq!(resume_button_label_localized(ssh, true), "安全核验后继续");
+        assert_eq!(resume_button_label_localized(ssh, false), "Verify then resume");
+
+        let ssh_prompt_en = build_resume_prompt_localized(ssh, false);
+        assert!(ssh_prompt_en.contains("Verify the current local/remote state read-only"));
+        assert!(ssh_prompt_en.contains("Do not blindly replay"));
+        assert!(ssh_prompt_en.contains("oiio-ask"));
+        assert!(!ssh_prompt_en.contains('—'));
+
+        let operator_items = vec![
+            Item::User("[operator] 请检查并重启 nginx".into()),
+            Item::Error("connection reset".into()),
+        ];
+        let op = assess_resume_safety("session_op", "受控运维排查", &operator_items, 1);
+        assert!(op.is_operator_role);
+        assert!(op.has_shell_or_mutation);
+        assert!(op.needs_safe_verification());
+
+        let tool_items = vec![
+            Item::User("Fix service".into()),
+            Item::Tool {
+                call_id: "call_1".into(),
+                name: "bash".into(),
+                input: "systemctl restart app".into(),
+                output: String::new(),
+                done: false,
+                error: None,
+            },
+            Item::Error("stream interrupted".into()),
+        ];
+        let tool = assess_resume_safety("session_local", "Ops", &tool_items, 2);
+        assert!(tool.has_shell_or_mutation);
+        assert!(tool.needs_safe_verification());
+        assert!(build_resume_prompt_localized(tool, true).contains("服务启停"));
+    }
+
+    #[test]
+    fn non_idempotent_ops_boundary_avoids_ordinary_english_false_positives() {
+        for benign in [
+            "Please confirm model platform settings",
+            "Check restart_count and platform_id",
+            "Explain the model deletion policy without running commands",
+            "Update docs for start_time and stop_reason fields",
+        ] {
+            assert!(
+                !tool_input_has_non_idempotent_ops(benign),
+                "unexpected false positive for: {benign}"
+            );
+        }
+        // Note: "deletion" has no standalone "delete" word, while real commands match.
+        for risky in [
+            "rm -rf /tmp/cache",
+            "echo ok && rm -f a.txt",
+            "del /s /q dist",
+            "systemctl restart nginx",
+            "docker rm old-app",
+            "/usr/bin/rm /tmp/x",
+            "ssh://prod-box/session_1",
+            "重启 nginx 服务",
+        ] {
+            assert!(
+                tool_input_has_non_idempotent_ops(risky),
+                "expected match for: {risky}"
+            );
         }
     }
 }

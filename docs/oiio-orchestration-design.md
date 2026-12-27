@@ -3,7 +3,7 @@
 > 目标：借鉴 T3 Code 的委派架构、OMO 的角色分工与权限隔离，以及 Anthropic/Cognition 的上下文工程经验，
 > 把 oiio 从“提示词要求主管尽量派活”升级为“可落地、可验证、可控成本的贵/便宜模型混合编排”。
 >
-> 状态：设计提案，尚未全部实现。当前已实现的部分见文末“现状差距”。
+> 状态：已完成核心 6 角色开发+运维编排与内核级硬护栏落地；当前架构与已实现能力见第 5.1–5.2 节。
 
 ## 1. 一句话结论
 
@@ -185,13 +185,45 @@ RECEIVED
 4. **会话级模式**：`swarm` 是会话 effort 哨兵；新建会话默认可能是 `high` 而非 `swarm`，需要用户点击“开启集群编排”或修改默认值/自动开启策略。
 5. **没有显式成本账本**：目前看不到每个角色的 token/cost 占比；无法验证“贵模型 <25% token”的目标，需要记录 role/usage。
 
-## 5.1 已落地的配置化角色机制
+## 5.1 已落地的配置化 6 角色开发+运维体系
 
-- 配置新增 `[agents.orchestration.roles.<name>]`：`model`、`effort`、`access`、`description` 全部可选/可配置，未配置角色时保持原有 swarm 行为。
-- `swarm` 工具描述与 schema 动态展示当前配置的角色（名称、access、model、effort、description）；模型提示词不含任何写死的模型名。
+- 配置新增 `[agents.orchestration]` 治理块，默认键名与内核契约严格对齐：
+  ```toml
+  [agents.orchestration]
+  strict_coordinator = true
+  auto_review = true
+  auto_judge = false
+  isolate_parallel_worktrees = true
+  audit_ops_commands = true
+  max_worker_budget_tokens = 2000000
+  ```
+- 配置新增 `[agents.orchestration.roles.<name>]`（`model`、`effort`、`access`、`description` 均可配置），内置 6 角色双闭环分工：
+  1. `builder`（`access = "edit"`）：唯一开发实现角色，按互斥文件范围（`allowed_paths`）与并行 `worktree` 物理隔离修改代码并运行最小相关测试。
+  2. `operator`（`access = "ops"`）：受控运维与环境执行角色，专职本地服务、容器、数据库、构建发布及 `ssh://` 远端运维；严格执行五步闭环：
+     1. 预检与基线快照（Dry-run）
+     2. 高危动作触发 `oiio-ask` 审批卡
+     3. 受控执行与审计留痕
+     4. 健康探针验收（进程 / 端口 / HTTP / 日志）
+     5. 异常回滚
+     严禁盲目重放非幂等变更，严禁派发其他 worker。
+  3. `reviewer`（`access = "verify"`）：覆盖多文件代码 Diff 审查，以及运维变更后的健康探针与回滚预案只读核验（受内核只读 Shell 约束）。
+  4. `scout`（`access = "read_only"`）：只读侦察代码区域、文档及运维环境拓扑基线。
+  5. `oracle`（`access = "read_only"`）：架构决策、连续 2 次修复失败及生产运维/安全/性能高风险只读仲裁。
+  6. `judge`（`access = "read_only"`）：L3 高风险开发、生产运维重大变更及结论冲突时的最终只读验收。
+- `swarm` 工具描述与 schema 动态展示当前配置的角色（名称、access、model、effort、description）；默认内置角色块不写死特定模型名，避免破坏不同用户已有的 provider 路由。
 - `communicate`/`swarm` 的 `spawn` 支持 `role="<name>"`：服务端按角色解析模型与 effort，并拒绝角色 + 显式 model/effort 混用；角色 worker 强制 inline/headless 以执行权限边界。
-- 角色 `access`：`read_only`（只读 research/review 工具）、`verify`（只读 + `bash` 运行验证命令）、`edit`（可写/可执行，但始终禁止嵌套 `swarm`/调度/selfdev 等）。
-- 桌面编排中心动态列出已配置角色，可改模型/effort/access 描述来自配置（模型选项来自当前可用路由），不再写死固定模型。
+- 桌面编排中心动态列出已配置角色，可改模型/effort/access，模型选项来自当前可用路由。
+- **老用户无损增量升级**：启动时 `ensure_config_roles` 在保留用户既有 `[agents]`、`[agents.orchestration]` 与自定义角色 `model`/`effort` 的前提下，仅补齐缺失的治理键与 `operator` 角色；`ensure_prompt_overlay` 在检测到未修改的 v1 内置 `prompt-overlay.md` 时自动平滑升级到 v2（含 Vibe Coding 开发与受控运维编排准则及最高优先级简体中文输出要求），若用户有自定义追加内容则完整保留。
+
+## 5.2 已补齐的内核硬护栏与桌面端安全保护
+
+针对上文历史差距，当前已完成以下关键工程护栏：
+
+1. **内核级 `strict_coordinator` 硬禁写**：当 `[agents.orchestration].strict_coordinator = true` 时，主管会话在工具权限层被硬性禁止直接调用写文件与修改型 Shell 工具，从“软提示词约束”升级为内核强隔离。
+2. **`verify` 只读 `bash` 拦截**：`reviewer` 等 `access = "verify"` 角色仅允许只读检查、Diff 与验证命令，拦截写入与破坏性 Shell 操作。
+3. **`swarm_write_guard` 跨节点文件冲突硬锁 + `allowed_paths` + `isolate_worktree`**：对并行 `builder` 实施跨节点文件写冲突硬锁，限定每个 worker 的 `allowed_paths` 边界；当启用 `isolate_parallel_worktrees = true` 时自动创建独立 Git worktree 实现物理隔离。
+4. **`bash_destructive_gate` 高危运维强制弹窗审批与审计留痕**：高危破坏性运维命令与 `ssh://` 远端风险动作强制触发 `oiio-ask` 审批卡片确认；当 `audit_ops_commands = true` 时，运维执行记录统一写入 `ops-audit.jsonl` 审计日志。
+5. **桌面端一键急停集群与非幂等恢复保护**：桌面端提供一键急停集群能力，可立即终止所有在跑 worker；恢复流程对非幂等变更实施保护，严禁在未知状态下盲目重放写操作或运维变更。
 
 ## 6. 落地路线
 

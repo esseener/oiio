@@ -2160,6 +2160,103 @@ pub fn live_sessions_from(
 }
 
 #[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct SwarmStopState {
+    updated_at_unix_ms: u64,
+    coordinator_session_id: Option<String>,
+    members: Vec<SwarmStopMember>,
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct SwarmStopMember {
+    session_id: String,
+    report_back_to_session_id: Option<String>,
+    role: Option<String>,
+    status: String,
+    is_headless: bool,
+}
+
+fn is_valid_local_swarm_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && !remote::is_remote(id)
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains("..")
+}
+
+/// Active swarm worker session IDs across all persisted swarm state files.
+/// Excludes coordinator sessions, completed/stopped members, and invalid/remote IDs.
+pub fn active_swarm_worker_session_ids() -> std::collections::HashSet<String> {
+    active_swarm_worker_session_ids_in(&jcode_base::storage::durable_state_dir())
+}
+
+pub fn active_swarm_worker_session_ids_in(state_dir: &Path) -> std::collections::HashSet<String> {
+    let mut files: Vec<_> = std::fs::read_dir(state_dir.join("swarm"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    files.sort();
+    let mut swarms: Vec<SwarmStopState> = files
+        .into_iter()
+        .filter_map(|path| serde_json::from_slice(&std::fs::read(path).ok()?).ok())
+        .collect();
+    swarms.sort_by_key(|swarm| swarm.updated_at_unix_ms);
+
+    let mut coordinator_ids = std::collections::HashSet::new();
+    let mut newest_members: HashMap<String, (SwarmStopMember, Option<String>)> = HashMap::new();
+    for swarm in swarms {
+        let coord = swarm
+            .coordinator_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| is_valid_local_swarm_session_id(id))
+            .map(str::to_string);
+        if let Some(ref coord_id) = coord {
+            coordinator_ids.insert(coord_id.clone());
+        }
+        for member in swarm.members {
+            let id = member.session_id.trim();
+            if !is_valid_local_swarm_session_id(id) {
+                continue;
+            }
+            if member
+                .role
+                .as_deref()
+                .is_some_and(|role| role.trim().eq_ignore_ascii_case("coordinator"))
+            {
+                coordinator_ids.insert(id.to_string());
+            }
+            newest_members.insert(id.to_string(), (member, coord.clone()));
+        }
+    }
+
+    newest_members
+        .into_iter()
+        .filter_map(|(id, (member, coord))| {
+            if coordinator_ids.contains(&id) {
+                return None;
+            }
+            if !jcode_base::plan::is_active_status(&member.status) {
+                return None;
+            }
+            let has_parent = member
+                .report_back_to_session_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|parent| !parent.is_empty() && parent != id);
+            let is_worker = member.is_headless
+                || has_parent
+                || coord.as_deref().is_some_and(|coord_id| coord_id != id);
+            is_worker.then_some(id)
+        })
+        .collect()
+}
+
+#[derive(serde::Deserialize, Default)]
 struct PersistedTodoTitlePlan {
     #[serde(default)]
     user_intention: Option<String>,
@@ -5483,6 +5580,40 @@ mod project_delete_tests {
         );
         let live_ids: Vec<&str> = live.iter().map(|s| s.session_id.as_str()).collect();
         assert_eq!(live_ids, vec!["s_keep"]);
+    }
+
+    #[test]
+    fn active_swarm_worker_session_ids_excludes_coordinator_and_inactive_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let swarm_dir = dir.path().join("swarm");
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+        std::fs::write(
+            swarm_dir.join("swarm-1.json"),
+            r#"{
+                "updated_at_unix_ms": 100,
+                "coordinator_session_id": "coord_main",
+                "members": [
+                    {"session_id": "coord_main", "status": "running", "is_headless": false},
+                    {"session_id": "coord_member", "role": "coordinator", "status": "running", "is_headless": false},
+                    {"session_id": "worker_live", "status": "running", "is_headless": true},
+                    {"session_id": "worker_child", "report_back_to_session_id": "coord_main", "status": "running", "is_headless": false},
+                    {"session_id": "worker_ready", "report_back_to_session_id": "coord_main", "status": "ready", "is_headless": true},
+                    {"session_id": "worker_done", "status": "completed", "is_headless": true},
+                    {"session_id": "../bad", "status": "running", "is_headless": true}
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        let ids = active_swarm_worker_session_ids_in(dir.path());
+        assert!(ids.contains("worker_live"));
+        assert!(ids.contains("worker_child"));
+        assert!(!ids.contains("coord_main"));
+        assert!(!ids.contains("coord_member"));
+        assert!(!ids.contains("worker_ready"));
+        assert!(!ids.contains("worker_done"));
+        assert!(!ids.contains("../bad"));
+        assert!(!ids.contains("ordinary_chat"));
     }
 }
 

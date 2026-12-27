@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 const BUILTIN_SWARM_PROMPT: &str = include_str!("../../docs/oiio-swarm-prompt.md");
 
-const BUILTIN_PROMPT_OVERLAY: &str = "\
+const LEGACY_PROMPT_OVERLAY_V1: &str = "\
 # OiiO 全局交互指引
 
 - 当需要向用户确认方案、做单选/多选决策或收集简短偏好时，优先调用 `oiio-ask` MCP 的 `ask_user` 工具，在 OiiO 输入框上方弹出问答卡片收集结果。
@@ -17,35 +17,73 @@ const BUILTIN_PROMPT_OVERLAY: &str = "\
 - 若弹窗被用户取消、超时或当前环境不可用，则退回正常对话以简洁文字继续沟通。
 ";
 
+const BUILTIN_PROMPT_OVERLAY: &str = "\
+# OiiO 全局交互指引
+
+- 当需要向用户确认方案、做单选/多选决策或收集简短偏好时，优先调用 `oiio-ask` MCP 的 `ask_user` 工具，在 OiiO 输入框上方弹出问答卡片收集结果。
+- 若当前会话尚未连接 `oiio-ask`，先调用 `mcp` 工具执行 `action=\"connect\", server=\"oiio-ask\"`，连接后再调用 `ask_user`。
+- 不要对纯闲聊、简单是/否确认或无需用户决策的任务滥用弹窗。
+- 若弹窗被用户取消、超时或当前环境不可用，则退回正常对话以简洁文字继续沟通。
+
+## Vibe Coding 开发与受控运维编排准则
+
+- 开发任务：遵循互斥文件范围（`allowed_paths`）与并行 `worktree` 物理隔离，先读现有约定再改，运行最小相关测试；多文件或核心逻辑改动后走 `reviewer` 只读核验，高风险改动按需升级 `judge`。
+- 运维与 `ssh://` 远端任务：必须交由 `operator` 角色执行五步闭环（1.预检与基线快照/Dry-run -> 2.高危动作触发 `oiio-ask` 审批卡 -> 3.受控执行与审计留痕 -> 4.健康探针验收 -> 5.异常回滚），严禁盲目重放非幂等变更。
+- 安全与表达：严格遵守只读/写权限边界与高危命令拦截，禁止使用破折号（em dash）。
+
+## 输出语言要求（最高优先级）
+除代码标识符、命令、文件路径、专有名词及原文引用外，你的所有可见输出（包括过程汇报、阶段进度、排查分析、错误说明与最终结论）都必须始终使用自然简洁的简体中文回复，禁止中途切回英文叙述（除非用户明确要求使用其他语言）。
+";
+
 const OIIO_ASK_SERVER_NAME: &str = "oiio-ask";
 const OIIO_ASK_MCP_FLAG: &str = "--ask-mcp";
 const OIIO_ASK_TIMEOUT_SECS: &str = "1800";
 const NATIVE_EXE_NAMES: &[&str] = &["oiio.exe", "jcode-desktop.exe", "oiio", "jcode-desktop"];
 
+const DEFAULT_ORCHESTRATION_KEYS: &[(&str, &str)] = &[
+    ("strict_coordinator", "true"),
+    ("auto_review", "true"),
+    ("auto_judge", "false"),
+    ("isolate_parallel_worktrees", "true"),
+    ("audit_ops_commands", "true"),
+    ("max_worker_budget_tokens", "2000000"),
+];
+
+const DEFAULT_OPERATOR_ROLE_BLOCK: &str = r#"[agents.orchestration.roles.operator]
+effort = "high"
+access = "ops"
+description = "受控运维与环境执行角色：专职本地服务、容器、数据库、构建发布及 ssh:// 远端运维；严格执行 1.预检与基线快照(Dry-run) -> 2.高危动作触发 oiio-ask 审批卡 -> 3.受控执行与审计留痕 -> 4.健康探针验收(进程/端口/HTTP/日志) -> 5.异常回滚 五步闭环；严禁盲目重放非幂等变更，严禁派发其他 worker。"
+"#;
+
 const DEFAULT_ROLE_BLOCK: &str = r#"[agents.orchestration.roles.builder]
 effort = "high"
 access = "edit"
-description = "唯一实现角色：仅修改分配给你的互斥文件范围，先读现有约定再改，运行最小相关测试；返回改动文件、命令+退出码、风险；不要派发其他 worker。"
+description = "唯一开发实现角色：仅修改分配给你的互斥文件范围（allowed_paths），并行修改启用独立 worktree 物理隔离；先读现有约定再改，运行最小相关测试；返回改动文件、命令+退出码、风险；严禁派发其他 worker。"
 
 [agents.orchestration.roles.judge]
 effort = "xhigh"
 access = "read_only"
-description = "最终验收角色：仅在 L3 高风险、reviewer 与 builder 结论冲突或用户要求严格验收时使用；对照原始需求与证据给出通过/不通过与未验证项。"
+description = "最终验收角色：仅在 L3 高风险开发、生产运维重大变更、reviewer 与 builder/operator 结论冲突或用户要求严格验收时使用；对照原始需求、测试与健康探针证据给出通过/不通过与未验证项。"
+
+[agents.orchestration.roles.operator]
+effort = "high"
+access = "ops"
+description = "受控运维与环境执行角色：专职本地服务、容器、数据库、构建发布及 ssh:// 远端运维；严格执行 1.预检与基线快照(Dry-run) -> 2.高危动作触发 oiio-ask 审批卡 -> 3.受控执行与审计留痕 -> 4.健康探针验收(进程/端口/HTTP/日志) -> 5.异常回滚 五步闭环；严禁盲目重放非幂等变更，严禁派发其他 worker。"
 
 [agents.orchestration.roles.oracle]
 effort = "high"
 access = "read_only"
-description = "升级仲裁角色：仅用于架构决策、连续 2 次修复失败、跨系统/安全/性能高风险判断；只读分析，给出结论、权衡与风险，不写文件。"
+description = "升级仲裁角色：仅用于架构决策、连续 2 次修复失败、跨系统/生产运维/安全/性能高风险判断；只读分析，给出结论、权衡与风险，不写文件、不执行破坏性操作。"
 
 [agents.orchestration.roles.reviewer]
 effort = "high"
 access = "verify"
-description = "验证审查角色：仅用于多文件/核心逻辑改动的集成审查；只读不改文件，检查 diff 并运行验证命令，按严重度返回具体 findings + 命令退出码。"
+description = "验证审查角色：覆盖多文件代码 Diff 审查与运维变更后的健康探针及回滚预案只读核验；受内核只读 Shell 约束，不改文件，按严重度返回具体 findings、探针结果与命令退出码。"
 
 [agents.orchestration.roles.scout]
 effort = "low"
 access = "read_only"
-description = "只读侦察角色：仅在代码区域/文档不熟悉时使用；精确定位并返回不超过 10 条关键证据（路径:行号+结论），不写方案、不改文件。"
+description = "只读侦察角色：用于代码区域/文档及运维环境拓扑的只读基线摸排；精确定位并返回不超过 10 条关键证据（路径:行号或环境状态+结论），不写方案、不改文件。"
 "#;
 
 const DEFAULT_AGENT_KEYS: &[(&str, &str)] = &[
@@ -160,7 +198,17 @@ fn write_atomic(path: &Path, content: &str) -> std::io::Result<()> {
 fn ensure_prompt_overlay(dir: &Path) -> std::io::Result<()> {
     let path = dir.join("prompt-overlay.md");
     let should_write = match std::fs::read_to_string(&path) {
-        Ok(content) => content.trim().is_empty(),
+        Ok(content) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                true
+            } else {
+                // Smoothly upgrade unmodified v1 built-in prompt overlay to v2,
+                // while preserving any user-authored additions or customizations.
+                let normalized = content.replace("\r\n", "\n");
+                normalized.trim() == LEGACY_PROMPT_OVERLAY_V1.trim()
+            }
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => return Err(error),
     };
@@ -341,12 +389,21 @@ fn ensure_swarm_prompt(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn format_default_orchestration_block() -> String {
+    let mut out = String::from("[agents.orchestration]\n");
+    for (key, value) in DEFAULT_ORCHESTRATION_KEYS {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+    out
+}
+
 fn ensure_config_roles(dir: &Path) -> std::io::Result<()> {
     let path = dir.join("config.toml");
     let mut content = std::fs::read_to_string(&path).unwrap_or_default();
     let mut changed = false;
 
-    // Missing file: write a minimal config with both agent defaults and roles.
+    // Missing file: write a minimal config with agent defaults, orchestration
+    // governance keys, and the 6-role dev+ops definitions.
     if content.trim().is_empty() {
         let mut out = String::from(
             "# oiio defaults seeded on first launch. Edit roles in Orchestration Center.\n[agents]\n",
@@ -359,38 +416,42 @@ fn ensure_config_roles(dir: &Path) -> std::io::Result<()> {
             }
         }
         out.push('\n');
-        out.push_str("[agents.orchestration]\nstrict_coordinator = true\n\n");
+        out.push_str(&format_default_orchestration_block());
+        out.push('\n');
         out.push_str(DEFAULT_ROLE_BLOCK);
-        std::fs::write(&path, out)?;
+        write_atomic(&path, &out)?;
         return Ok(());
     }
 
     // Existing config: add missing [agents] defaults without touching values
     // the user already set, and insert them directly under the [agents] header.
     if let Some(header_idx) = find_table_header(&content, "agents") {
-        let line_end = content[header_idx..].find('\n').map(|i| header_idx + i + 1);
-        if let Some(insert_at) = line_end {
-            let mut additions = String::new();
-            for (key, value) in DEFAULT_AGENT_KEYS {
-                let present = content.lines().any(|line| {
-                    line.trim_start().starts_with(&format!("{key} ="))
-                        || line.trim_start().starts_with(&format!("{key}="))
-                });
-                if !present {
-                    let rendered = if *key == "swarm_max_concurrent_agents" {
-                        format!("{key} = {value}\n")
-                    } else {
-                        format!("{key} = \"{value}\"\n")
-                    };
-                    additions.push_str(&rendered);
-                }
-            }
-            if !additions.is_empty() {
-                content.insert_str(insert_at, &additions);
-                changed = true;
+        let insert_at = content[header_idx..]
+            .find('\n')
+            .map(|i| header_idx + i + 1)
+            .unwrap_or_else(|| {
+                content.push('\n');
+                content.len()
+            });
+        let mut additions = String::new();
+        for (key, value) in DEFAULT_AGENT_KEYS {
+            if !table_has_key(&content, "agents", key) {
+                let rendered = if *key == "swarm_max_concurrent_agents" {
+                    format!("{key} = {value}\n")
+                } else {
+                    format!("{key} = \"{value}\"\n")
+                };
+                additions.push_str(&rendered);
             }
         }
+        if !additions.is_empty() {
+            content.insert_str(insert_at, &additions);
+            changed = true;
+        }
     } else {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
         let mut additions = String::from("\n[agents]\n");
         for (key, value) in DEFAULT_AGENT_KEYS {
             if *key == "swarm_max_concurrent_agents" {
@@ -403,59 +464,114 @@ fn ensure_config_roles(dir: &Path) -> std::io::Result<()> {
         changed = true;
     }
 
-    if !content.contains("[agents.orchestration.roles.") {
+    // Seed missing roles for first-time configs, or incrementally append the
+    // `operator` role for existing v1 configs while preserving all custom roles.
+    if find_first_role_header(&content).is_none() {
         if !content.ends_with('\n') {
             content.push('\n');
         }
         content.push('\n');
         content.push_str(DEFAULT_ROLE_BLOCK);
         changed = true;
+    } else if find_table_header(&content, "agents.orchestration.roles.operator").is_none() {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push('\n');
+        content.push_str(DEFAULT_OPERATOR_ROLE_BLOCK);
+        changed = true;
     }
 
-    // Seed `strict_coordinator = true` when missing, without overriding an
-    // explicit user setting (`strict_coordinator = false`).
-    let has_strict_key = content.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with("strict_coordinator =") || trimmed.starts_with("strict_coordinator=")
-    });
-    if !has_strict_key {
-        if let Some(orch_idx) = find_table_header(&content, "agents.orchestration") {
-            let line_end = content[orch_idx..]
-                .find('\n')
-                .map(|i| orch_idx + i + 1)
-                .unwrap_or(content.len());
-            content.insert_str(line_end, "strict_coordinator = true\n");
-        } else if let Some(roles_idx) = content.find("[agents.orchestration.roles.") {
-            content.insert_str(
-                roles_idx,
-                "[agents.orchestration]\nstrict_coordinator = true\n\n",
-            );
-        } else {
-            if !content.ends_with('\n') {
+    // Seed missing [agents.orchestration] governance keys without overriding
+    // any explicit user setting.
+    if let Some(orch_idx) = find_table_header(&content, "agents.orchestration") {
+        let insert_at = content[orch_idx..]
+            .find('\n')
+            .map(|i| orch_idx + i + 1)
+            .unwrap_or_else(|| {
                 content.push('\n');
+                content.len()
+            });
+        let mut additions = String::new();
+        for (key, value) in DEFAULT_ORCHESTRATION_KEYS {
+            if !table_has_key(&content, "agents.orchestration", key) {
+                additions.push_str(&format!("{key} = {value}\n"));
             }
-            content.push_str("\n[agents.orchestration]\nstrict_coordinator = true\n");
         }
+        if !additions.is_empty() {
+            content.insert_str(insert_at, &additions);
+            changed = true;
+        }
+    } else if let Some(roles_idx) = find_first_role_header(&content) {
+        let mut block = format_default_orchestration_block();
+        block.push('\n');
+        content.insert_str(roles_idx, &block);
+        changed = true;
+    } else {
+        if !content.ends_with('\n') {
+            content.push('\n');
+        }
+        content.push('\n');
+        content.push_str(&format_default_orchestration_block());
         changed = true;
     }
 
     if changed {
-        std::fs::write(&path, content)?;
+        write_atomic(&path, &content)?;
     }
     Ok(())
 }
 
 fn find_table_header(content: &str, name: &str) -> Option<usize> {
+    let target = format!("[{name}]");
     let mut offset = 0usize;
     for line in content.split_inclusive('\n') {
         let trimmed = line.trim();
         let header = trimmed.split('#').next().unwrap_or("").trim();
-        if header == format!("[{name}]") {
+        if header == target {
             return Some(offset);
         }
         offset += line.len();
     }
     None
+}
+
+fn find_first_role_header(content: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim();
+        let header = trimmed.split('#').next().unwrap_or("").trim();
+        if header.starts_with("[agents.orchestration.roles.") && header.ends_with(']') {
+            return Some(offset);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn table_has_key(content: &str, table: &str, key: &str) -> bool {
+    let Some(header_idx) = find_table_header(content, table) else {
+        return false;
+    };
+    let after_header = match content[header_idx..].find('\n') {
+        Some(rel) => header_idx + rel + 1,
+        None => return false,
+    };
+    for line in content[after_header..].split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && !trimmed.starts_with('#') {
+            break;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(key)
+            && rest.trim_start().starts_with('=')
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1198,19 +1314,204 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg_path = dir.path().join("config.toml");
 
-        // Empty/missing config gets strict_coordinator = true.
+        // Empty/missing config gets all governance keys and 6 roles including operator.
         ensure_config_roles(dir.path()).unwrap();
         let seeded = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_valid_toml_structure(&seeded);
         assert!(seeded.contains("[agents.orchestration]"));
         assert!(seeded.contains("strict_coordinator = true"));
+        assert!(seeded.contains("auto_review = true"));
+        assert!(seeded.contains("auto_judge = false"));
+        assert!(seeded.contains("isolate_parallel_worktrees = true"));
+        assert!(seeded.contains("audit_ops_commands = true"));
+        assert!(seeded.contains("max_worker_budget_tokens = 2000000"));
+        for role in ["builder", "judge", "operator", "oracle", "reviewer", "scout"] {
+            assert!(
+                seeded.contains(&format!("[agents.orchestration.roles.{role}]")),
+                "missing role {role} in seeded config"
+            );
+        }
+        assert!(seeded.contains("access = \"ops\""));
 
-        // Explicit false must never be overwritten.
+        // Explicit user values must never be overwritten.
         let explicit_false =
-            "[agents]\nswarm_effort = \"high\"\n\n[agents.orchestration]\nstrict_coordinator = false\n\n[agents.orchestration.roles.builder]\naccess = \"edit\"\n";
+            "[agents]\nswarm_effort = \"high\"\n\n[agents.orchestration]\nstrict_coordinator = false\nauto_review = false\nmax_worker_budget_tokens = 500000\n\n[agents.orchestration.roles.builder]\nmodel = \"magpie:agy-cli/custom-model\"\naccess = \"edit\"\n";
         std::fs::write(&cfg_path, explicit_false).unwrap();
         ensure_config_roles(dir.path()).unwrap();
         let after = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_valid_toml_structure(&after);
         assert!(after.contains("strict_coordinator = false"));
         assert!(!after.contains("strict_coordinator = true"));
+        assert!(after.contains("auto_review = false"));
+        assert!(!after.contains("auto_review = true"));
+        assert!(after.contains("max_worker_budget_tokens = 500000"));
+        assert!(after.contains("model = \"magpie:agy-cli/custom-model\""));
+        // Missing governance keys and operator role are incrementally added.
+        assert!(after.contains("auto_judge = false"));
+        assert!(after.contains("isolate_parallel_worktrees = true"));
+        assert!(after.contains("audit_ops_commands = true"));
+        assert!(after.contains("[agents.orchestration.roles.operator]"));
+        assert!(after.contains("access = \"ops\""));
+        assert!(after.contains("五步闭环"));
+    }
+
+    #[test]
+    fn ensure_config_roles_upgrades_v1_config_without_orchestration_table_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        let v1_cfg = r#"[agents]
+swarm_effort = "medium"
+swarm_max_concurrent_agents = 2
+
+[agents.orchestration.roles.builder]
+model = "magpie:agy-cli/my-builder"
+effort = "high"
+access = "edit"
+
+[agents.orchestration.roles.reviewer]
+model = "magpie:agy-cli/my-reviewer"
+effort = "xhigh"
+access = "verify"
+"#;
+        std::fs::write(&cfg_path, v1_cfg).unwrap();
+
+        ensure_config_roles(dir.path()).unwrap();
+        let first = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_valid_toml_structure(&first);
+        assert!(first.contains("swarm_effort = \"medium\""));
+        assert!(first.contains("swarm_max_concurrent_agents = 2"));
+        assert!(first.contains("model = \"magpie:agy-cli/my-builder\""));
+        assert!(first.contains("model = \"magpie:agy-cli/my-reviewer\""));
+        assert!(first.contains("[agents.orchestration]"));
+        assert!(first.contains("strict_coordinator = true"));
+        assert!(first.contains("isolate_parallel_worktrees = true"));
+        assert!(first.contains("audit_ops_commands = true"));
+        assert!(first.contains("max_worker_budget_tokens = 2000000"));
+        assert!(first.contains("[agents.orchestration.roles.operator]"));
+
+        // Second run must be completely idempotent.
+        ensure_config_roles(dir.path()).unwrap();
+        let second = std::fs::read_to_string(&cfg_path).unwrap();
+        assert_eq!(first, second);
+    }
+
+    #[test]
+    fn ensure_prompt_overlay_upgrades_unmodified_v1_and_preserves_custom() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prompt-overlay.md");
+
+        // Unmodified v1 overlay (including CRLF) upgrades smoothly to v2.
+        let v1_crlf = LEGACY_PROMPT_OVERLAY_V1.replace('\n', "\r\n");
+        std::fs::write(&path, v1_crlf).unwrap();
+        ensure_prompt_overlay(dir.path()).unwrap();
+        let upgraded = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(upgraded, BUILTIN_PROMPT_OVERLAY);
+        assert!(upgraded.contains("Vibe Coding 开发与受控运维编排准则"));
+        assert!(upgraded.contains("operator"));
+        assert!(upgraded.contains("输出语言要求（最高优先级）"));
+
+        // User-extended overlay based on v1 must be preserved untouched.
+        let extended = format!("{LEGACY_PROMPT_OVERLAY_V1}\n## 我的自定义规则\nAlways test.\n");
+        std::fs::write(&path, &extended).unwrap();
+        ensure_prompt_overlay(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), extended);
+    }
+
+    /// Structural TOML validator for unit tests (the host crate does not depend
+    /// on the `toml` crate directly). Checks table header uniqueness, per-table
+    /// key uniqueness, basic `key = value` syntax, and balanced quotes.
+    fn assert_valid_toml_structure(input: &str) {
+        use std::collections::{HashMap, HashSet};
+
+        let mut seen_tables: HashSet<String> = HashSet::new();
+        let mut keys_by_table: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut current_table = String::new();
+
+        for (line_idx, raw_line) in input.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                let table = line[1..line.len() - 1].trim().to_string();
+                assert!(
+                    !table.is_empty(),
+                    "line {}: empty TOML table header",
+                    line_idx + 1
+                );
+                assert!(
+                    seen_tables.insert(table.clone()),
+                    "line {}: duplicate TOML table [{table}]",
+                    line_idx + 1
+                );
+                current_table = table;
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                panic!("line {}: expected key = value, got: {line}", line_idx + 1);
+            };
+            let key = key.trim();
+            let value = value.trim();
+            assert!(!key.is_empty(), "line {}: empty TOML key", line_idx + 1);
+            assert!(
+                !value.is_empty(),
+                "line {}: empty TOML value for {key}",
+                line_idx + 1
+            );
+            assert!(
+                !key.contains(' '),
+                "line {}: invalid unquoted key {key:?}",
+                line_idx + 1
+            );
+            let table_keys = keys_by_table.entry(current_table.clone()).or_default();
+            assert!(
+                table_keys.insert(key.to_string()),
+                "line {}: duplicate key {key} in table [{current_table}]",
+                line_idx + 1
+            );
+            if value.starts_with('"') {
+                assert!(
+                    value.len() >= 2 && value.ends_with('"'),
+                    "line {}: unbalanced quotes in value for {key}: {value}",
+                    line_idx + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ensure_config_roles_preserves_unlimited_zero_budget_and_governance_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let initial = "\
+[agents]
+swarm_model = \"gpt-5.4\"
+swarm_root_effort = \"high\"
+swarm_effort = \"low\"
+swarm_max_concurrent_agents = 4
+
+[agents.orchestration]
+strict_coordinator = false
+auto_review = true
+auto_judge = true
+isolate_parallel_worktrees = false
+audit_ops_commands = false
+max_worker_budget_tokens = 0 # unlimited
+
+[agents.orchestration.roles.operator]
+effort = \"high\"
+access = \"ops\"
+";
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, initial).unwrap();
+
+        ensure_config_roles(dir.path()).unwrap();
+
+        let after = std::fs::read_to_string(&config_path).unwrap();
+        assert!(after.contains("max_worker_budget_tokens = 0 # unlimited"));
+        assert!(!after.contains("max_worker_budget_tokens = 2000000"));
+        assert!(after.contains("auto_judge = true"));
+        assert!(after.contains("audit_ops_commands = false"));
+        assert!(after.contains("strict_coordinator = false"));
     }
 }

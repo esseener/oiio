@@ -4867,16 +4867,58 @@ impl Workspace {
                 });
             },
         );
-        let refresh_weak = weak;
+        let refresh_weak = weak.clone();
         let refresh_models = std::sync::Arc::new(move |cx: &mut gpui::App| {
             let _ = refresh_weak.update(cx, |workspace, cx| {
                 workspace.refresh_all_models_live(None, cx);
             });
         });
+        let stop_weak = weak;
+        let stop_all_swarm_workers = std::sync::Arc::new(
+            move |session_ids: Vec<String>, cx: &mut gpui::App| -> usize {
+                stop_weak
+                    .update(cx, |workspace, cx| {
+                        let main_session_id = workspace
+                            .active_or_recent_conversation_index(cx)
+                            .map(|index| workspace.slots[index].panel.read(cx).session_id.clone())
+                            .filter(|id| !id.trim().is_empty());
+                        let active_worker_ids = crate::harness::active_swarm_worker_session_ids();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut sent = 0usize;
+                        for session_id in session_ids {
+                            let id = session_id.trim();
+                            if id.is_empty()
+                                || id.starts_with("orchestration://")
+                                || id.starts_with("graphvis://")
+                                || id.starts_with("accounts://")
+                                || id.starts_with("startup://")
+                                || id.starts_with("settings://")
+                                || main_session_id.as_deref() == Some(id)
+                            {
+                                continue;
+                            }
+                            if !cfg!(test) && !active_worker_ids.contains(id) {
+                                continue;
+                            }
+                            if seen.insert(id.to_string()) {
+                                // Only cancel active swarm worker turns via the bridge;
+                                // never touch the user's main session or unrelated chats.
+                                workspace.bridge.send(Command::Cancel {
+                                    session_id: id.to_string(),
+                                });
+                                sent += 1;
+                            }
+                        }
+                        sent
+                    })
+                    .unwrap_or(0)
+            },
+        );
         OrchestrationHost {
             snapshot,
             select_main_model,
             toggle_swarm,
+            stop_all_swarm_workers,
             open_graphvis,
             open_swarm_prompt,
             refresh_models,
