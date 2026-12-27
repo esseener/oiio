@@ -741,7 +741,7 @@ impl Workspace {
                     .px_3()
                     .py_2()
                     .cursor_pointer()
-                    .rounded_md()
+                    .rounded_full()
                     .when(is_selected, |el| el.bg(theme.TOOL_BG))
                     .hover(|el| el.bg(theme.TOOL_BG))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -815,8 +815,10 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_2()
-            .bg(theme.TOOL_BG)
-            .rounded_lg();
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
+            .rounded(Theme::radius_card());
         if let Some(session) = matches
             .iter()
             .find(|s| Some(&s.session_id) == selected.as_ref())
@@ -893,7 +895,7 @@ impl Workspace {
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded(Theme::radius_media())
                     .bg(theme.PANEL_BG)
                     .child(transcript),
             );
@@ -943,7 +945,7 @@ impl Workspace {
                             .cursor_pointer()
                             .px_3()
                             .py_2()
-                            .rounded_md()
+                            .rounded_full()
                             .hover(|el| el.bg(theme.TOOL_BG))
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.close_resume(window, cx)),
@@ -973,7 +975,7 @@ impl Workspace {
                                 .id(id)
                                 .px_3()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .when(value == filter, |el| el.bg(theme.TOOL_BG))
                                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1118,7 +1120,7 @@ fn resume_liveness_badge(
             .when_some(fill, |el, fill| el.bg(fill))
             .when(live == Liveness::Working, |el| match spinner {
                 Some(spinner) => el.child(div().flex_none().child(spinner)),
-                None => el.child(div().flex_none().size(px(7.0)).rounded_full().bg(ink)),
+                None => el,
             })
             .child(if jcode_desktop_i18n::is_zh() {
                 match label {

@@ -426,7 +426,7 @@ impl Panel {
                 div()
                     .debug_selector(move || format!("edit-preview-card-{index}").into())
                     .min_w_0()
-                    .rounded_lg()
+                    .rounded(Theme::radius_media())
                     .overflow_hidden()
                     .bg(Theme::global().CODE_BG)
                     .child(preview),
@@ -524,14 +524,14 @@ impl Panel {
         let file = &review.files[review.selected];
         let theme = Theme::global();
         let (root_label, rows) = tree_rows(&review.files, &review.collapsed);
-        let mono = theme.FONT_MONO.clone();
+        let mono = theme.FONT_MONO;
         let mut tree = div()
             .id("diff-tree-scroll")
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
             .py_1()
-            .font_family(mono.clone())
+            .font_family(mono)
             .text_size(crate::ui_scale::px(12.))
             .line_height(crate::ui_scale::px(22.));
         let base = usize::from(!root_label.is_empty());
@@ -691,7 +691,7 @@ impl Panel {
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                     .child(div().text_size(crate::ui_scale::px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.TEXT).child(crate::tr("Change review")))
                     .child(div().truncate().text_size(crate::ui_scale::px(10.)).text_color(theme.TEXT_DIM).child(review.source.clone())))
-                .child(div().id("diff-close").debug_selector(|| "diff-close".into()).px_2().py_1().rounded_md()
+                .child(div().id("diff-close").debug_selector(|| "diff-close".into()).px_2().py_1().rounded_full()
                     .text_size(crate::ui_scale::px(11.)).text_color(theme.TEXT_DIM).cursor_pointer().hover(|s| s.bg(theme.QUOTE_BG))
                     .child(if self.is_change_review() {
                         crate::tr("Close review · Esc")
@@ -704,7 +704,7 @@ impl Panel {
                     }))))
             .child(div().flex_1().min_h_0().flex()
                 .child(div().debug_selector(|| "diff-file-tree".into()).w(relative(0.25)).min_w(px(160.)).max_w(px(300.))
-                    .flex_none().flex().flex_col().m_2().mr_0().rounded_xl().border_1().border_color(theme.CODE_BORDER).bg(theme.CODE_BG).overflow_hidden()
+                    .flex_none().flex().flex_col().m_2().mr_0().rounded(Theme::radius_card()).border_1().border_color(theme.surface_panel_border()).bg(theme.surface_panel_bg()).overflow_hidden()
                     .child(div().flex_none().flex().items_center().gap_2().px_3().pt_2().pb_1()
                         .child(div().text_size(crate::ui_scale::px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(theme.TEXT).child(crate::tr("Files")))
                         .child(div().text_size(crate::ui_scale::px(11.)).text_color(theme.TEXT_FAINT).child(review.files.len().to_string())))

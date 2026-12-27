@@ -981,10 +981,12 @@ impl Panel {
     pub(super) fn render_composer_dock(
         &mut self,
         input_bounds: std::rc::Rc<std::cell::Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+        pinned_todo: Option<&TodoCardPayload>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let background = Theme::global().panel_background(self.surface_focused);
+        let theme = Theme::global();
+        let background = theme.panel_background(self.surface_focused);
         let wallpaper_mode = crate::wallpaper::render_surface_mode()
             == crate::wallpaper::WallpaperMode::Wallpaper;
         let dock_alpha = if wallpaper_mode {
@@ -1055,6 +1057,9 @@ impl Panel {
                             .flex()
                             .flex_col()
                             .gap_2()
+                            .children(pinned_todo.map(|payload| {
+                                self.render_pinned_todo(payload, window, cx)
+                            }))
                             .children(self.render_prompt_queue(cx))
                             .children(self.render_jarvis_pill(cx))
                             .children(self.render_voice_pending())
@@ -1141,8 +1146,10 @@ impl Render for LocationTooltip {
             .debug_selector(|| "composer-location-tooltip".into())
             .max_w(px(300.))
             .p_2()
-            .rounded_md()
-            .bg(Theme::global().HEADER_BG)
+            .rounded(Theme::radius_card())
+            .border_1()
+            .border_color(Theme::global().surface_float_border())
+            .bg(Theme::global().surface_float_bg())
             .text_size(crate::ui_scale::px(12.))
             .text_color(Theme::global().TEXT)
             .child(crate::tr("Switch folder"))

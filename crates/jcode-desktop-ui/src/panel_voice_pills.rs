@@ -378,7 +378,7 @@ impl Panel {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .bg(theme.PANEL_BG)
             .shadow_md()
             .text_color(theme.TEXT)

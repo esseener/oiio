@@ -384,14 +384,14 @@ pub(super) fn render(
         .flex_col()
         .max_w(px(720.0))
         .my_1()
-        .rounded_lg()
+        .rounded(Theme::radius_card())
         .border_1()
         .border_color(if failed {
             theme.ERROR
         } else {
-            theme.TOOL_BORDER
+            theme.surface_panel_border()
         })
-        .bg(theme.TOOL_BG)
+        .bg(theme.surface_panel_bg())
         .when(superseded.is_some(), |el| el.opacity(0.6))
         .overflow_hidden()
         .text_size(crate::ui_scale::px(13.0))
@@ -444,7 +444,7 @@ pub(super) fn render(
                             .id(("gmail-open", index))
                             .debug_selector(|| "gmail-compose-open".into())
                             .px_2()
-                            .rounded_md()
+                            .rounded_full()
                             .text_size(crate::ui_scale::px(12.0))
                             .text_color(theme.LINK)
                             .cursor_pointer()
@@ -550,7 +550,7 @@ pub(super) fn render(
                         div()
                             .id(("gmail-attachment", index * 64 + n))
                             .px_2()
-                            .rounded_md()
+                            .rounded_full()
                             .bg(theme.INLINE_CODE_BG)
                             .text_size(crate::ui_scale::px(12.0))
                             .text_color(theme.TEXT_DIM)

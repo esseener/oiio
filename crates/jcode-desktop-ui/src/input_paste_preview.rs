@@ -130,10 +130,10 @@ impl PromptInput {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_lg()
+            .rounded(Theme::radius_media())
             .border(px(chrome))
-            .border_color(Theme::global().PANEL_BORDER_FOCUS)
-            .bg(Theme::global().PANEL_BG)
+            .border_color(Theme::global().surface_float_border())
+            .bg(Theme::global().surface_float_bg())
             .p(px(12.0 * chrome))
             .child(
                 div()

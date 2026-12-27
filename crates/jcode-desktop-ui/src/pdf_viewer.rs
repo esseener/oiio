@@ -239,7 +239,7 @@ impl Render for PdfViewer {
                         .debug_selector(move || id.into())
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded_full()
                         .when(enabled, |view| {
                             view.cursor_pointer()
                                 .hover(|style| style.bg(Theme::global().QUOTE_BG))
@@ -287,7 +287,7 @@ impl Render for PdfViewer {
                         .debug_selector(move || id.into())
                         .px_2()
                         .py_1()
-                        .rounded_md()
+                        .rounded_full()
                         .cursor_pointer()
                         .hover(|style| style.bg(Theme::global().QUOTE_BG))
                         .child(label)

@@ -123,21 +123,21 @@ impl Workspace {
         let expanded = self.settings_group_expanded(id);
         let theme = Theme::global();
         let border_color = if expanded {
-            theme.INPUT_BORDER
+            theme.surface_panel_border()
         } else {
-            theme.PANEL_BORDER
+            theme.surface_pill_border(false)
         };
         let mut section = div()
             .id(format!("settings-section-{id}"))
             .debug_selector(move || format!("settings-section-{id}").into())
             .flex_none()
             .w_full()
-            .rounded_lg()
+            .rounded(Theme::radius_card())
             .border_1()
             .border_color(border_color)
             .flex()
             .flex_col()
-            .when(expanded, |el| el.my_1().bg(theme.REASONING_BG))
+            .when(expanded, |el| el.my_1().bg(theme.surface_panel_bg()))
             .child(self.settings_group_header(cx, id, title));
         if expanded {
             let body = div()
@@ -170,18 +170,18 @@ impl Workspace {
             .px_3()
             .py_2()
             .when(expanded, |el| {
-                el.rounded_t_lg()
+                el.rounded_t(Theme::radius_card())
                     .border_b_1()
-                    .border_color(theme.PANEL_BORDER)
+                    .border_color(theme.surface_panel_border())
             })
-            .when(!expanded, |el| el.rounded_lg())
+            .when(!expanded, |el| el.rounded(Theme::radius_card()))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap_2()
             .cursor_pointer()
-            .bg(theme.PANEL_BG)
+            .bg(theme.surface_pill_bg(expanded))
             .hover(|el| el.bg(theme.TOOL_BG))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -251,15 +251,17 @@ impl Workspace {
             .w_full()
             .px_3()
             .py_2()
-            .rounded_md()
+            .rounded_full()
+            .border_1()
+            .border_color(Theme::global().surface_pill_border(false))
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
             .gap_2()
             .cursor_pointer()
-            .bg(Theme::global().PANEL_BG)
-            .hover(|el| el.bg(Theme::global().TOOL_BG))
+            .bg(Theme::global().surface_pill_bg(false))
+            .hover(|el| el.bg(Theme::global().surface_pill_bg(true)))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
@@ -725,10 +727,10 @@ impl Workspace {
             .flex_col()
             .gap_3()
             .p_4()
-            .rounded_xl()
-            .bg(Theme::global().PANEL_BG)
+            .rounded(Theme::radius_card())
+            .bg(Theme::global().surface_float_bg())
             .border_1()
-            .border_color(Theme::global().PANEL_BORDER)
+            .border_color(Theme::global().surface_float_border())
             .child(
                 div()
                     .flex_none()

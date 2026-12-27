@@ -102,16 +102,6 @@ pub(super) fn unrouted_fallback_caption(brand: &str, zh: bool) -> String {
     }
 }
 
-/// Frosted floating surface for the quota popover and hover card. Glass panels
-/// keep the wallpaper blur visible instead of snapping to opaque paper.
-fn glass_popover_background(theme: &Theme) -> gpui::Rgba {
-    let mut surface = theme.PANEL_BG;
-    if surface.a < 1.0 {
-        surface.a = surface.a.max(0.95);
-    }
-    surface
-}
-
 /// State for the quota pill and popover, owned by `Workspace`.
 pub(super) struct State {
     pub(super) open: bool,
@@ -1058,15 +1048,6 @@ fn quota_ring(percent: f32, theme: &Theme) -> gpui::AnyElement {
         .into_any_element()
 }
 
-fn status_dot(color: gpui::Rgba) -> gpui::AnyElement {
-    div()
-        .flex_none()
-        .size(px(6.0))
-        .rounded_full()
-        .bg(color)
-        .into_any_element()
-}
-
 fn account_logo(account: &accounts::Account, size: f32, color: gpui::Rgba) -> gpui::AnyElement {
     match accounts::logo(&account.id) {
         Some(bytes) => gpui::svg()
@@ -1081,7 +1062,7 @@ fn account_logo(account: &accounts::Account, size: f32, color: gpui::Rgba) -> gp
             .flex()
             .items_center()
             .justify_center()
-            .rounded_sm()
+            .rounded_full()
             .bg(color.opacity(0.12))
             .text_size(crate::ui_scale::px(size * 0.62))
             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1107,7 +1088,7 @@ fn report_logo(report: &accounts::UsageReport, size: f32, color: gpui::Rgba) -> 
         .flex()
         .items_center()
         .justify_center()
-        .rounded_sm()
+        .rounded_full()
         .bg(color.opacity(0.12))
         .text_size(crate::ui_scale::px(size * 0.62))
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1250,12 +1231,11 @@ impl Render for QuotaTooltip {
                         .flex()
                         .items_center()
                         .gap_2()
-                        .child(status_dot(theme.OK))
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(theme.TEXT)
+                                .text_color(theme.OK)
                                 .child(format!(
                                     "{} · {}",
                                     account.brand,
@@ -1376,7 +1356,6 @@ impl Render for QuotaTooltip {
                         .items_center()
                         .gap_2()
                         .text_color(theme.WARN)
-                        .child(status_dot(theme.WARN))
                         .child(
                             div()
                                 .min_w_0()
@@ -1402,10 +1381,10 @@ impl Render for QuotaTooltip {
             .py_2()
             .min_w(px(220.))
             .max_w(px(320.))
-            .rounded_xl()
-            .bg(glass_popover_background(theme))
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_float_bg())
             .border_1()
-            .border_color(theme.PANEL_BORDER_FOCUS)
+            .border_color(theme.surface_float_border())
             .shadow_lg()
             .text_size(crate::ui_scale::px(11.))
             .flex()
@@ -1621,7 +1600,7 @@ fn notice_box(message: &str, theme: &Theme) -> gpui::AnyElement {
     div()
         .px_2()
         .py_1p5()
-        .rounded_lg()
+        .rounded(Theme::radius_card())
         .bg(theme.WARN.opacity(0.10))
         .text_size(crate::ui_scale::px(10.0))
         .line_height(crate::ui_scale::px(14.0))
@@ -1634,7 +1613,7 @@ fn error_box(message: &str, theme: &Theme) -> gpui::AnyElement {
     div()
         .px_2()
         .py_1p5()
-        .rounded_lg()
+        .rounded(Theme::radius_card())
         .bg(theme.ERROR_BG)
         .text_size(crate::ui_scale::px(10.0))
         .line_height(crate::ui_scale::px(14.0))
@@ -1830,57 +1809,32 @@ impl Workspace {
         quota_pill_width_tier(tab_budget)
     }
 
-    pub(super) fn render_quota_pill(
+    pub(super) fn render_quota_pill_inline(
         &self,
-        right_offset: f32,
         width: f32,
         height: f32,
-        caption_aligned: bool,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let top = if caption_aligned {
-            -STRIP_PADDING_TOP + 2.0
-        } else {
-            0.0
-        };
-        let pill_height = if caption_aligned { 30.0 } else { height };
-        self.render_quota_pill_at(right_offset, width, pill_height, top, cx)
+        self.render_quota_pill_body(width, height, cx)
     }
 
-    pub(super) fn render_single_panel_quota_pill(
+    pub(super) fn render_single_panel_quota_pill_with_width(
         &self,
-        window: &Window,
+        body_width: f32,
+        caption: bool,
         cx: &mut Context<Self>,
     ) -> Option<gpui::AnyElement> {
-        if cfg!(test) && self.accounts.is_empty() {
+        if body_width <= 0.0 || (cfg!(test) && self.accounts.is_empty()) {
             return None;
         }
-        let viewport_width = f32::from(window.viewport_size().width);
-        if viewport_width < 360.0 {
-            return None;
-        }
-        let caption = crate::window_caption::enabled() && !window.is_fullscreen();
-        let right_offset = if caption {
-            crate::window_caption::BUTTONS_WIDTH + 8.0
-        } else {
-            10.0
-        };
-        // Slot width minus the 8px margin is the pill body width.
-        let body_width = (self.quota_pill_width(viewport_width, cx) - 8.0).max(58.0);
-        let (top, height) = if caption {
-            (-crate::window_caption::HEIGHT + 2.0, 30.0)
-        } else {
-            (6.0, 26.0)
-        };
-        Some(self.render_quota_pill_at(right_offset, body_width, height, top, cx))
+        let height = if caption { 28.0 } else { 26.0 };
+        Some(self.render_quota_pill_body(body_width, height, cx))
     }
 
-    fn render_quota_pill_at(
+    fn render_quota_pill_body(
         &self,
-        right_offset: f32,
         width: f32,
         height: f32,
-        top: f32,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let theme = Theme::global();
@@ -1958,7 +1912,6 @@ impl Workspace {
                     .into_any_element(),
             );
         } else if let Some((_account, balance)) = relay_balance {
-            indicator.push(status_dot(theme.ACCENT));
             let label = if full {
                 format!("{} {balance}", headline_brand)
             } else {
@@ -1978,7 +1931,6 @@ impl Workspace {
             );
         } else if any_error || any_expired {
             let color = if any_error { theme.ERROR } else { theme.WARN };
-            indicator.push(status_dot(color));
             let label = if any_error {
                 zh_text("Alert", "异常")
             } else {
@@ -1995,7 +1947,6 @@ impl Workspace {
                     .into_any_element(),
             );
         } else if connected_count > 0 {
-            indicator.push(status_dot(theme.ACCENT));
             let label = if full {
                 if zh {
                     format!("额度 · {connected_count}")
@@ -2021,7 +1972,6 @@ impl Workspace {
                 .iter()
                 .any(|account| account.available() || account.status == "expired")
         {
-            indicator.push(status_dot(theme.TEXT_FAINT));
             let label = if full {
                 if zh {
                     format!("已隐藏 {}", hidden.len())
@@ -2042,7 +1992,6 @@ impl Workspace {
                     .into_any_element(),
             );
         } else if accounts::is_refreshing() {
-            indicator.push(status_dot(theme.TEXT_FAINT));
             indicator.push(
                 div()
                     .min_w_0()
@@ -2053,7 +2002,6 @@ impl Workspace {
                     .into_any_element(),
             );
         } else {
-            indicator.push(status_dot(theme.TEXT_FAINT));
             indicator.push(
                 div()
                     .min_w_0()
@@ -2070,28 +2018,27 @@ impl Workspace {
         let mut pill = div()
             .id("quota-monitor-pill")
             .debug_selector(|| "quota-monitor-pill".into())
-            .absolute()
-            .right(px(right_offset))
-            .top(px(top))
+            .flex_shrink_0()
             .w(px(width))
             .h(px(height))
             .occlude()
             .cursor_pointer()
-            .rounded_md()
+            .rounded_full()
             .border_1()
-            .border_color(if open {
-                theme.PANEL_BORDER_FOCUS
+            .border_color(theme.surface_pill_border(open))
+            .bg(if open {
+                theme.surface_pill_bg(true)
+            } else if let Some(tint) = tint {
+                tint
             } else {
-                theme.PANEL_BORDER.opacity(0.0)
+                theme.surface_pill_bg(false)
             })
-            .when(open, |el| el.bg(theme.PANEL_BG))
-            .when(!open, |el| el.when_some(tint, |el, tint| el.bg(tint)))
-            .hover(|el| el.bg(theme.PANEL_BG).text_color(theme.TEXT))
+            .hover(|el| el.bg(theme.surface_pill_bg(true)).text_color(theme.TEXT))
             .flex()
             .items_center()
             .justify_center()
             .gap(px(5.0))
-            .px(px(7.0))
+            .px(px(8.0))
             .text_color(theme.TEXT_DIM)
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -2622,10 +2569,10 @@ impl Workspace {
             .max_h(px(max_h))
             .flex()
             .flex_col()
-            .rounded_xl()
-            .bg(glass_popover_background(theme))
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_float_bg())
             .border_1()
-            .border_color(theme.PANEL_BORDER_FOCUS)
+            .border_color(theme.surface_float_border())
             .shadow_lg()
             .occlude()
             .on_mouse_down_out(cx.listener(|this, _, _, cx| {
@@ -2856,11 +2803,6 @@ impl Workspace {
             let active = selected.as_deref() == Some(id.as_str());
             let chip_id = format!("quota-filter-{id}");
             let debug_id = chip_id.clone();
-            let dot_color = if account.status == "expired" {
-                theme.WARN
-            } else {
-                theme.OK
-            };
             let trailing: gpui::AnyElement = match account.max_usage_percent() {
                 Some(percent) if percent.is_finite() => div()
                     .flex_none()
@@ -2873,7 +2815,7 @@ impl Workspace {
                         is_zh(),
                     ))
                     .into_any_element(),
-                _ => status_dot(dot_color),
+                _ => div().flex_none().into_any_element(),
             };
             let click_id = id.clone();
             bar = bar.child(
@@ -3039,10 +2981,10 @@ impl Workspace {
             .flex_none()
             .w_full()
             .min_w_0()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .border_1()
-            .border_color(theme.PANEL_BORDER.opacity(0.55))
-            .bg(theme.TOOL_BG)
+            .border_color(theme.surface_panel_border())
+            .bg(theme.surface_panel_bg())
             .p_3()
             .flex()
             .flex_col()
@@ -3078,7 +3020,7 @@ impl Workspace {
                     .flex_none()
                     .w_full()
                     .min_w_0()
-                    .rounded_lg()
+                    .rounded(Theme::radius_card())
                     .border_1()
                     .border_color(if is_matched || is_active {
                         theme.ACCENT.opacity(0.32)
@@ -3299,10 +3241,10 @@ impl Workspace {
             .flex_none()
             .w_full()
             .min_w_0()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .border_1()
-            .border_color(theme.PANEL_BORDER.opacity(0.55))
-            .bg(theme.TOOL_BG)
+            .border_color(theme.surface_panel_border())
+            .bg(theme.surface_panel_bg())
             .p_3()
             .flex()
             .flex_col()
@@ -3315,7 +3257,6 @@ impl Workspace {
                     .gap_2()
                     .text_size(crate::ui_scale::px(10.0))
                     .text_color(theme.OK)
-                    .child(status_dot(theme.OK))
                     .child(div().min_w_0().truncate().child(if is_zh() {
                         format!("已连接 · {}", account.auth_kind)
                     } else {
@@ -3355,7 +3296,7 @@ impl Workspace {
             .flex_none()
             .w_full()
             .min_w_0()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .border_1()
             .border_color(theme.WARN.opacity(0.35))
             .bg(theme.WARN.opacity(0.10))

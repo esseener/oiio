@@ -5915,7 +5915,7 @@ impl Workspace {
             .flex_none()
             .px_2()
             .py_2()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .flex()
             .flex_col()
             .gap_2()
@@ -7034,7 +7034,7 @@ impl Workspace {
                     } else {
                         Theme::global().HEADER_BG
                     })
-                    .rounded_xl()
+                    .rounded(Theme::radius_media())
                     .overflow_hidden()
                     .cursor_pointer()
                     .hover(|el| el.bg(Theme::global().TOOL_BG))
@@ -7103,7 +7103,7 @@ impl Workspace {
                 .border_2()
                 .border_dashed()
                 .border_color(Theme::global().PANEL_BORDER)
-                .rounded_xl()
+                .rounded(Theme::radius_card())
                 .cursor_pointer()
                 .text_color(Theme::global().TEXT_DIM)
                 .hover(|el| {
@@ -8101,7 +8101,7 @@ impl Workspace {
                             .debug_selector(|| "sidebar-close-selected".into())
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_full()
                             .bg(Theme::global().ACCENT_DIM)
                             .cursor_pointer()
                             .child(crate::tr("Close selected"))
@@ -8279,12 +8279,12 @@ impl Workspace {
                                     .flex()
                                     .flex_col()
                                     .gap(px(1.0))
-                                    .rounded_lg()
+                                    .rounded(Theme::radius_card())
                                     .cursor_pointer()
                                     .when(selected && folders, |el| el.child(folder_surface::measure(
                                         folder_frame.clone(), folder_surface::Region::SelectedTab,
                                     )))
-                                    .when(!folders, |el| el.mr_2().rounded_lg().bg(if selected {
+                                    .when(!folders, |el| el.mr_2().rounded(Theme::radius_card()).bg(if selected {
                                         Theme::global().PANEL_BG
                                     } else {
                                         Theme::global().HEADER_BG
@@ -9061,15 +9061,6 @@ impl Workspace {
             Theme::global().TEXT_DIM
         };
 
-        // Keep this indicator still. Repeating element animations schedule a
-        // repaint of the complete workspace, which is especially expensive in a
-        // source/debug build and while several markdown transcripts are visible.
-        // State transitions still notify the workspace and update the label.
-        let dot = div().size(px(6.0)).flex_none().rounded_full().bg(ink);
-        let dot: gpui::AnyElement = dot
-            .opacity(if busy { 0.65 } else { 1.0 })
-            .into_any_element();
-
         let mut chip = div()
             .id("update-chip")
             // Tagged so a render test can prove the chip painted and can click
@@ -9082,21 +9073,21 @@ impl Workspace {
             .flex_row()
             .items_center()
             .gap_2()
-            .px_2p5()
+            .px_3()
             .py_1()
-            .rounded_md()
-            .bg(Theme::global().MINIMAP_BG)
+            .rounded_full()
+            .bg(Theme::global().surface_float_bg())
             .border_1()
             .border_color(if actionable {
                 Theme::global().PANEL_BORDER_FOCUS
             } else {
-                Theme::global().PANEL_BORDER
+                Theme::global().surface_float_border()
             })
             .text_size(crate::ui_scale::px(10.5))
             .font_family(Theme::global().FONT_MONO)
             .text_color(ink)
+            .opacity(if busy { 0.78 } else { 1.0 })
             .occlude()
-            .child(dot)
             .child(label);
 
         if actionable {
@@ -9243,7 +9234,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_sm()
+                    .rounded_full()
                     .bg(Theme::global().INLINE_CODE_BG)
                     .text_size(crate::ui_scale::px(10.0))
                     .text_color(ink)
@@ -9547,27 +9538,14 @@ impl Workspace {
                     .when(!grows, |row| row.h(px(ACCOUNT_ROW_HEIGHT)))
                     .py_1()
                     .overflow_hidden()
-                    .rounded_md()
+                    .rounded_full()
                     .flex()
                     .items_center()
                     .when(grows, |row| row.items_start())
                     .gap_2()
-                    .hover(|el| el.bg(Theme::global().HEADER_BG))
+                    .hover(|el| el.bg(Theme::global().surface_pill_bg(true)))
                     .child(logo)
-                    .child(details)
-                    .child(
-                        div()
-                            .flex_none()
-                            .size(px(5.0))
-                            .rounded_full()
-                            .bg(if available {
-                                Theme::global().OK
-                            } else if account.status == "expired" {
-                                Theme::global().WARN
-                            } else {
-                                Theme::global().TEXT_FAINT
-                            }),
-                    ),
+                    .child(details),
             );
         }
 
@@ -9896,7 +9874,7 @@ impl Workspace {
                     .flex_none()
                     .px_3()
                     .py_2()
-                    .rounded_sm()
+                    .rounded_full()
                     .cursor_pointer()
                     .text_color(if preset == active {
                         Theme::global().ACCENT
@@ -10054,7 +10032,7 @@ impl Workspace {
                         .flex_none()
                         .px_2()
                         .py_2()
-                        .rounded_sm()
+                        .rounded_full()
                         .flex()
                         .justify_between()
                         .items_center()
@@ -10106,7 +10084,7 @@ impl Workspace {
                         .flex_none()
                         .px_2()
                         .py_2()
-                        .rounded_sm()
+                        .rounded(Theme::radius_card())
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -10139,7 +10117,7 @@ impl Workspace {
                                         .debug_selector(|| "settings-text-scale-out".into())
                                         .px_2()
                                         .py_1()
-                                        .rounded_sm()
+                                        .rounded_full()
                                         .cursor_pointer()
                                         .bg(Theme::global().TOOL_BG)
                                         .hover(|el| el.bg(Theme::global().HEADER_BG))
@@ -10157,7 +10135,7 @@ impl Workspace {
                                         .debug_selector(|| "settings-text-scale-in".into())
                                         .px_2()
                                         .py_1()
-                                        .rounded_sm()
+                                        .rounded_full()
                                         .cursor_pointer()
                                         .bg(Theme::global().TOOL_BG)
                                         .hover(|el| el.bg(Theme::global().HEADER_BG))
@@ -10175,7 +10153,7 @@ impl Workspace {
                                         .debug_selector(|| "settings-text-scale-reset".into())
                                         .px_2()
                                         .py_1()
-                                        .rounded_sm()
+                                        .rounded_full()
                                         .cursor_pointer()
                                         .bg(Theme::global().TOOL_BG)
                                         .hover(|el| el.bg(Theme::global().HEADER_BG))
@@ -10206,7 +10184,7 @@ impl Workspace {
                         .flex_none()
                         .px_2()
                         .py_2()
-                        .rounded_sm()
+                        .rounded_full()
                         .flex()
                         .justify_between()
                         .items_center()
@@ -10257,7 +10235,7 @@ impl Workspace {
                         .flex_none()
                         .px_2()
                         .py_2()
-                        .rounded_sm()
+                        .rounded_full()
                         .flex()
                         .justify_between()
                         .items_center()
@@ -10376,7 +10354,7 @@ impl Workspace {
                             .flex_none()
                             .px_2()
                             .py_2()
-                            .rounded_sm()
+                            .rounded_full()
                             .flex()
                             .justify_between()
                             .gap_2()
@@ -10421,7 +10399,7 @@ impl Workspace {
                             .flex_none()
                             .px_2()
                             .py_2()
-                            .rounded_sm()
+                            .rounded_full()
                             .flex()
                             .justify_between()
                             .gap_2()
@@ -10474,7 +10452,7 @@ impl Workspace {
                             .flex_none()
                             .px_2()
                             .py_2()
-                            .rounded_sm()
+                            .rounded_full()
                             .flex()
                             .justify_between()
                             .items_center()
@@ -10713,7 +10691,7 @@ impl Workspace {
                         .flex_none()
                         .px_2()
                         .py_1()
-                        .rounded_sm()
+                        .rounded_full()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -10814,7 +10792,7 @@ impl Workspace {
                                 .flex_none()
                                 .px_2()
                                 .py_2()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(Theme::global().PANEL_BG)
                                 .hover(|el| el.bg(Theme::global().TOOL_BG))
@@ -10833,7 +10811,7 @@ impl Workspace {
                                 .flex_none()
                                 .px_2()
                                 .py_2()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(Theme::global().PANEL_BG)
                                 .hover(|el| el.bg(Theme::global().TOOL_BG))
@@ -10852,7 +10830,7 @@ impl Workspace {
                                 .flex_none()
                                 .px_2()
                                 .py_2()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(Theme::global().PANEL_BG)
                                 .hover(|el| el.bg(Theme::global().TOOL_BG))
@@ -10872,7 +10850,7 @@ impl Workspace {
                                 .debug_selector(|| "settings-machines".into())
                                 .px_2()
                                 .py_2()
-                                .rounded_sm()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(Theme::global().PANEL_BG)
                                 .hover(|el| el.bg(Theme::global().TOOL_BG))
@@ -10912,7 +10890,7 @@ impl Workspace {
                         .debug_selector(|| "settings-updates-about".into())
                         .px_3()
                         .py_3()
-                        .rounded_lg()
+                        .rounded(Theme::radius_card())
                         .bg(Theme::global().PANEL_BG)
                         .flex()
                         .flex_col()
@@ -11211,7 +11189,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap(px(MINIMAP_ROW_GAP))
-            .rounded_lg()
+            .rounded(Theme::radius_card())
             .bg(Theme::global().MINIMAP_BG)
             .border_1()
             .border_color(Theme::global().PANEL_BORDER)
@@ -11572,7 +11550,7 @@ impl Workspace {
             .bg(Theme::global().PANEL_BG)
             .border_1()
             .border_color(Theme::global().PANEL_BORDER_FOCUS)
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .child(
                 div()
                     .flex()
@@ -11614,7 +11592,7 @@ impl Workspace {
             card = card.child(
                 div()
                     .p_2p5()
-                    .rounded_lg()
+                    .rounded(Theme::radius_card())
                     .bg(Theme::global().HEADER_BG)
                     .border_1()
                     .border_color(Theme::global().PANEL_BORDER)
@@ -11647,7 +11625,7 @@ impl Workspace {
         card = card.child(
             div()
                 .p_2p5()
-                .rounded_lg()
+                .rounded(Theme::radius_card())
                 .bg(Theme::global().HEADER_BG)
                 .text_size(crate::ui_scale::px(11.0))
                 .text_color(Theme::global().TEXT_DIM)
@@ -11672,7 +11650,7 @@ impl Workspace {
                 .id("new-help-session")
                 .mt_3()
                 .p_3()
-                .rounded_lg()
+                .rounded(Theme::radius_card())
                 .bg(Theme::global().HEADER_BG)
                 .border_1()
                 .border_color(Theme::global().PANEL_BORDER)
@@ -11878,7 +11856,7 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .when(!inline, |el| {
-                        el.rounded_lg()
+                        el.rounded(Theme::radius_card())
                             .border_1()
                             .border_color(Theme::global().PANEL_BORDER_FOCUS)
                             .bg(Theme::global().PANEL_BG)
@@ -11937,7 +11915,7 @@ impl Workspace {
                                     .debug_selector(|| "folder-picker-home".into())
                                     .px_3()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .bg(Theme::global().HEADER_BG)
                                     .hover(|el| el.text_color(Theme::global().TEXT))
@@ -11957,7 +11935,7 @@ impl Workspace {
                                     .debug_selector(|| "folder-picker-computer".into())
                                     .px_3()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded_full()
                                     .cursor_pointer()
                                     .bg(Theme::global().HEADER_BG)
                                     .hover(|el| el.text_color(Theme::global().TEXT))
@@ -11976,7 +11954,7 @@ impl Workspace {
                                         .debug_selector(|| "folder-picker-native".into())
                                         .px_3()
                                         .py_1()
-                                        .rounded_md()
+                                        .rounded_full()
                                         .cursor_pointer()
                                         .bg(Theme::global().HEADER_BG)
                                         .hover(|el| el.text_color(Theme::global().TEXT))
@@ -12005,7 +11983,7 @@ impl Workspace {
                                 .mb_3()
                                 .px_3()
                                 .py_2()
-                                .rounded_md()
+                                .rounded_full()
                                 .border_1()
                                 .border_color(Theme::global().INPUT_BORDER)
                                 .bg(Theme::global().INPUT_BG)
@@ -12030,7 +12008,7 @@ impl Workspace {
                                 .debug_selector(|| "folder-picker-open".into())
                                 .px_4()
                                 .py_2()
-                                .rounded_md()
+                                .rounded_full()
                                 .cursor_pointer()
                                 .bg(Theme::global().ACCENT)
                                 .text_color(Theme::global().BG)
@@ -12267,26 +12245,6 @@ impl Render for Workspace {
         // so no chrome should reserve space for them.
         let fullscreen = window.is_fullscreen();
         let content_top_inset = content_top_inset(sidebar_shown, fullscreen);
-        // 多面板主界面的 OiiO 更新胶囊：仅在有值得注意的更新态时浮于画布
-        // 顶栏右侧（避开 minimap 与窗口按钮区），不占布局、无圆点无红框，
-        // 与单面板共用 render_oiio_update_capsule 同一入口与点击语义。
-        // 常态不显示，避免与会话标签争抢头部宽度。
-        let update_capsule = {
-            let noteworthy = !matches!(crate::updates::current(), crate::updates::UpdateState::Idle)
-                || matches!(
-                    crate::updates::release_status(),
-                    crate::updates::ReleaseStatus::Newer { .. }
-                );
-            noteworthy.then(|| self.render_oiio_update_capsule(cx))
-        };
-        let update_capsule_right = if self.show_minimap
-            && live_tabs::minimap_fits_header(canvas_w)
-            && !self.slots.is_empty()
-        {
-            MINIMAP_WIDTH + MINIMAP_RIGHT + 160.0
-        } else {
-            160.0
-        };
         // Reserve the shared version footer outside the session canvas.
         let viewport_h =
             (f32::from(viewport.height) - content_top_inset).max(0.0);
@@ -12412,7 +12370,7 @@ impl Render for Workspace {
                 .absolute()
                 .top(px(content_top_inset + 10.0))
                 .right(px(12.0))
-                .rounded_md()
+                .rounded_full()
                 .px_3()
                 .py_2()
                 .bg(gpui::rgba(0x0a0a0ae8))
@@ -12676,18 +12634,6 @@ impl Render for Workspace {
                                         window,
                                         cx,
                                     ))
-                                    .when_some(update_capsule, |el, capsule| {
-                                        el.child(
-                                            div()
-                                                .debug_selector(|| {
-                                                    "workspace-oiio-update-capsule".into()
-                                                })
-                                                .absolute()
-                                                .top(px(5.0))
-                                                .right(px(update_capsule_right))
-                                                .child(capsule),
-                                        )
-                                    })
                                     .when(
                                         self.show_minimap
                                             && live_tabs::minimap_fits_header(canvas_w)
@@ -12736,9 +12682,10 @@ impl Render for Workspace {
             .when_some(self.render_quota_popover(window, cx), |root, popover| {
                 root.child(popover)
             })
-            .when(self.show_beta_notice, |root| {
-                root.child(self.render_beta_notice(window, cx))
-            })
+            .when(
+                self.show_beta_notice && !self.quota_bar.open && self.settings_modal.is_none(),
+                |root| root.child(self.render_beta_notice(window, cx)),
+            )
             .children(self.render_applet_overlays(window, cx))
             .children(self.render_applet_consent(cx))
             .children(self.render_applet_toast(cx))

@@ -221,22 +221,29 @@ const CHAR_WIDTH: f32 = 5.4;
 
 fn label_width(text: &str) -> f32 {
     text.chars()
-        .map(|ch| if ch.is_ascii() { CHAR_WIDTH } else { CHAR_WIDTH * 1.8 })
+        .map(|ch| if ch.is_ascii() { CHAR_WIDTH } else { CHAR_WIDTH * 2.0 })
         .sum()
 }
 
 /// Size the pill to its short version string, with room for an optional action
 /// and the result of a check the user asked for.
 pub(super) fn pill_width() -> f32 {
+    pill_width_at_scale(crate::ui_scale::scale())
+}
+
+pub(super) fn pill_width_at_scale(scale: f32) -> f32 {
+    let s = scale.max(0.75);
     let (_, action) = status_label(
         &updates::release_status(),
         &updates::current(),
         updates::is_source_build(),
     );
     let version =
-        ((crate::build_info::VERSION.len() + 1) as f32 * CHAR_WIDTH + 16.0).clamp(64.0, 132.0);
-    let feedback = visible_feedback().map_or(0.0, |(text, _)| label_width(&text) + 8.0);
-    (version + feedback + action.map_or(0.0, |label| label_width(label) + 12.0)).ceil()
+        ((crate::build_info::VERSION.len() + 1) as f32 * CHAR_WIDTH * s + 16.0 * s)
+            .clamp(64.0 * s, 132.0 * s);
+    let feedback = visible_feedback().map_or(0.0, |(text, _)| (label_width(&text) + 10.0) * s);
+    let action_w = action.map_or(0.0, |label| (label_width(label) + 16.0) * s);
+    (version + feedback + action_w).ceil()
 }
 
 impl Workspace {
@@ -341,17 +348,21 @@ impl Workspace {
         div()
             .id(format!("workspace-version{id_suffix}"))
             .debug_selector(|| format!("workspace-version{id_suffix}"))
-            .w(px(width - 4.0))
-            .h(crate::ui_scale::px(18.0))
+            .flex_shrink_0()
+            .w(px((width - 4.0).max(0.0)))
+            .h(crate::ui_scale::px(22.0))
+            .overflow_hidden()
             .rounded_full()
-            .bg(Theme::global().PANEL_BG)
-            .px(px(6.0))
+            .bg(theme.surface_pill_bg(false))
+            .border_1()
+            .border_color(theme.surface_pill_border(false))
+            .px(crate::ui_scale::px(7.0))
             .flex()
             .items_center()
-            .gap(px(4.0))
+            .gap(crate::ui_scale::px(4.0))
             .occlude()
             .cursor_pointer()
-            .hover(|el| el.bg(Theme::global().ACCENT.opacity(0.08)))
+            .hover(|el| el.bg(theme.surface_pill_bg(true)))
             .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -408,7 +419,7 @@ impl Workspace {
                         .id(format!("workspace-update-button{id_suffix}"))
                         .debug_selector(|| format!("workspace-update-button{id_suffix}"))
                         .flex_none()
-                        .px_1()
+                        .px(crate::ui_scale::px(5.0))
                         .h(crate::ui_scale::px(16.0))
                         .flex()
                         .items_center()
@@ -441,6 +452,12 @@ impl Workspace {
             .items_center()
             .child(self.render_version_pill(width, "", cx))
             .into_any_element()
+    }
+
+    /// 判断 OiiO 更新胶囊是否处于值得提醒的状态（非 Idle 或存在新版本）。
+    pub(super) fn oiio_update_capsule_noteworthy() -> bool {
+        !matches!(updates::current(), UpdateState::Idle)
+            || matches!(updates::release_status(), ReleaseStatus::Newer { .. })
     }
 
     /// OiiO 更新胶囊的唯一渲染入口：主界面与单面板共用同一实现，
@@ -786,5 +803,25 @@ mod tests {
         );
         updates::clear_test_actions();
         updates::set_release_status(ReleaseStatus::Source);
+    }
+
+    #[test]
+    fn pill_width_scales_linearly_with_ui_scale() {
+        let w_100 = pill_width_at_scale(1.0);
+        let w_125 = pill_width_at_scale(1.25);
+        let w_150 = pill_width_at_scale(1.5);
+        assert!(
+            w_125 > w_100,
+            "1.25x pill width ({w_125}) must exceed 1.0x ({w_100})"
+        );
+        assert!(
+            w_150 > w_125,
+            "1.5x pill width ({w_150}) must exceed 1.25x ({w_125})"
+        );
+        assert!(
+            (w_150 / w_100 - 1.5).abs() < 0.08,
+            "1.5x/1.0x ratio should stay close to 1.5 (got {})",
+            w_150 / w_100
+        );
     }
 }

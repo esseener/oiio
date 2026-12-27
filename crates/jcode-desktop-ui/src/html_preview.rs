@@ -514,7 +514,7 @@ impl Render for Preview {
             .overflow_hidden()
             .border_1()
             .border_color(theme.CODE_BORDER)
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .bg(theme.CODE_BG)
             .on_mouse_down(
                 MouseButton::Right,

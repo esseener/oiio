@@ -1795,7 +1795,7 @@ impl Panel {
                 .id("todoist-project-all")
                 .px_2()
                 .py_1()
-                .rounded_md()
+                .rounded_full()
                 .cursor_pointer()
                 .bg(if selected.is_none() {
                     Theme::global().ACCENT_DIM
@@ -1822,7 +1822,7 @@ impl Panel {
                     .id(("todoist-project", index))
                     .px_2()
                     .py_1()
-                    .rounded_md()
+                    .rounded_full()
                     .cursor_pointer()
                     .flex()
                     .items_center()
@@ -1907,7 +1907,7 @@ impl Panel {
                     .flex_none()
                     .px_3()
                     .py_2()
-                    .rounded_lg()
+                    .rounded(Theme::radius_card())
                     .border_1()
                     .border_color(Theme::global().PANEL_BORDER_IDLE)
                     .bg(Theme::global().BG)
@@ -2011,7 +2011,7 @@ impl Panel {
                             .id("todoist-refresh")
                             .px_2()
                             .py_1()
-                            .rounded_md()
+                            .rounded_full()
                             .cursor_pointer()
                             .text_size(crate::ui_scale::px(11.))
                             .text_color(Theme::global().TEXT_DIM)
@@ -5175,7 +5175,7 @@ impl Panel {
             .gap_1p5()
             .px_1p5()
             .py(crate::ui_scale::px(3.0))
-            .rounded_md()
+            .rounded_full()
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
             .text_size(crate::ui_scale::px(11.5))
@@ -5227,7 +5227,7 @@ impl Panel {
                         .flex_none()
                         .px_1p5()
                         .py(crate::ui_scale::px(1.0))
-                        .rounded_md()
+                        .rounded_full()
                         .bg(error_pill_bg)
                         .text_color(theme.ERROR)
                         .child(format!("{} {}", stats.errors, crate::tr("Error"))),
@@ -5900,7 +5900,7 @@ impl Panel {
                                 .mt_1()
                                 .mb_1()
                                 .p_3()
-                                .rounded_lg()
+                                .rounded(Theme::radius_media())
                                 .bg(Theme::global().CODE_BG)
                                 .font_family(Theme::global().FONT_MONO)
                                 .text_size(crate::ui_scale::px(11.5))
@@ -6093,10 +6093,10 @@ impl Panel {
             .flex_col()
             .gap(px(2.))
             .p(px(4.))
-            .rounded_lg()
+            .rounded(Theme::radius_card())
             .border_1()
-            .border_color(theme.PANEL_BORDER)
-            .bg(theme.popover_background())
+            .border_color(theme.surface_float_border())
+            .bg(theme.surface_float_bg())
             .shadow_lg()
             .occlude()
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
@@ -6521,7 +6521,7 @@ impl Render for Panel {
                     .id(("unfinished-session", index))
                     .debug_selector(move || format!("unfinished-session-{index}").into())
                     .p_3()
-                    .rounded_lg()
+                    .rounded(Theme::radius_card())
                     .border_1()
                     .border_color(Theme::global().PANEL_BORDER)
                     .bg(Theme::global().HEADER_BG)
@@ -6640,18 +6640,19 @@ impl Render for Panel {
         // The publish tracker replaces the collapsible todo summary with
         // fixed, always-visible pipeline stages fed by the same snapshot.
         let publish_tracker = self.render_publish_tracker(latest_todo.as_deref());
+        let has_publish_tracker = publish_tracker.is_some();
         let pinned_todo = latest_todo.filter(|payload| {
             !payload.todos.is_empty()
                 && pinned_todo::has_active_todos(&payload.todos)
                 && publish_tracker.is_none()
         });
-        let has_pinned_todo = pinned_todo.is_some() || publish_tracker.is_some();
         // Pinned chrome resizes the transcript viewport when it changes.
         let mut tail_header = tail_headers[usize::from(publish_tracker.is_some())];
         if pinned_todo.is_some() && self.todos_expanded {
             // A disclosure changes the viewport, not the transcript's live tail.
             tail_header = !tail_header;
         }
+        let docked_pinned_todo = pinned_todo.clone();
         // A separate virtual row keeps activity below text, reasoning, and tools.
         // Only the small Spinner entity ticks, never the transcript itself.
         let row_count = rows.len();
@@ -7263,13 +7264,12 @@ impl Render for Panel {
                     .child(label)
             }))
             .children(publish_tracker)
-            .children(pinned_todo.map(|payload| self.render_pinned_todo(&payload, window, cx)))
             .child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .relative()
-                    .when(!has_pinned_todo, |body| body.mt_2())
+                    .when(!has_publish_tracker, |body| body.mt_2())
                     // Pace both wheel and touchpad movement on display frames.
                     // Precise deltas use a much shorter smoothing window so
                     // native gesture control stays responsive.
@@ -7340,7 +7340,12 @@ impl Render for Panel {
                     .child(transcript)
                     .children(self.render_pinned_prompt(window, cx))
                     .when(docked_composer, |el| {
-                        el.child(self.render_composer_dock(input_bounds.clone(), window, cx))
+                        el.child(self.render_composer_dock(
+                            input_bounds.clone(),
+                            docked_pinned_todo.as_deref(),
+                            window,
+                            cx,
+                        ))
                     })
                     .child(startup::input_marker(body_bounds.clone()))
                     .child(self.prompt_visibility_observer(prompt_rows, cx))
@@ -8593,10 +8598,10 @@ fn render_transcript_todo(
         .flex_none()
         .flex_col()
         .gap_1()
-        .rounded_md()
+        .rounded(Theme::radius_card())
         .border_1()
-        .border_color(Theme::global().TOOL_BORDER)
-        .bg(Theme::global().TOOL_BG)
+        .border_color(Theme::global().surface_panel_border())
+        .bg(Theme::global().surface_panel_bg())
         .px_2()
         .py_1p5()
         .child(

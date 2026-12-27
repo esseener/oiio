@@ -433,7 +433,7 @@ impl Panel {
             // Mask transcript ink behind the prompt. The separate fade below
             // starts fully opaque, avoiding a hard edge where a solid backdrop
             // meets a partially transparent shadow.
-            .when(wallpaper_mode, |overlay| overlay.rounded_lg())
+            .when(wallpaper_mode, |overlay| overlay.rounded(Theme::radius_card()))
             .bg(background)
             .max_h(max_height)
             .when(self.offscreen_prompt_clip.is_some(), |overlay| {

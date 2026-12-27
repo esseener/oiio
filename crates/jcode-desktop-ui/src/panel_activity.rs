@@ -483,12 +483,9 @@ impl super::Panel {
         let has_details = details.has_details();
         let expanded = has_details && self.activity_details_expanded;
 
-        let mut hover_fill = theme.TEXT;
-        hover_fill.a = 0.05;
-        let mut drawer_bg = theme.TOOL_BG;
-        drawer_bg.a = drawer_bg.a.min(0.22);
-        let mut drawer_border = theme.PANEL_BORDER;
-        drawer_border.a = drawer_border.a.min(0.24);
+        let hover_fill = theme.surface_pill_bg(false);
+        let drawer_bg = theme.surface_float_bg();
+        let drawer_border = theme.surface_float_border();
 
         let bar_row = div()
             .debug_selector(|| "unified-activity-bar".into())
@@ -544,9 +541,9 @@ impl super::Panel {
                                 .id("activity-details-toggle")
                                 .debug_selector(|| "activity-details-toggle".into())
                                 .flex_none()
-                                .px_1p5()
-                                .py(px(1.0))
-                                .rounded_md()
+                                .px_2()
+                                .py(px(1.5))
+                                .rounded_full()
                                 .text_size(crate::ui_scale::px(10.5))
                                 .text_color(theme.TEXT_DIM)
                                 .cursor_pointer()
@@ -581,7 +578,7 @@ impl super::Panel {
             .overflow_y_scroll()
             .px_2p5()
             .py_1p5()
-            .rounded_lg()
+            .rounded(Theme::radius_card())
             .bg(drawer_bg)
             .border_1()
             .border_color(drawer_border)

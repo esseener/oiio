@@ -269,7 +269,7 @@ fn node(
             .flex_col()
             .gap(space(Space::Sm, cx.compact))
             .p(space(Space::Md, cx.compact))
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .bg(theme.TOOL_BG)
             .when_some(title.as_ref(), |el, title| {
                 el.child(
@@ -449,7 +449,7 @@ fn node(
                 .flex()
                 .flex_col()
                 .overflow_x_scroll()
-                .rounded_xl()
+                .rounded(Theme::radius_card())
                 .bg(theme.TOOL_BG)
                 .py_1()
                 .child(
@@ -963,7 +963,7 @@ fn image(
         .flex_none()
         .bg(theme.INLINE_CODE_BG);
     frame = match shape {
-        ImageShape::Rounded => frame.rounded_lg(),
+        ImageShape::Rounded => frame.rounded(Theme::radius_media()),
         ImageShape::Circle => frame.rounded_full(),
         ImageShape::Square => frame,
     };
@@ -1011,7 +1011,7 @@ fn image(
         Some(source) => frame.child(
             match shape {
                 // GPUI clips image sprites by their own radii, not the parent's.
-                ImageShape::Rounded => img(source).rounded_lg(),
+                ImageShape::Rounded => img(source).rounded(Theme::radius_media()),
                 ImageShape::Circle => img(source).rounded_full(),
                 ImageShape::Square => img(source),
             }

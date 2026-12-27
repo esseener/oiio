@@ -120,10 +120,10 @@ impl Render for BuildTooltip {
             .px_3()
             .py_2()
             .max_w(px(420.))
-            .rounded_md()
-            .bg(theme.HEADER_BG)
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_float_bg())
             .border_1()
-            .border_color(theme.PANEL_BORDER)
+            .border_color(theme.surface_float_border())
             .text_size(crate::ui_scale::px(11.))
             .text_color(theme.TEXT_DIM)
             .child(format!(

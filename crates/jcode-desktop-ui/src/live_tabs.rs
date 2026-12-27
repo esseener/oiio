@@ -40,6 +40,7 @@ const TAB_ACTION_SIZE: f32 = 20.0;
 const TAB_SWARM_BADGE_HEIGHT: f32 = 16.0;
 /// Diameter of the solid dot inside the swarm tab badge. Even, like the
 /// badge height, so both centres land on whole pixels.
+#[cfg(test)]
 const TAB_SWARM_BADGE_DOT_SIZE: f32 = 6.0;
 /// Gradient strip ahead of the floating tab actions. The title must surrender
 /// this much width too when the actions' backing is translucent.
@@ -539,10 +540,10 @@ impl Render for TabTooltip {
             .max_w(px(360.0))
             .px_2()
             .py_1()
-            .rounded_md()
+            .rounded(Theme::radius_card())
             .border_1()
-            .border_color(Theme::global().PANEL_BORDER)
-            .bg(Theme::global().PANEL_BG)
+            .border_color(Theme::global().surface_float_border())
+            .bg(Theme::global().surface_float_bg())
             .text_color(Theme::global().TEXT)
             .text_size(crate::ui_scale::px(12.0))
             .child(self.0.clone())
@@ -664,9 +665,7 @@ impl Workspace {
         };
         div()
             .debug_selector(|| "tab-next-workspace-slot".into())
-            .absolute()
-            .right(px(TAB_CLOSE_WIDTH + TAB_NEW_WIDTH))
-            .top_0()
+            .flex_shrink_0()
             .w(px(TAB_NEXT_WORKSPACE_WIDTH))
             .h(px(TAB_HEIGHT))
             .flex()
@@ -710,6 +709,127 @@ impl Workspace {
     }
 }
 
+pub(super) const HEADER_CLUSTER_GAP: f32 = 6.0;
+const HEADER_MIN_TAB_TRACK: f32 = 96.0;
+
+/// 计算顶栏右侧流式控制簇的总预留宽度（覆盖更新胶囊、额度胶囊与右侧操作按钮），
+/// 确保左侧标签页区域绝不会钻到右侧控制簇下方造成重叠。
+#[cfg(test)]
+pub(super) fn right_cluster_reserved_width(
+    update_capsule_width: f32,
+    quota_width: f32,
+    next_ws_width: f32,
+    include_close_button: bool,
+    caption_plus: bool,
+) -> f32 {
+    right_cluster_reserved_width_with_close(
+        update_capsule_width,
+        quota_width,
+        next_ws_width,
+        include_close_button,
+        caption_plus,
+        TAB_CLOSE_WIDTH,
+    )
+}
+
+pub(super) fn right_cluster_reserved_width_with_close(
+    update_capsule_width: f32,
+    quota_width: f32,
+    next_ws_width: f32,
+    include_close_button: bool,
+    caption_plus: bool,
+    tab_close_width: f32,
+) -> f32 {
+    let mut widths: Vec<f32> = Vec::with_capacity(5);
+    if update_capsule_width > 0.0 {
+        widths.push(update_capsule_width);
+    }
+    if quota_width > 0.0 {
+        widths.push(quota_width);
+    }
+    if next_ws_width > 0.0 {
+        widths.push(next_ws_width);
+    }
+    widths.push(if caption_plus { 34.0 } else { TAB_NEW_WIDTH });
+    if include_close_button {
+        widths.push(tab_close_width);
+    }
+    let sum: f32 = widths.iter().sum();
+    let gaps = if widths.len() > 1 {
+        (widths.len() - 1) as f32 * HEADER_CLUSTER_GAP
+    } else {
+        0.0
+    };
+    let trailing = if include_close_button {
+        0.0
+    } else {
+        tab_close_width + 2.0
+    };
+    sum + gaps + trailing
+}
+
+/// 极窄窗响应式降级：依次降级额度胶囊档位 -> 隐藏更新胶囊 -> 隐藏额度胶囊，
+/// 确保右侧控制簇严格不越过左侧菜单/状态区。
+pub(super) fn resolve_header_right_cluster(
+    canvas_width: f32,
+    right_offset: f32,
+    left_reserved: f32,
+    next_ws_width: f32,
+    include_close_button: bool,
+    caption_plus: bool,
+    tab_close_width: f32,
+    raw_update_w: f32,
+    quota_available: bool,
+    preferred_quota_body_w: f32,
+) -> (f32, f32) {
+    let max_cluster_budget = (canvas_width - right_offset - left_reserved).max(0.0);
+    let preferred_budget = (max_cluster_budget - HEADER_MIN_TAB_TRACK).max(0.0);
+    let fits = |u: f32, q: f32| {
+        right_cluster_reserved_width_with_close(
+            u,
+            q,
+            next_ws_width,
+            include_close_button,
+            caption_plus,
+            tab_close_width,
+        ) <= preferred_budget
+    };
+    let quota_tiers: &[f32] = if !quota_available || preferred_quota_body_w <= 0.0 {
+        &[]
+    } else if preferred_quota_body_w >= 170.0 {
+        &[176.0, 98.0, 58.0]
+    } else if preferred_quota_body_w >= 92.0 {
+        &[98.0, 58.0]
+    } else {
+        &[58.0]
+    };
+
+    if raw_update_w > 0.0 {
+        for &q in quota_tiers {
+            if fits(raw_update_w, q) {
+                return (raw_update_w, q);
+            }
+        }
+        // 更新胶囊与紧凑额度都放不下时，先隐藏更新胶囊尝试保留额度，或放不下则全隐藏
+        for &q in quota_tiers {
+            if fits(0.0, q) {
+                return (0.0, q);
+            }
+        }
+        if fits(raw_update_w, 0.0) {
+            return (raw_update_w, 0.0);
+        }
+        return (0.0, 0.0);
+    }
+
+    for &q in quota_tiers {
+        if fits(0.0, q) {
+            return (0.0, q);
+        }
+    }
+    (0.0, 0.0)
+}
+
 impl Workspace {
     pub(super) fn render_workspace_bar(
         &mut self,
@@ -719,11 +839,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
-        let right = if self.show_minimap
+        // Windows 下小地图位于标题栏按钮下方（MINIMAP_TOP = 40.0），与顶栏不水平重叠，不再多余扣宽。
+        let minimap_overlaps_header = !crate::window_caption::enabled()
+            && self.show_minimap
             && minimap_fits_header(canvas_width)
             && !self.slots.is_empty()
-            && !self.overview
-        {
+            && !self.overview;
+        let right = if minimap_overlaps_header {
             MINIMAP_WIDTH + MINIMAP_RIGHT + 8.0
         } else {
             0.0
@@ -743,18 +865,68 @@ impl Workspace {
         } else {
             0.0
         };
+        let caption_active = crate::window_caption::enabled() && !window.is_fullscreen();
+        let caption_plus = !cfg!(test) && caption_active;
+        let include_close_button = !caption_active;
+        let tab_close_width = if caption_active {
+            crate::window_caption::BUTTONS_WIDTH
+        } else {
+            40.0
+        };
+        let show_update_raw = !cfg!(test) && Workspace::oiio_update_capsule_noteworthy();
+        let raw_update_capsule_width = if show_update_raw {
+            super::version::pill_width()
+        } else {
+            0.0
+        };
+        let update_gap = if raw_update_capsule_width > 0.0 {
+            HEADER_CLUSTER_GAP
+        } else {
+            0.0
+        };
         let tab_budget = canvas_width
             - right
             - status_width
             - TAB_NEW_WIDTH
             - next_ws_width
-            - TAB_CLOSE_WIDTH;
+            - tab_close_width
+            - raw_update_capsule_width
+            - update_gap;
         let version_width = if cfg!(test) {
             version_header_width(tab_budget)
         } else {
             0.0
         };
-        let quota_width = self.quota_pill_width(tab_budget - version_width, cx);
+        let quota_slot_width = self.quota_pill_width(tab_budget - version_width, cx);
+        let preferred_quota_body_width = if quota_slot_width > 0.0 {
+            (quota_slot_width - 8.0).max(0.0)
+        } else {
+            0.0
+        };
+        let quota_available = !(cfg!(test) && self.accounts.is_empty());
+        let left_reserved = status_width + version_width;
+        let (update_capsule_width, quota_body_width) = resolve_header_right_cluster(
+            canvas_width,
+            right,
+            left_reserved,
+            next_ws_width,
+            include_close_button,
+            caption_plus,
+            tab_close_width,
+            raw_update_capsule_width,
+            quota_available,
+            preferred_quota_body_width,
+        );
+        let show_update_capsule = update_capsule_width > 0.0;
+        let right_reserved = right_cluster_reserved_width_with_close(
+            update_capsule_width,
+            quota_body_width,
+            next_ws_width,
+            include_close_button,
+            caption_plus,
+            tab_close_width,
+        );
+        let max_cluster_budget = (canvas_width - right - left_reserved).max(0.0);
         let can_rename = self.rename_target(cx).is_some();
         let mut entries = Vec::new();
         for row in 0..STRIP_COUNT {
@@ -783,15 +955,7 @@ impl Workspace {
                 *row == self.active_row && index.is_none_or(|index| index == self.active)
             })
             .unwrap_or(0);
-        let available = (canvas_width
-            - right
-            - status_width
-            - TAB_NEW_WIDTH
-            - next_ws_width
-            - TAB_CLOSE_WIDTH
-            - version_width
-            - quota_width)
-            .max(0.0);
+        let available = (canvas_width - right - status_width - version_width - right_reserved).max(0.0);
         let rows: Vec<_> = entries.iter().map(|(_, row, _)| *row).collect();
         let viewport_w = canvas_width.max(1.0);
         let camera_x = self.camera_target[self.active_row];
@@ -878,9 +1042,7 @@ impl Workspace {
             .absolute()
             .top_0()
             .left(px(version_width + status_width))
-            .right(px(
-                TAB_NEW_WIDTH + next_ws_width + TAB_CLOSE_WIDTH + quota_width,
-            ))
+            .right(px(right_reserved))
             .h(px(FOLDER_CONTENT_INSET));
         self.live_tabs.header_offset = version_width + status_width;
         self.live_tabs.version_width = version_width;
@@ -1067,13 +1229,6 @@ impl Workspace {
                             .line_height(px(TAB_SWARM_BADGE_HEIGHT))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(Theme::global().ACCENT)
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .size(px(TAB_SWARM_BADGE_DOT_SIZE))
-                                    .rounded_full()
-                                    .bg(Theme::global().ACCENT),
-                            )
                             .child(badge),
                     )
                 });
@@ -1323,141 +1478,153 @@ impl Workspace {
             })
             .child(tabs)
             .children(coach_chip)
-            .when(quota_width > 0.0, |el| {
-                let caption_aligned = !cfg!(test) && crate::window_caption::enabled();
-                let pill_right = TAB_CLOSE_WIDTH + TAB_NEW_WIDTH + next_ws_width + 4.0;
-                let pill_width = (quota_width - 8.0).max(0.0);
-                el.child(self.render_quota_pill(
-                    pill_right,
-                    pill_width,
-                    TAB_HEIGHT,
-                    caption_aligned,
-                    cx,
-                ))
-            })
-            .when(cfg!(test), |el| {
-                el.child(self.render_next_workspace_button(cx))
-            })
-            .child({
-                // On Windows the native caption buttons (— □ ×) occupy y = 0..34
-                // and share the vertical center y = 17. The production plus pill
-                // sits 2px left of minimize, spans y = 2..32 (top 6 − 6 + 2,
-                // height 30), and centers its 15×15 SVG icon on that same axis.
-                // Tests keep the original geometry untouched.
-                let caption_plus = !cfg!(test) && crate::window_caption::enabled();
+            .child(
+                // 顶栏右侧统一流式控制簇：按顺序并排承载 OiiO 更新胶囊、额度胶囊、
+                // 下一工作区按钮、新建会话按钮与关闭按钮，物理消除绝对定位硬撞重叠。
                 div()
-                    .id("tab-new-session")
-                    .debug_selector(|| "tab-new-session".into())
+                    .debug_selector(|| "workspace-header-right-cluster".into())
                     .absolute()
-                    .right(px(if caption_plus {
-                        TAB_CLOSE_WIDTH + 2.0
+                    .right(px(if include_close_button {
+                        0.0
                     } else {
-                        TAB_CLOSE_WIDTH
+                        tab_close_width + 2.0
                     }))
-                    .when(caption_plus, |el| {
-                        el.top(px(-STRIP_PADDING_TOP + 2.0))
-                            .w(px(34.0))
-                            .h(px(30.0))
-                    })
-                    .when(!caption_plus, |el| el.top_0().size(px(TAB_HEIGHT)))
+                    .top(px(if caption_plus {
+                        -STRIP_PADDING_TOP + 2.0
+                    } else {
+                        0.0
+                    }))
+                    .h(px(if caption_plus { 30.0 } else { TAB_HEIGHT }))
+                    .max_w(px(max_cluster_budget))
+                    .overflow_hidden()
                     .flex()
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .rounded_md()
-                    .text_color(Theme::global().TEXT_DIM)
-                    .cursor_pointer()
-                    .occlude()
-                    .when(caption_plus, |el| el.group(PLUS_HOVER_GROUP))
-                    .hover(|el| {
-                        el.bg(Theme::global().PANEL_BG)
-                            .text_color(Theme::global().TEXT)
+                    .gap(px(HEADER_CLUSTER_GAP))
+                    .when(show_update_capsule, |el| {
+                        el.child(
+                            div()
+                                .debug_selector(|| "workspace-oiio-update-capsule".into())
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .child(self.render_oiio_update_capsule(cx)),
+                        )
                     })
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            TabTooltip(if cfg!(target_os = "macos") {
-                                crate::tr("New session (⌘N)").into()
-                            } else {
-                                crate::tr("New session (Super+N)").into()
+                    .when(quota_body_width > 0.0, |el| {
+                        let pill_height = if caption_plus { 28.0 } else { TAB_HEIGHT.min(26.0) };
+                        el.child(self.render_quota_pill_inline(
+                            quota_body_width,
+                            pill_height,
+                            cx,
+                        ))
+                    })
+                    .when(cfg!(test), |el| {
+                        el.child(self.render_next_workspace_button(cx))
+                    })
+                    .child({
+                        div()
+                            .id("tab-new-session")
+                            .debug_selector(|| "tab-new-session".into())
+                            .flex_shrink_0()
+                            .when(caption_plus, |el| el.w(px(34.0)).h(px(30.0)))
+                            .when(!caption_plus, |el| el.size(px(TAB_HEIGHT)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .text_color(Theme::global().TEXT_DIM)
+                            .cursor_pointer()
+                            .occlude()
+                            .when(caption_plus, |el| el.group(PLUS_HOVER_GROUP))
+                            .hover(|el| {
+                                el.bg(Theme::global().surface_pill_bg(true))
+                                    .text_color(Theme::global().TEXT)
                             })
-                        })
-                        .into()
-                    })
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                            this.missed("new_panel", cx);
-                            this.open_new_session(cx);
-                        }),
-                    )
-                    .when(caption_plus, |el| {
-                        el.child(
-                            gpui::svg()
-                                .debug_selector(|| "tab-new-session-plus-icon".into())
-                                .data(PLUS_ICON)
-                                .size(px(15.0))
-                                .text_color(Theme::global().TEXT_DIM)
-                                .group_hover(PLUS_HOVER_GROUP, |el| {
-                                    el.text_color(Theme::global().TEXT)
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    TabTooltip(if cfg!(target_os = "macos") {
+                                        crate::tr("New session (⌘N)").into()
+                                    } else {
+                                        crate::tr("New session (Super+N)").into()
+                                    })
+                                })
+                                .into()
+                            })
+                            .on_mouse_down(
+                                gpui::MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                    this.missed("new_panel", cx);
+                                    this.open_new_session(cx);
                                 }),
-                        )
+                            )
+                            .when(caption_plus, |el| {
+                                el.child(
+                                    gpui::svg()
+                                        .debug_selector(|| "tab-new-session-plus-icon".into())
+                                        .data(PLUS_ICON)
+                                        .size(px(15.0))
+                                        .text_color(Theme::global().TEXT_DIM)
+                                        .group_hover(PLUS_HOVER_GROUP, |el| {
+                                            el.text_color(Theme::global().TEXT)
+                                        }),
+                                )
+                            })
+                            .when(!caption_plus, |el| {
+                                el.child(
+                                    gpui::svg()
+                                        .debug_selector(|| "tab-new-session-plus-icon".into())
+                                        .data(PLUS_ICON)
+                                        .size(px(15.0))
+                                        .text_color(Theme::global().TEXT_DIM),
+                                )
+                            })
                     })
-                    .when(!caption_plus, |el| {
+                    .when(include_close_button, |el| {
                         el.child(
-                            gpui::svg()
-                                .debug_selector(|| "tab-new-session-plus-icon".into())
-                                .data(PLUS_ICON)
-                                .size(px(15.0))
-                                .text_color(Theme::global().TEXT_DIM),
+                            div()
+                                .id("tab-close-window")
+                                .debug_selector(|| "tab-close-window".into())
+                                .flex_shrink_0()
+                                .size(px(TAB_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .text_color(Theme::global().TEXT_DIM)
+                                .cursor_pointer()
+                                .occlude()
+                                .hover(|el| {
+                                    el.bg(Theme::global().ERROR_BG)
+                                        .text_color(Theme::global().ERROR)
+                                })
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| TabTooltip(crate::tr("Close window").into())).into()
+                                })
+                                .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.prevent_default();
+                                })
+                                .on_click(|_, window, cx| {
+                                    cx.stop_propagation();
+                                    if let Ok(action) =
+                                        cx.build_action("jcode_desktop_host::CloseWindow", None)
+                                    {
+                                        window.dispatch_action(action, cx);
+                                    }
+                                })
+                                .child(
+                                    gpui::svg()
+                                        .debug_selector(|| "tab-close-window-icon".into())
+                                        .data(CLOSE_ICON)
+                                        .size(px(15.0))
+                                        .text_color(Theme::global().TEXT_DIM),
+                                ),
                         )
-                    })
-            })
-            .when(!crate::window_caption::enabled(), |el| {
-                el.child(
-                    div()
-                        .id("tab-close-window")
-                        .debug_selector(|| "tab-close-window".into())
-                        .absolute()
-                        .right_0()
-                        .top_0()
-                        .size(px(TAB_HEIGHT))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .text_color(Theme::global().TEXT_DIM)
-                        .cursor_pointer()
-                        .occlude()
-                        .hover(|el| {
-                            el.bg(Theme::global().ERROR_BG)
-                                .text_color(Theme::global().ERROR)
-                        })
-                        .tooltip(|_, cx| cx.new(|_| TabTooltip(crate::tr("Close window").into())).into())
-                        .on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
-                            cx.stop_propagation();
-                            window.prevent_default();
-                        })
-                        .on_click(|_, window, cx| {
-                            cx.stop_propagation();
-                            // Build the host's action rather than passing a UI-generation
-                            // Rust type across the hot-reload boundary. The host snapshots
-                            // the workspace before removing its native window.
-                            if let Ok(action) =
-                                cx.build_action("jcode_desktop_host::CloseWindow", None)
-                            {
-                                window.dispatch_action(action, cx);
-                            }
-                        })
-                        .child(
-                            gpui::svg()
-                                .debug_selector(|| "tab-close-window-icon".into())
-                                .data(CLOSE_ICON)
-                                .size(px(15.0))
-                                .text_color(Theme::global().TEXT_DIM),
-                        ),
-                )
-            })
+                    }),
+            )
             .into_any_element()
     }
 }
@@ -1471,6 +1638,75 @@ mod tests {
     use super::*;
 
     gpui::actions!(jcode_desktop_host, [CloseWindow]);
+
+    #[test]
+    fn header_right_cluster_reserves_update_and_quota_widths_without_overlap() {
+        let update_w = 136.0;
+        let quota_w = 176.0;
+        let next_w = TAB_NEXT_WORKSPACE_WIDTH;
+        let reserved = right_cluster_reserved_width(update_w, quota_w, next_w, true, false);
+        let min_expected = update_w + quota_w + next_w + TAB_NEW_WIDTH + TAB_CLOSE_WIDTH + 4.0 * HEADER_CLUSTER_GAP;
+        assert!(
+            reserved >= min_expected,
+            "reserved={reserved} must cover all cluster items + gaps ({min_expected})"
+        );
+        let reserved_caption = right_cluster_reserved_width(update_w, quota_w, 0.0, false, true);
+        let min_caption = update_w + quota_w + 34.0 + 2.0 * HEADER_CLUSTER_GAP + TAB_CLOSE_WIDTH + 2.0;
+        assert!(
+            reserved_caption >= min_caption,
+            "caption reserved={reserved_caption} must cover update+quota+plus+native buttons ({min_caption})"
+        );
+    }
+
+    #[test]
+    fn header_right_cluster_degrades_gracefully_on_narrow_viewports() {
+        let update_w = 136.0;
+        let left_reserved = TAB_MENU_WIDTH;
+        for width in [360.0, 460.0] {
+            let (u, q) = resolve_header_right_cluster(
+                width,
+                0.0,
+                left_reserved,
+                0.0,
+                false,
+                true,
+                crate::window_caption::BUTTONS_WIDTH,
+                update_w,
+                true,
+                176.0,
+            );
+            let reserved = right_cluster_reserved_width_with_close(
+                u,
+                q,
+                0.0,
+                false,
+                true,
+                crate::window_caption::BUTTONS_WIDTH,
+            );
+            assert!(
+                reserved <= width - left_reserved,
+                "width={width}: reserved={reserved} exceeded budget={}",
+                width - left_reserved
+            );
+        }
+        // Fullscreen releases the Windows caption button reserve.
+        let (u_fs, q_fs) = resolve_header_right_cluster(
+            460.0,
+            0.0,
+            left_reserved,
+            0.0,
+            true,
+            false,
+            40.0,
+            update_w,
+            true,
+            176.0,
+        );
+        let reserved_fs =
+            right_cluster_reserved_width_with_close(u_fs, q_fs, 0.0, true, false, 40.0);
+        assert!(reserved_fs <= 460.0 - left_reserved);
+        assert!(q_fs > 0.0, "fullscreen 460px should have room for quota pill");
+    }
 
     #[gpui::test]
     fn next_workspace_pill_reaches_the_next_occupied_workspace_by_mouse(

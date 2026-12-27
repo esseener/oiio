@@ -30,7 +30,7 @@ impl Media {
                 .top_0()
                 .left_0()
                 .size_full()
-                .rounded_md()
+                .rounded(Theme::radius_media())
                 .object_fit(ObjectFit::Contain)
                 .into_any_element(),
             Self::Diagram(diagram) => diagram.viewport_element(),
@@ -245,7 +245,7 @@ impl Render for ImageView {
                         view.w(px(self.fit_size.0)).max_w_full()
                     })
                     .aspect_ratio(self.fit_size.0 / self.fit_size.1)
-                    .rounded_md()
+                    .rounded(Theme::radius_media())
                     .flex_none()
                     .overflow_hidden()
                     .track_scroll(&self.scroll)

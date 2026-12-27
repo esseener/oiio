@@ -116,7 +116,7 @@ pub(crate) fn card(
             .flex_col()
             .gap_2()
             .when(chrome, |el| {
-                el.p_3().rounded_xl().bg(theme.TOOL_BG).child(
+                el.p_3().rounded(Theme::radius_card()).bg(theme.surface_panel_bg()).border_1().border_color(theme.surface_panel_border()).child(
                     div()
                         .flex()
                         .items_center()

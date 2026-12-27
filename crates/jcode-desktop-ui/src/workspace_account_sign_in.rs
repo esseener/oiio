@@ -1674,7 +1674,7 @@ impl Workspace {
             .flex()
             .flex_wrap()
             .gap_3()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .border_1()
             .border_color(if state.focused(Choice::Theme) {
                 theme.ACCENT
@@ -1921,7 +1921,7 @@ fn theme_swatch(preset: ThemePreset, active: bool) -> gpui::Div {
         .p(px(6.0))
         .flex()
         .gap(px(4.0))
-        .rounded_xl()
+        .rounded(Theme::radius_card())
         .bg(t.BG)
         .border_2()
         .border_color(if active {
@@ -1929,13 +1929,13 @@ fn theme_swatch(preset: ThemePreset, active: bool) -> gpui::Div {
         } else {
             current.PANEL_BORDER
         })
-        .child(div().w(px(14.0)).h_full().rounded_md().bg(t.HEADER_BG))
+        .child(div().w(px(14.0)).h_full().rounded(Theme::radius_media()).bg(t.HEADER_BG))
         .child(
             div()
                 .flex_1()
                 .h_full()
                 .p(px(5.0))
-                .rounded_md()
+                .rounded(Theme::radius_media())
                 .bg(t.PANEL_BG)
                 .flex()
                 .flex_col()

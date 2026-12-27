@@ -136,7 +136,7 @@ fn loading_bar() -> gpui::AnyElement {
         .h(px(4.))
         .rounded_full()
         .overflow_hidden()
-        .bg(theme.ACCENT_DIM)
+        .bg(theme.progress_track_bg())
         .child(
             div()
                 .absolute()
@@ -144,7 +144,7 @@ fn loading_bar() -> gpui::AnyElement {
                 .h_full()
                 .w(relative(0.35))
                 .rounded_full()
-                .bg(theme.ACCENT)
+                .bg(theme.progress_fill_bg())
                 .with_animation(
                     "login-loading-slide",
                     Animation::new(std::time::Duration::from_millis(1300))
@@ -265,8 +265,10 @@ impl Panel {
                         .flex_col()
                         .gap_3()
                         .p_3()
-                        .rounded_xl()
-                        .bg(theme.HEADER_BG)
+                        .rounded(Theme::radius_card())
+                        .bg(theme.surface_panel_bg())
+                        .border_1()
+                        .border_color(theme.surface_panel_border())
                         .child(header)
                         .child(
                             div()

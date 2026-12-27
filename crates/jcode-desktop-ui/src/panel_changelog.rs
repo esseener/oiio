@@ -83,19 +83,21 @@ fn theme_block(number: usize, text: String, shot: Option<update_notes::Shot>) ->
                             .debug_selector(|| "update-theme-shot".into())
                             .w_full()
                             .p_3()
-                            .rounded_2xl()
-                            .bg(theme.HEADER_BG)
+                            .rounded(Theme::radius_card())
+                            .bg(theme.surface_panel_bg())
+                            .border_1()
+                            .border_color(theme.surface_panel_border())
                             .child(
                                 div()
                                     .w_full()
                                     // Reserve the final height before decode so text never jumps.
                                     .aspect_ratio(shot.width as f32 / shot.height.max(1) as f32)
-                                    .rounded_lg()
+                                    .rounded(Theme::radius_media())
                                     .overflow_hidden()
                                     .child(
                                         img(crate::image_cache::source(image))
                                             .size_full()
-                                            .rounded_lg()
+                                            .rounded(Theme::radius_media())
                                             .object_fit(gpui::ObjectFit::Contain),
                                     ),
                             ),

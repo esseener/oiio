@@ -179,7 +179,7 @@ impl PromptInput {
                     .gap_3()
                     .px_3()
                     .py_1p5()
-                    .rounded_md()
+                    .rounded_full()
                     .bg(if selected {
                         Theme::global().TEXT
                     } else {

@@ -233,7 +233,7 @@ impl Panel {
                                 .gap_2()
                                 .px_2()
                                 .py_1()
-                                .rounded_md()
+                                .rounded_full()
                                 .hover(|el| el.bg(theme.QUOTE_BG))
                                 .child(
                                     div()
@@ -297,7 +297,7 @@ impl Panel {
                 .mb_1p5()
                 .ml_auto()
                 .p_2p5()
-                .rounded_xl()
+                .rounded(Theme::radius_card())
                 .border_1()
                 .border_color(theme.PANEL_BORDER)
                 .bg({

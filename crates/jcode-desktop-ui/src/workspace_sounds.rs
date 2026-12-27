@@ -26,12 +26,14 @@ impl Workspace {
                     .debug_selector(|| "settings-sounds".into())
                     .px_2()
                     .py_2()
-                    .rounded_sm()
+                    .rounded_full()
                     .flex()
                     .justify_between()
                     .gap_2()
                     .cursor_pointer()
-                    .bg(Theme::global().PANEL_BG)
+                    .bg(Theme::global().surface_pill_bg(false))
+                    .border_1()
+                    .border_color(Theme::global().surface_pill_border(false))
                     .hover(|el| el.bg(Theme::global().TOOL_BG))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _, _, cx| {
                         let enabled = !sounds::enabled(cx);
@@ -74,9 +76,11 @@ impl Workspace {
                     .debug_selector(|| "settings-sounds-preview".into())
                     .px_2()
                     .py_2()
-                    .rounded_sm()
+                    .rounded_full()
                     .cursor_pointer()
-                    .bg(Theme::global().PANEL_BG)
+                    .bg(Theme::global().surface_pill_bg(false))
+                    .border_1()
+                    .border_color(Theme::global().surface_pill_border(false))
                     .hover(|el| el.bg(Theme::global().TOOL_BG))
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| {
                         sounds::play(Cue::Complete, cx);

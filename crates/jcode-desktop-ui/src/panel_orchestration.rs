@@ -1652,7 +1652,10 @@ impl Panel {
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .child(
                 div()
                     .text_size(crate::ui_scale::px(12.))
@@ -1742,7 +1745,10 @@ impl Panel {
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .child(
                 div()
                     .flex()
@@ -1806,9 +1812,12 @@ impl Panel {
                 .flex()
                 .items_center()
                 .gap_2()
-                .px(px(6.0))
-                .py(px(4.0))
-                .rounded_lg()
+                .px_2p5()
+                .py_1()
+                .rounded_full()
+                .bg(theme.surface_pill_bg(advanced_models_open))
+                .border_1()
+                .border_color(theme.surface_pill_border(advanced_models_open))
                 .cursor_pointer()
                 .text_size(crate::ui_scale::px(11.))
                 .text_color(if advanced_models_open {
@@ -2094,7 +2103,10 @@ impl Panel {
             .flex_col()
             .gap_2p5()
             .p_3()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .child(
                 div()
                     .flex()
@@ -2224,15 +2236,20 @@ impl Panel {
             .flex_col()
             .gap_2()
             .p_3()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(crate::ui_scale::px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.TEXT)
@@ -2241,6 +2258,7 @@ impl Panel {
                     .child(
                         div()
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .gap_1()
                             .child(window_pill("orchestration-usage-24h", 24, "24h"))
@@ -2310,7 +2328,7 @@ impl Panel {
                     let hit = row
                         .cache_hit_rate()
                         .map(|r| format!("{:.0}%", r * 100.0))
-                        .unwrap_or_else(|| "—".into());
+                        .unwrap_or_else(|| "-".into());
                     div()
                         .flex()
                         .flex_col()
@@ -2363,14 +2381,14 @@ impl Panel {
                                 .w_full()
                                 .h(px(4.))
                                 .rounded_full()
-                                .bg(theme.PANEL_BG)
+                                .bg(theme.progress_track_bg())
                                 .overflow_hidden()
                                 .child(
                                     div()
                                         .h_full()
                                         .w(gpui::relative(frac))
                                         .rounded_full()
-                                        .bg(theme.ACCENT),
+                                        .bg(theme.progress_fill_bg()),
                                 ),
                         )
                 }))
@@ -2460,9 +2478,12 @@ impl Panel {
                     .items_center()
                     .gap_2()
                     .flex_wrap()
-                    .px(px(6.0))
-                    .py(px(4.0))
-                    .rounded_lg()
+                    .px_2p5()
+                    .py_1()
+                    .rounded_full()
+                    .bg(theme.surface_pill_bg(show_idle_sessions))
+                    .border_1()
+                    .border_color(theme.surface_pill_border(show_idle_sessions))
                     .cursor_pointer()
                     .text_size(crate::ui_scale::px(10.5))
                     .text_color(if show_idle_sessions {
@@ -3314,10 +3335,10 @@ impl Render for EffortTooltip {
         div()
             .max_w(px(320.))
             .p_2()
-            .rounded_md()
-            .bg(theme.HEADER_BG)
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_float_bg())
             .border_1()
-            .border_color(theme.PANEL_BORDER)
+            .border_color(theme.surface_float_border())
             .text_size(crate::ui_scale::px(11.))
             .text_color(theme.TEXT_DIM)
             .child(self.0.clone())
@@ -3693,9 +3714,12 @@ fn render_workflow_role_setting_row(
         .items_center()
         .gap_2()
         .flex_wrap()
-        .px(px(6.0))
-        .py(px(4.0))
-        .rounded_lg()
+        .px_2p5()
+        .py_1()
+        .rounded_full()
+        .bg(theme.surface_pill_bg(expanded))
+        .border_1()
+        .border_color(theme.surface_pill_border(expanded))
         .cursor_pointer()
         .hover(|el| el.bg(Theme::global().ACCENT_DIM))
         .on_click(cx.listener(move |this, _event, _window, cx| {
@@ -4076,10 +4100,10 @@ fn render_workflow_role_model_options(
         .flex_col()
         .gap(px(6.))
         .p_2()
-        .rounded_lg()
-        .bg(theme.PANEL_BG)
+        .rounded(Theme::radius_card())
+        .bg(theme.surface_float_bg())
         .border_1()
-        .border_color(theme.PANEL_BORDER)
+        .border_color(theme.surface_float_border())
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.close_orchestration_pickers(cx);
         }));
@@ -4461,10 +4485,10 @@ fn render_model_options(
         .flex_col()
         .gap(px(6.))
         .p_2()
-        .rounded_lg()
-        .bg(theme.PANEL_BG)
+        .rounded(Theme::radius_card())
+        .bg(theme.surface_float_bg())
         .border_1()
-        .border_color(theme.PANEL_BORDER)
+        .border_color(theme.surface_float_border())
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.close_orchestration_pickers(cx);
         }));
@@ -4606,10 +4630,10 @@ fn render_main_model_options(
         .flex_col()
         .gap(px(6.))
         .p_2()
-        .rounded_lg()
-        .bg(theme.PANEL_BG)
+        .rounded(Theme::radius_card())
+        .bg(theme.surface_float_bg())
         .border_1()
-        .border_color(theme.PANEL_BORDER)
+        .border_color(theme.surface_float_border())
         .on_mouse_down_out(cx.listener(|this, _, _, cx| {
             this.close_orchestration_pickers(cx);
         }));
@@ -4765,7 +4789,10 @@ fn render_session(
         .debug_selector(move || format!("orchestration-session-{index}"))
         .px_3()
         .py_2()
-        .rounded_xl()
+        .rounded(Theme::radius_card())
+        .bg(theme.surface_panel_bg())
+        .border_1()
+        .border_color(theme.surface_panel_border())
         .cursor_pointer()
         .hover(|el| el.bg(Theme::global().ACCENT_DIM))
         .on_mouse_down(gpui::MouseButton::Left, move |_event, window, cx| {
@@ -4924,7 +4951,7 @@ fn session_meta_chip(text: String) -> impl IntoElement {
 fn status_pill(index: usize, running: bool) -> impl IntoElement {
     let theme = Theme::global();
     let color = if running {
-        theme.PANEL_BG
+        theme.ACCENT
     } else {
         theme.TEXT_FAINT
     };
@@ -4939,17 +4966,13 @@ fn status_pill(index: usize, running: bool) -> impl IntoElement {
         .px_2()
         .py(px(1.))
         .rounded_full()
-        .bg(if running {
-            theme.ACCENT
-        } else {
-            theme.PANEL_BG
-        })
+        .bg(theme.surface_pill_bg(running))
+        .border_1()
+        .border_color(theme.surface_pill_border(running))
         .flex()
         .items_center()
-        .gap_1()
         .text_size(crate::ui_scale::px(10.))
         .text_color(color)
-        .child(div().size(px(6.)).rounded_full().bg(color))
         .child(crate::tr(if running { "running" } else { "idle" }))
 }
 

@@ -20,15 +20,9 @@ use crate::theme::Theme;
 /// `Workspace` can advance the FIFO queue without introducing a view cycle.
 pub(crate) type AskFinishCallback = Arc<dyn Fn(u64, &mut App) + 'static>;
 
-/// Returns the frosted background color for the ask card.
-/// Translucent/Glass themes clamp alpha to at least `0.84` so the card keeps
-/// its frosted feel while staying readable over scrolling transcript text.
+/// Returns the Level 2 floating frosted background color for the ask card.
 pub(crate) fn ask_card_background(theme: &Theme) -> Rgba {
-    let mut surface = theme.PANEL_BG;
-    if surface.a < 1.0 {
-        surface.a = surface.a.max(0.84);
-    }
-    surface
+    theme.surface_float_bg()
 }
 
 fn srgb_channel_to_linear(channel: f32) -> f32 {
@@ -671,7 +665,7 @@ impl Panel {
         let border_color = if focused {
             theme.PANEL_BORDER_FOCUS
         } else {
-            theme.INPUT_BORDER
+            theme.surface_float_border()
         };
         let accent_fg = accent_foreground_color(theme.ACCENT);
 
@@ -684,7 +678,7 @@ impl Panel {
             .flex_col()
             .gap_3()
             .p_3()
-            .rounded(px(18.0))
+            .rounded(Theme::radius_card())
             .border_1()
             .border_color(border_color)
             .bg(bg)
@@ -866,14 +860,14 @@ impl Panel {
             for (opt_idx, opt) in question.options.iter().enumerate() {
                 let is_selected = selected.contains(&opt_idx);
                 let opt_bg = if is_selected {
-                    theme.ACCENT_DIM
+                    theme.surface_pill_bg(true)
                 } else {
-                    theme.INPUT_BG
+                    theme.surface_pill_bg(false)
                 };
                 let opt_border = if is_selected {
-                    theme.ACCENT
+                    theme.surface_pill_border(true)
                 } else {
-                    theme.INPUT_BORDER
+                    theme.surface_pill_border(false)
                 };
                 let badge_bg = if is_selected {
                     theme.ACCENT
@@ -919,7 +913,7 @@ impl Panel {
                         .w_full()
                         .px_3()
                         .py_2()
-                        .rounded(px(14.0))
+                        .rounded_full()
                         .border_1()
                         .border_color(opt_border)
                         .bg(opt_bg)

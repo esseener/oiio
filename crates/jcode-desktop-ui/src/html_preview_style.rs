@@ -172,7 +172,7 @@ impl Preview {
             .p_3()
             .bg(theme.CODE_BG)
             .child(choices)
-            .child(div().rounded_xl().px_3().bg(theme.INPUT_BG).child(editor))
+            .child(div().rounded(Theme::radius_media()).px_3().bg(theme.INPUT_BG).child(editor))
             .child(
                 div()
                     .text_size(crate::ui_scale::px(11.))

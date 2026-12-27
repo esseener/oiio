@@ -337,7 +337,7 @@ impl DiffView {
             .debug_selector(move || selector.clone())
             .px_2()
             .py_1()
-            .rounded_sm()
+            .rounded_full()
             .cursor_pointer()
             .text_color(if active {
                 Theme::global().TEXT
@@ -492,10 +492,10 @@ impl DiffView {
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .rounded_md()
+            .rounded(Theme::radius_media())
             .border_1()
-            .border_color(theme.CODE_BORDER)
-            .bg(theme.CODE_BG)
+            .border_color(theme.surface_panel_border())
+            .bg(theme.surface_panel_bg())
             .child(
                 div()
                     .flex()

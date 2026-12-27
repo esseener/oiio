@@ -260,9 +260,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_2()
-            .p_2()
-            .rounded_lg()
-            .bg(theme.PANEL_BG)
+            .p_3()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .text_size(crate::ui_scale::px(11.0))
             .child(
                 div()
@@ -328,9 +330,9 @@ impl Workspace {
                     .debug_selector(|| "providers-error".into())
                     .w_full()
                     .min_w_0()
-                    .px_2()
+                    .px_2p5()
                     .py_1()
-                    .rounded_md()
+                    .rounded(Theme::radius_media())
                     .bg(theme.ERROR_BG)
                     .text_color(theme.ERROR)
                     .text_size(crate::ui_scale::px(10.0))
@@ -400,9 +402,11 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .p_2()
-                .rounded_lg()
-                .bg(theme.TOOL_BG.opacity(0.55))
+                .p_2p5()
+                .rounded(Theme::radius_card())
+                .bg(theme.surface_panel_bg())
+                .border_1()
+                .border_color(theme.surface_panel_border())
                 .child(
                     div()
                         .flex()
@@ -791,9 +795,11 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(theme.TOOL_BG.opacity(0.55))
+                    .p_2p5()
+                    .rounded(Theme::radius_card())
+                    .bg(theme.surface_panel_bg())
+                    .border_1()
+                    .border_color(theme.surface_panel_border())
                     .child(
                         div()
                             .flex()
@@ -897,9 +903,11 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .p_2()
-                .rounded_lg()
-                .bg(theme.TOOL_BG.opacity(0.55))
+                .p_2p5()
+                .rounded(Theme::radius_card())
+                .bg(theme.surface_panel_bg())
+                .border_1()
+                .border_color(theme.surface_panel_border())
                 .child(div().text_size(crate::ui_scale::px(10.5)).text_color(theme.TEXT).child(title))
                 .child(field_label(
                     zh,
@@ -1108,7 +1116,7 @@ impl Workspace {
                         .child(provider_text(
                             zh,
                             "没有符合条件的模型，可调整搜索或筛选，或在下方添加模型",
-                            "No models match — adjust search/filter or add one below",
+                            "No models match, adjust search/filter or add one below",
                         )),
                 );
             }
@@ -1261,7 +1269,7 @@ impl Workspace {
                         .child(provider_text(
                             zh,
                             "结果较多，仅显示前 80 个，请输入关键词缩小范围",
-                            "Many results — showing the first 80, refine your search",
+                            "Many results, showing the first 80, refine your search",
                         )),
                 );
             }
@@ -1277,9 +1285,11 @@ impl Workspace {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .p_2()
-                    .rounded_lg()
-                    .bg(theme.TOOL_BG.opacity(0.55))
+                    .p_2p5()
+                    .rounded(Theme::radius_card())
+                    .bg(theme.surface_panel_bg())
+                    .border_1()
+                    .border_color(theme.surface_panel_border())
                     .child(
                         div()
                             .text_size(crate::ui_scale::px(10.0))
@@ -1432,15 +1442,17 @@ impl Workspace {
                     .id("settings-always-reply-zh")
                     .debug_selector(|| "settings-always-reply-zh".into())
                     .flex_none()
-                    .px_2()
+                    .px_3()
                     .py_1p5()
-                    .rounded_md()
+                    .rounded_full()
                     .flex()
                     .justify_between()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .bg(theme.TOOL_BG.opacity(0.55))
+                    .bg(theme.surface_pill_bg(snapshot.always_reply_zh))
+                    .border_1()
+                    .border_color(theme.surface_pill_border(snapshot.always_reply_zh))
                     .hover(|el| el.bg(Theme::global().TOOL_BG))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -1481,15 +1493,17 @@ impl Workspace {
                     .id("settings-kv-cache-notices")
                     .debug_selector(|| "settings-kv-cache-notices".into())
                     .flex_none()
-                    .px_2()
+                    .px_3()
                     .py_1p5()
-                    .rounded_md()
+                    .rounded_full()
                     .flex()
                     .justify_between()
                     .items_center()
                     .gap_2()
                     .cursor_pointer()
-                    .bg(theme.TOOL_BG.opacity(0.55))
+                    .bg(theme.surface_pill_bg(false))
+                    .border_1()
+                    .border_color(theme.surface_pill_border(false))
                     .hover(|el| el.bg(Theme::global().TOOL_BG))
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -2918,7 +2932,7 @@ impl Workspace {
                     self.providers.notice = Some(if zh {
                         format!("已拉取 {fetched} 个模型，新增 {added} 个，已填充到表单")
                     } else {
-                        format!("Fetched {fetched} models, {added} new — filled into the form")
+                        format!("Fetched {fetched} models, {added} new, filled into the form")
                     });
                 }
                 Ok(_) => {
@@ -3924,9 +3938,9 @@ fn input_field(theme: &Theme, input: Entity<PromptInput>) -> gpui::Div {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded_md()
+        .rounded_full()
         .border_1()
-        .border_color(theme.INPUT_BORDER)
+        .border_color(theme.surface_pill_border(false))
         .bg(theme.INPUT_BG)
         .child(input)
 }
@@ -3936,9 +3950,9 @@ fn secret_field(theme: &Theme, input: Entity<LoginInput>) -> gpui::Div {
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .rounded_md()
+        .rounded_full()
         .border_1()
-        .border_color(theme.INPUT_BORDER)
+        .border_color(theme.surface_pill_border(false))
         .bg(theme.INPUT_BG)
         .child(input)
 }

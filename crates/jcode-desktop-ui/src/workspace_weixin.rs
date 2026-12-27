@@ -905,7 +905,7 @@ impl Workspace {
         self.weixin.error = Some(weixin_owned(
             jcode_desktop_i18n::is_zh(),
             "微信桥接多次启动失败，已暂停自动拉起，请手动启动",
-            "WeChat bridge failed to start repeatedly. Automatic restart paused — start it manually.",
+            "WeChat bridge failed to start repeatedly. Automatic restart paused, start it manually.",
         ));
         self.weixin.guardian_error.set(true);
         cx.notify();
@@ -1542,9 +1542,11 @@ impl Workspace {
             .flex()
             .flex_col()
             .gap_2()
-            .p_2()
-            .rounded_lg()
-            .bg(theme.PANEL_BG)
+            .p_3()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .text_size(crate::ui_scale::px(11.0))
             .child(
                 div()
@@ -1593,7 +1595,7 @@ impl Workspace {
                     .debug_selector(|| "settings-weixin-qr".into())
                     .flex_none()
                     .p_1()
-                    .rounded_md()
+                    .rounded(Theme::radius_media())
                     .bg(gpui::white())
                     .child(qr_code::render_qr(matrix, 168.0))
                     .into_any_element(),
@@ -1605,7 +1607,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_md()
+                    .rounded(Theme::radius_media())
                     .bg(theme.TOOL_BG)
                     .text_color(theme.TEXT_DIM)
                     .child(weixin_text(zh, "正在获取二维码…", "Fetching QR code…"))
@@ -1675,11 +1677,11 @@ impl Workspace {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .px_2()
+                                        .px_3()
                                         .py_1()
-                                        .rounded_md()
+                                        .rounded_full()
                                         .border_1()
-                                        .border_color(theme.INPUT_BORDER)
+                                        .border_color(theme.surface_pill_border(false))
                                         .bg(theme.INPUT_BG)
                                         .child(input),
                                 )
@@ -2032,9 +2034,9 @@ impl Workspace {
                     .debug_selector(|| "settings-weixin-error".into())
                     .w_full()
                     .min_w_0()
-                    .px_2()
+                    .px_2p5()
                     .py_1()
-                    .rounded_md()
+                    .rounded(Theme::radius_media())
                     .bg(theme.ERROR_BG)
                     .text_color(theme.ERROR)
                     .text_size(crate::ui_scale::px(10.0))

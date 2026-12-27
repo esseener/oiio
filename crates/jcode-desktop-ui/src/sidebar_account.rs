@@ -151,20 +151,12 @@ impl Workspace {
                     .gap_2()
                     .rounded_full()
                     .border_1()
-                    .border_color(if menu_open {
-                        theme.PANEL_BORDER
-                    } else {
-                        theme.PANEL_BORDER.opacity(0.65)
-                    })
+                    .border_color(theme.surface_pill_border(menu_open))
                     .cursor_pointer()
-                    .bg(if menu_open {
-                        theme.TOOL_BG.opacity(0.45)
-                    } else {
-                        theme.TOOL_BG.opacity(0.0)
-                    })
+                    .bg(theme.surface_pill_bg(menu_open))
                     .hover(|el| {
-                        el.bg(theme.TOOL_BG.opacity(0.45))
-                            .border_color(theme.PANEL_BORDER)
+                        el.bg(theme.surface_pill_bg(true))
+                            .border_color(theme.surface_pill_border(true))
                     })
                     .on_mouse_down(
                         gpui::MouseButton::Left,
@@ -250,7 +242,7 @@ impl Workspace {
             .flex_none()
             .px_2()
             .py_2()
-            .rounded_sm()
+            .rounded_full()
             .flex()
             .justify_between()
             .gap_2()

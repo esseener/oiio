@@ -176,6 +176,184 @@ impl Theme {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Theme 2.0: Two-tier radii & three-tier frosted glass surface tokens
+    // -----------------------------------------------------------------------
+
+    /// Primary card / floating dock corner radius (16px).
+    /// Single-line interactive controls (buttons, chips, session rows) should
+    /// use GPUI `.rounded_full()`.
+    pub const RADIUS_CARD_PX: f32 = 16.0;
+
+    /// Media / code block container corner radius (12px).
+    pub const RADIUS_MEDIA_PX: f32 = 12.0;
+
+    /// Primary card / floating dock corner radius in pixels.
+    pub fn radius_card() -> gpui::Pixels {
+        gpui::px(Self::RADIUS_CARD_PX)
+    }
+
+    /// Media / code block thumbnail container corner radius in pixels.
+    pub fn radius_media() -> gpui::Pixels {
+        gpui::px(Self::RADIUS_MEDIA_PX)
+    }
+
+    fn surface_is_light(&self) -> bool {
+        if crate::wallpaper::render_surface_mode() == crate::wallpaper::WallpaperMode::PureBlack {
+            return false;
+        }
+        let lin = |value: f32| {
+            if value <= 0.04045 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let lum = 0.2126 * lin(self.PANEL_BG.r)
+            + 0.7152 * lin(self.PANEL_BG.g)
+            + 0.0722 * lin(self.PANEL_BG.b);
+        lum > 0.179
+    }
+
+    fn uses_glass_alpha(&self) -> bool {
+        crate::wallpaper::render_surface_mode() == crate::wallpaper::WallpaperMode::Wallpaper
+            || self.is_translucent()
+    }
+
+    /// Level 1 frosted glass surface for sidebars and secondary panel groups.
+    pub fn surface_panel_bg(&self) -> gpui::Rgba {
+        match crate::wallpaper::render_surface_mode() {
+            crate::wallpaper::WallpaperMode::PureBlack => rgb(0x0a0a0c),
+            _ if self.uses_glass_alpha() => {
+                let mut bg = self.PANEL_BG;
+                bg.a = 0.72;
+                bg
+            }
+            _ => {
+                let mut bg = self.PANEL_BG;
+                bg.a = 1.0;
+                bg
+            }
+        }
+    }
+
+    /// Subtle 1px hairline border for Level 1 panel surfaces.
+    pub fn surface_panel_border(&self) -> gpui::Rgba {
+        if self.surface_is_light() {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.07,
+            }
+        } else {
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.07,
+            }
+        }
+    }
+
+    /// Level 2 elevated frosted glass surface for floating Composer Dock, Todo
+    /// tray, activity drawer, oiio-ask approval cards, recovery cards, and modals.
+    pub fn surface_float_bg(&self) -> gpui::Rgba {
+        match crate::wallpaper::render_surface_mode() {
+            crate::wallpaper::WallpaperMode::PureBlack => rgb(0x121215),
+            _ if self.uses_glass_alpha() => {
+                let mut bg = self.HEADER_BG;
+                bg.a = 0.84;
+                bg
+            }
+            _ => {
+                let mut bg = self.HEADER_BG;
+                bg.a = 1.0;
+                bg
+            }
+        }
+    }
+
+    /// Subtle 1px highlight hairline border for Level 2 floating surfaces.
+    pub fn surface_float_border(&self) -> gpui::Rgba {
+        if self.surface_is_light() {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.09,
+            }
+        } else {
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.10,
+            }
+        }
+    }
+
+    /// Capsule interaction layer fill for session pills, chips, secondary
+    /// action pills, and collapsible tool pills.
+    pub fn surface_pill_bg(&self, active: bool) -> gpui::Rgba {
+        if active {
+            let mut bg = self.ACCENT;
+            bg.a = if self.surface_is_light() { 0.16 } else { 0.22 };
+            bg
+        } else if self.surface_is_light() {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.05,
+            }
+        } else {
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.07,
+            }
+        }
+    }
+
+    /// Capsule interaction layer 1px border.
+    pub fn surface_pill_border(&self, active: bool) -> gpui::Rgba {
+        if active {
+            let mut border = self.ACCENT;
+            border.a = if self.surface_is_light() { 0.36 } else { 0.42 };
+            border
+        } else if self.surface_is_light() {
+            Rgba {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.08,
+            }
+        } else {
+            Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: 0.08,
+            }
+        }
+    }
+
+    /// Understated translucent track background for slim progress bars.
+    pub fn progress_track_bg(&self) -> gpui::Rgba {
+        let mut track = self.TEXT;
+        track.a = 0.12;
+        track
+    }
+
+    /// Refined theme-accent fill for slim progress bars.
+    pub fn progress_fill_bg(&self) -> gpui::Rgba {
+        let mut fill = self.ACCENT;
+        fill.a = 0.85;
+        fill
+    }
+
     pub fn global() -> &'static Self {
         let palettes = themes();
         let active = ACTIVE_THEME.load(Ordering::Acquire);
@@ -1599,5 +1777,131 @@ mod tests {
                 assert!(std::ptr::eq(frames, transition_frames(from, to)));
             }
         }
+    }
+
+    #[test]
+    fn theme_v2_radii_constants_and_helpers_match() {
+        assert_eq!(Theme::RADIUS_CARD_PX, 16.0);
+        assert_eq!(Theme::RADIUS_MEDIA_PX, 12.0);
+        assert_eq!(Theme::radius_card(), gpui::px(16.0));
+        assert_eq!(Theme::radius_media(), gpui::px(12.0));
+    }
+
+    #[test]
+    fn theme_v2_surface_tokens_preserve_hierarchy_and_alpha_ranges() {
+        let _wallpaper_guard = crate::wallpaper::test_state_lock();
+
+        for (preset, theme) in ThemePreset::ALL.into_iter().zip(themes()) {
+            let panel_bg = theme.surface_panel_bg();
+            let panel_border = theme.surface_panel_border();
+            let float_bg = theme.surface_float_bg();
+            let float_border = theme.surface_float_border();
+            let pill_idle_bg = theme.surface_pill_bg(false);
+            let pill_active_bg = theme.surface_pill_bg(true);
+            let pill_idle_border = theme.surface_pill_border(false);
+            let pill_active_border = theme.surface_pill_border(true);
+            let track_bg = theme.progress_track_bg();
+            let fill_bg = theme.progress_fill_bg();
+
+            assert!(
+                float_bg.a >= panel_bg.a,
+                "{}: float alpha ({}) must be >= panel alpha ({})",
+                preset.id(),
+                float_bg.a,
+                panel_bg.a
+            );
+            assert!(
+                panel_border.a > 0.0 && panel_border.a <= 0.12,
+                "{}: panel border alpha {} out of subtle range",
+                preset.id(),
+                panel_border.a
+            );
+            assert!(
+                float_border.a >= panel_border.a && float_border.a <= 0.15,
+                "{}: float border alpha {} out of subtle range",
+                preset.id(),
+                float_border.a
+            );
+            assert!(
+                pill_active_bg.a > pill_idle_bg.a,
+                "{}: active pill should be more prominent than idle pill",
+                preset.id()
+            );
+            assert!(
+                pill_active_border.a > pill_idle_border.a,
+                "{}: active pill border should be stronger than idle border",
+                preset.id()
+            );
+            assert!(
+                (0.10..=0.14).contains(&track_bg.a),
+                "{}: progress track alpha {} out of 0.10..=0.14",
+                preset.id(),
+                track_bg.a
+            );
+            assert!(
+                fill_bg.a > track_bg.a && fill_bg.a <= 1.0,
+                "{}: progress fill alpha {} should exceed track alpha {}",
+                preset.id(),
+                fill_bg.a,
+                track_bg.a
+            );
+
+            if theme.is_translucent() {
+                assert!(
+                    (0.68..=0.76).contains(&panel_bg.a),
+                    "{}: translucent panel alpha {} out of 0.68..=0.76",
+                    preset.id(),
+                    panel_bg.a
+                );
+                assert!(
+                    (0.80..=0.88).contains(&float_bg.a),
+                    "{}: translucent float alpha {} out of 0.80..=0.88",
+                    preset.id(),
+                    float_bg.a
+                );
+            } else {
+                assert_eq!(panel_bg.a, 1.0, "{}: opaque panel alpha", preset.id());
+                assert_eq!(float_bg.a, 1.0, "{}: opaque float alpha", preset.id());
+            }
+
+            if theme.surface_is_light() {
+                assert_eq!(panel_border.r, 0.0);
+                assert_eq!(float_border.r, 0.0);
+                assert_eq!(pill_idle_bg.r, 0.0);
+            } else {
+                assert_eq!(panel_border.r, 1.0);
+                assert_eq!(float_border.r, 1.0);
+                assert_eq!(pill_idle_bg.r, 1.0);
+            }
+        }
+    }
+
+    #[test]
+    fn theme_v2_translucent_custom_wallpaper_override_stays_in_glass_range() {
+        let _wallpaper_guard = crate::wallpaper::test_state_lock();
+        let mut dark = themes()[ThemePreset::NeutralDark.index()].clone();
+        dark.BG.a = 0.78;
+        dark.PANEL_BG = rgb(0x16161a);
+        dark.HEADER_BG = rgb(0x1d1d22);
+
+        let panel = dark.surface_panel_bg();
+        let float = dark.surface_float_bg();
+        assert!((0.68..=0.76).contains(&panel.a));
+        assert!((0.80..=0.88).contains(&float.a));
+        assert!(float.a > panel.a);
+        assert_eq!(dark.surface_panel_border().r, 1.0);
+        assert_eq!(dark.surface_float_border().r, 1.0);
+
+        let mut light = dark.clone();
+        light.PANEL_BG = rgb(0xf4f4f6);
+        light.HEADER_BG = rgb(0xffffff);
+        light.BG.a = 0.78;
+        let light_panel = light.surface_panel_bg();
+        let light_float = light.surface_float_bg();
+        assert!((0.68..=0.76).contains(&light_panel.a));
+        assert!((0.80..=0.88).contains(&light_float.a));
+        assert!(light_float.a > light_panel.a);
+        assert_eq!(light.surface_panel_border().r, 0.0);
+        assert_eq!(light.surface_float_border().r, 0.0);
     }
 }

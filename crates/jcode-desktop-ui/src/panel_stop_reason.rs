@@ -243,7 +243,7 @@ impl Panel {
                     el.gap_1().px_3().py_2()
                 }
             })
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .bg(Theme::global().HEADER_BG)
             .text_size(crate::ui_scale::px(if compact { 11. } else { 12. }))
             .text_color(Theme::global().TEXT_DIM)

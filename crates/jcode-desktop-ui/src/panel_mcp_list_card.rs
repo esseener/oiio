@@ -314,7 +314,7 @@ pub(super) fn render(
         .flex_col()
         .max_w(px(720.0))
         .my_1()
-        .rounded_xl()
+        .rounded(Theme::radius_card())
         .border_1()
         .border_color(theme.TOOL_BORDER)
         .bg(theme.TOOL_BG)

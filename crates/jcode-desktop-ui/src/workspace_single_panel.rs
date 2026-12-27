@@ -24,6 +24,53 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+const SINGLE_PANEL_CLUSTER_GAP: f32 = 6.0;
+const SINGLE_PANEL_HEADER_MIN_HEIGHT: f32 = 34.0;
+
+/// 计算单面板右上角控制簇在窄窗下的响应式降级结果 `(show_update, quota_body_width)`。
+/// 优先降级额度胶囊档位 -> 隐藏额度胶囊 -> 仍不足则隐藏更新胶囊，
+/// 确保右侧控制簇严格不越过左侧返回按钮或左边界。
+pub(super) fn single_panel_right_cluster_layout(
+    viewport_width: f32,
+    right_offset: f32,
+    back: bool,
+    raw_update_w: f32,
+    quota_available: bool,
+    ui_scale: f32,
+) -> (bool, f32) {
+    let left_back_reserve = if back {
+        124.0 * ui_scale.max(0.75)
+    } else {
+        10.0
+    };
+    let safety_gap = if back { 12.0 } else { 8.0 };
+    let usable_right_budget = (viewport_width - right_offset - left_back_reserve - safety_gap).max(0.0);
+    let tiers: &[f32] = if quota_available && viewport_width >= 360.0 {
+        &[176.0, 98.0, 58.0]
+    } else {
+        &[]
+    };
+
+    if raw_update_w > 0.0 {
+        for &q in tiers {
+            if raw_update_w + SINGLE_PANEL_CLUSTER_GAP + q <= usable_right_budget {
+                return (true, q);
+            }
+        }
+        if raw_update_w <= usable_right_budget {
+            return (true, 0.0);
+        }
+        return (false, 0.0);
+    }
+
+    for &q in tiers {
+        if q <= usable_right_budget {
+            return (false, q);
+        }
+    }
+    (false, 0.0)
+}
+
 impl Workspace {
     pub(super) fn open_new_session_window(&mut self, _cx: &mut Context<Self>) {
         #[cfg(test)]
@@ -157,6 +204,42 @@ impl Workspace {
         });
         let back = self.active != 0;
         let inset = content_top_inset(false, window.is_fullscreen());
+        let caption = crate::window_caption::enabled() && !window.is_fullscreen();
+        let right_offset = if caption {
+            crate::window_caption::BUTTONS_WIDTH + 8.0
+        } else {
+            10.0
+        };
+        let top_offset = if caption { inset + 2.0 } else { inset + 6.0 };
+        let viewport_width = f32::from(window.viewport_size().width);
+        let raw_update_w = if Workspace::oiio_update_capsule_noteworthy() {
+            super::version::pill_width()
+        } else {
+            0.0
+        };
+        let quota_available = !(cfg!(test) && self.accounts.is_empty());
+        let (show_update, quota_body_width) = single_panel_right_cluster_layout(
+            viewport_width,
+            right_offset,
+            back,
+            raw_update_w,
+            quota_available,
+            crate::ui_scale::scale(),
+        );
+        let quota_pill =
+            self.render_single_panel_quota_pill_with_width(quota_body_width, caption, cx);
+        let has_right_cluster = show_update || quota_pill.is_some();
+        let top_header_reserve = if !back && has_right_cluster && inset < SINGLE_PANEL_HEADER_MIN_HEIGHT {
+            SINGLE_PANEL_HEADER_MIN_HEIGHT - inset
+        } else {
+            0.0
+        };
+        let left_back_reserve = if back {
+            124.0 * crate::ui_scale::scale().max(0.75) + 12.0
+        } else {
+            18.0
+        };
+        let max_cluster_width = (viewport_width - right_offset - left_back_reserve).max(0.0);
         let root = div()
             .debug_selector(|| "single-panel-root".into())
             .size_full()
@@ -213,8 +296,11 @@ impl Workspace {
                         .id("single-panel-back")
                         .debug_selector(|| "single-panel-back".into())
                         .flex_none()
+                        .min_h(px(SINGLE_PANEL_HEADER_MIN_HEIGHT))
+                        .flex()
+                        .items_center()
                         .px_3()
-                        .py_2()
+                        .py_1()
                         .text_size(crate::ui_scale::px(12.0))
                         .cursor_pointer()
                         .hover(|el| el.bg(Theme::global().TOOL_BG))
@@ -222,6 +308,15 @@ impl Workspace {
                             this.single_panel_back(window, cx);
                         }))
                         .child("‹ Back to chat"),
+                )
+            })
+            .when(top_header_reserve > 0.0, |root| {
+                root.child(
+                    div()
+                        .debug_selector(|| "single-panel-header-reserve".into())
+                        .flex_none()
+                        .w_full()
+                        .h(px(top_header_reserve)),
                 )
             })
             .child(
@@ -238,18 +333,32 @@ impl Workspace {
             .when(self.rename_editor.is_some(), |root| {
                 root.child(self.render_rename_editor(cx))
             })
-            // 与主界面共用同一更新胶囊入口（全圆角、无状态点）：
-            // 绝对定位于顶部右侧，不占布局、不改变面板表面尺寸。
-            .child(
-                div()
-                    .debug_selector(|| "single-panel-oiio-update-capsule".into())
-                    .absolute()
-                    .right(px(10.0))
-                    .top(px(inset + 3.0))
-                    .child(self.render_oiio_update_capsule(cx)),
-            )
-            .when_some(self.render_single_panel_quota_pill(window, cx), |root, pill| {
-                root.child(pill)
+            // 单面板右上角统一流式控制簇：避让系统标题栏按钮与左侧返回按钮，并排承载更新胶囊与额度胶囊。
+            .when(has_right_cluster, |root| {
+                root.child(
+                    div()
+                        .debug_selector(|| "single-panel-header-right-cluster".into())
+                        .absolute()
+                        .right(px(right_offset))
+                        .top(px(top_offset))
+                        .max_w(px(max_cluster_width))
+                        .overflow_hidden()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(SINGLE_PANEL_CLUSTER_GAP))
+                        .when(show_update, |el| {
+                            el.child(
+                                div()
+                                    .debug_selector(|| "single-panel-oiio-update-capsule".into())
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .child(self.render_oiio_update_capsule(cx)),
+                            )
+                        })
+                        .when_some(quota_pill, |el, pill| el.child(pill)),
+                )
             })
             .when_some(self.render_quota_popover(window, cx), |root, popover| {
                 root.child(popover)
@@ -631,5 +740,37 @@ mod tests {
                 "keep my draft"
             );
         });
+    }
+
+    #[test]
+    fn single_panel_right_cluster_never_overflows_on_narrow_viewports() {
+        let update_w = 136.0;
+        for width in [360.0, 460.0] {
+            for back in [false, true] {
+                for right_offset in [10.0, crate::window_caption::BUTTONS_WIDTH + 8.0] {
+                    let (show_update, quota_w) = single_panel_right_cluster_layout(
+                        width,
+                        right_offset,
+                        back,
+                        update_w,
+                        true,
+                        1.0,
+                    );
+                    let total_w = (if show_update { update_w } else { 0.0 })
+                        + (if show_update && quota_w > 0.0 {
+                            SINGLE_PANEL_CLUSTER_GAP
+                        } else {
+                            0.0
+                        })
+                        + quota_w;
+                    let left_reserve = if back { 136.0 } else { 18.0 };
+                    assert!(
+                        total_w <= (width - right_offset - left_reserve).max(0.0),
+                        "width={width} back={back} right={right_offset}: total={total_w} exceeded budget={}",
+                        (width - right_offset - left_reserve).max(0.0)
+                    );
+                }
+            }
+        }
     }
 }

@@ -37,7 +37,7 @@ pub(super) fn render(
         .flex_shrink_0()
         .max_h(height_cap(viewport_height))
         .overflow_y_scroll()
-        .rounded_xl()
+        .rounded(Theme::radius_card())
         .bg(Theme::global().TOOL_BG)
         .p_4()
         .font_family(Theme::global().FONT_AI)

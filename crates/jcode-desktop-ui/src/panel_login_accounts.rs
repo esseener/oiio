@@ -597,7 +597,7 @@ fn limit_meter(limit: &UsageLimit) -> gpui::AnyElement {
                 .h(px(4.))
                 .rounded_full()
                 .overflow_hidden()
-                .bg(theme.INLINE_CODE_BG)
+                .bg(theme.progress_track_bg())
                 .child(
                     div()
                         .h_full()
@@ -929,11 +929,17 @@ impl Panel {
             .pr(px(10.))
             .py_1p5()
             .min_h(px(if connected { 56. } else { 44. }))
-            .rounded_xl()
+            .rounded(Theme::radius_card())
             .bg(if connected {
-                theme.HEADER_BG
+                theme.surface_panel_bg()
             } else {
-                theme.HEADER_BG.opacity(0.55)
+                theme.surface_pill_bg(false)
+            })
+            .border_1()
+            .border_color(if connected {
+                theme.surface_panel_border()
+            } else {
+                theme.surface_pill_border(false)
             })
             .cursor_pointer()
             .hover(|el| el.bg(theme.ACCENT_DIM));
@@ -1184,7 +1190,10 @@ impl Panel {
             .flex_col()
             .gap_2()
             .p_2()
-            .rounded_xl()
+            .rounded(Theme::radius_card())
+            .bg(theme.surface_panel_bg())
+            .border_1()
+            .border_color(theme.surface_panel_border())
             .drag_over::<DraggedAccount>(|style, _, _, _| {
                 style.bg(Theme::global().ACCENT_DIM.opacity(0.35))
             })

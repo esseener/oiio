@@ -1851,10 +1851,10 @@ impl PromptInput {
             .flex_col()
             .gap(px(2.))
             .p(px(4.))
-            .rounded_lg()
+            .rounded(Theme::radius_card())
             .border_1()
-            .border_color(theme.PANEL_BORDER)
-            .bg(theme.popover_background())
+            .border_color(theme.surface_float_border())
+            .bg(theme.surface_float_bg())
             .shadow_lg()
             .occlude()
             .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
@@ -3145,7 +3145,7 @@ impl Render for PromptInput {
                             .child(crate::tr("Video"))
                     })
                     .when_some(attachment.preview.clone(), |el, preview| {
-                        el.rounded_md().child(
+                        el.rounded(Theme::radius_media()).child(
                             div()
                                 .relative()
                                 .flex_none()
@@ -3160,7 +3160,7 @@ impl Render for PromptInput {
                                             1.0
                                         })
                                         .object_fit(gpui::ObjectFit::Contain)
-                                        .rounded_sm(),
+                                        .rounded(Theme::radius_media()),
                                 )
                                 .child(paste_preview::bounds_marker(attachment.bounds.clone())),
                         )
@@ -3224,10 +3224,10 @@ impl Render for PromptInput {
                             .opacity(0.65 + 0.35 * menu_progress)
                             .flex()
                             .flex_col()
-                            .rounded_lg()
+                            .rounded(Theme::radius_card())
                             .border_1()
-                            .border_color(Theme::global().PANEL_BORDER_FOCUS)
-                            .bg(Theme::global().HEADER_BG)
+                            .border_color(Theme::global().surface_float_border())
+                            .bg(Theme::global().surface_float_bg())
                             .shadow_lg()
                             .occlude()
                             .on_mouse_down_out(cx.listener(
@@ -3374,19 +3374,16 @@ impl Render for PromptInput {
             .w_full()
             .min_w_0()
             .flex_none()
-            .when(self.chrome, |el| el.bg(Theme::global().INPUT_BG))
+            .when(self.chrome, |el| el.bg(Theme::global().surface_float_bg()))
             .border_1()
             .border_color(if !self.chrome {
                 gpui::transparent_black().into()
             } else if focused {
                 Theme::global().PANEL_BORDER_FOCUS
             } else {
-                Theme::global().INPUT_BORDER
+                Theme::global().surface_float_border()
             })
-            // Near-pill corners. A single-line composer is ~38px tall, so an
-            // 18px radius reads as fully round while multi-line drafts keep
-            // straight sides instead of turning into an ellipse.
-            .rounded(px(18.0))
+            .rounded(Theme::radius_card())
             .when(!self.attachments.is_empty(), |el| {
                 el.child(
                     div()
