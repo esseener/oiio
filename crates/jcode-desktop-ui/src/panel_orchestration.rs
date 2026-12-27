@@ -90,6 +90,7 @@ struct WorkflowRoleState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SwarmConfigState {
     swarm_enabled: bool,
+    strict_coordinator: bool,
     swarm_model: Option<String>,
     swarm_effort: String,
     swarm_root_effort: String,
@@ -105,6 +106,7 @@ impl SwarmConfigState {
     fn fixture() -> Self {
         Self {
             swarm_enabled: true,
+            strict_coordinator: true,
             swarm_model: None,
             swarm_effort: "low".into(),
             swarm_root_effort: "high".into(),
@@ -125,6 +127,7 @@ impl SwarmConfigState {
         let cfg = jcode_base::config::Config::load();
         Self {
             swarm_enabled: cfg.features.swarm,
+            strict_coordinator: cfg.agents.orchestration.strict_coordinator,
             swarm_model: cfg.agents.swarm_model.clone(),
             swarm_effort: cfg.agents.swarm_effort.clone().unwrap_or_else(|| "low".into()),
             swarm_root_effort: cfg.agents.root_effort_for_swarm().to_string(),
@@ -156,6 +159,7 @@ impl SwarmConfigState {
         }
         let mut cfg = jcode_base::config::Config::load_for_update()?;
         cfg.features.swarm = self.swarm_enabled;
+        cfg.agents.orchestration.strict_coordinator = self.strict_coordinator;
         cfg.agents.swarm_model = self.swarm_model.clone();
         cfg.agents.swarm_root_effort = Some(self.swarm_root_effort.clone());
         cfg.agents.swarm_effort = Some(self.swarm_effort.clone());
@@ -291,10 +295,13 @@ struct Runtime {
     /// A workspace-wide model reload is in flight; the header pill shows it.
     models_refreshing: bool,
     models_refresh_notice: Option<Notice>,
+    role_usage_hours: u64,
+    role_usage: Vec<jcode_base::role_usage::RoleUsageSummary>,
 }
 
 impl Default for Runtime {
     fn default() -> Self {
+        let initial_hours = 24u64;
         Self {
             host: None,
             config: SwarmConfigState::load(),
@@ -311,7 +318,50 @@ impl Default for Runtime {
             main_notice: None,
             models_refreshing: false,
             models_refresh_notice: None,
+            role_usage_hours: initial_hours,
+            role_usage: load_role_usage(initial_hours),
         }
+    }
+}
+
+fn load_role_usage(hours: u64) -> Vec<jcode_base::role_usage::RoleUsageSummary> {
+    if cfg!(test) || crate::harness::screenshot_mode() {
+        return Vec::new();
+    }
+    jcode_base::role_usage::summarize_recent_hours(hours).unwrap_or_default()
+}
+
+fn format_compact_tokens(tokens: u64) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+fn format_cost_nanos(nanos: u64) -> String {
+    let dollars = nanos as f64 / 1_000_000_000.0;
+    if dollars == 0.0 {
+        "$0.00".to_string()
+    } else if dollars < 0.01 {
+        format!("${dollars:.4}")
+    } else {
+        format!("${dollars:.2}")
+    }
+}
+
+fn role_display_name(role: &str) -> &'static str {
+    match role {
+        "coordinator" | "conductor" => crate::tr("Coordinator"),
+        "builder" => crate::tr("Builder"),
+        "reviewer" => crate::tr("Reviewer"),
+        "scout" => crate::tr("Scout"),
+        "oracle" => crate::tr("Oracle"),
+        "judge" => crate::tr("Judge"),
+        "single" => crate::tr("Single agent"),
+        _ => "",
     }
 }
 
@@ -388,6 +438,7 @@ impl Panel {
         // Tests and offline screenshots never read the real ~/.jcode.
         let poll = (!cfg!(test) && !fixture).then(|| {
             cx.spawn(async move |this, cx| {
+                let mut tick = 0u32;
                 loop {
                     let sessions = cx
                         .background_executor()
@@ -399,6 +450,35 @@ impl Panel {
                     {
                         break;
                     }
+                    if tick % 5 == 0 {
+                        let entity_id = this.entity_id();
+                        let hours = load_runtime(entity_id).role_usage_hours;
+                        let usage = cx
+                            .background_executor()
+                            .spawn(async move { load_role_usage(hours) })
+                            .await;
+                        if this
+                            .update(cx, |_panel, cx| {
+                                let changed = update_runtime(cx.entity_id(), |runtime| {
+                                    if runtime.role_usage_hours == hours
+                                        && runtime.role_usage != usage
+                                    {
+                                        runtime.role_usage = usage;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                                if changed {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    tick = tick.wrapping_add(1);
                     cx.background_executor().timer(POLL).await;
                 }
             })
@@ -433,6 +513,8 @@ impl Panel {
                 main_notice: None,
                 models_refreshing: false,
                 models_refresh_notice: None,
+                role_usage_hours: 24,
+                role_usage: load_role_usage(24),
             },
         );
         panel
@@ -635,6 +717,22 @@ impl Panel {
         self.apply_config_change(cx, |config| {
             config.swarm_enabled = !config.swarm_enabled;
         });
+    }
+
+    fn toggle_strict_coordinator(&mut self, cx: &mut Context<Self>) {
+        self.apply_config_change(cx, |config| {
+            config.strict_coordinator = !config.strict_coordinator;
+        });
+    }
+
+    fn set_role_usage_hours(&mut self, hours: u64, cx: &mut Context<Self>) {
+        if self.can_store_runtime() {
+            update_runtime(cx.entity_id(), |runtime| {
+                runtime.role_usage_hours = hours;
+                runtime.role_usage = load_role_usage(hours);
+            });
+        }
+        cx.notify();
     }
 
     fn set_swarm_effort(&mut self, effort: &'static str, cx: &mut Context<Self>) {
@@ -1579,6 +1677,35 @@ impl Panel {
             concurrent_group = concurrent_group.child(pill);
         }
 
+        let strict_on = config.strict_coordinator;
+        let strict_toggle = div()
+            .id("orchestration-strict-coordinator")
+            .debug_selector(|| "orchestration-strict-coordinator".into())
+            .flex_none()
+            .px(px(10.))
+            .py(px(4.))
+            .rounded_full()
+            .bg(if strict_on {
+                theme.ACCENT_DIM
+            } else {
+                theme.PANEL_BG
+            })
+            .text_color(if strict_on {
+                theme.ACCENT
+            } else {
+                theme.TEXT_DIM
+            })
+            .text_size(crate::ui_scale::px(11.))
+            .cursor_pointer()
+            .hover(|el| {
+                el.bg(Theme::global().ACCENT_DIM)
+                    .text_color(Theme::global().ACCENT)
+            })
+            .on_click(cx.listener(|this, _event, _window, cx| {
+                this.toggle_strict_coordinator(cx);
+            }))
+            .child(crate::tr(if strict_on { "Enabled" } else { "Disabled" }));
+
         let config_card = div()
             .debug_selector(|| "orchestration-config-card".into())
             .flex()
@@ -1612,9 +1739,214 @@ impl Panel {
                 enabled_toggle,
             ))
             .child(setting_row(
+                crate::tr("Strict coordinator guard"),
+                strict_toggle,
+            ))
+            .child(setting_row(
                 crate::tr("Max parallel subagents"),
                 concurrent_group,
             ));
+
+        // Card 3b: per-role token & estimated cost breakdown.
+        let usage_hours = runtime.role_usage_hours;
+        let role_usage = runtime.role_usage.clone();
+        let total_tokens: u64 = role_usage.iter().map(|r| r.total_tokens).sum();
+        let total_requests: u64 = role_usage.iter().map(|r| r.requests).sum();
+        let total_cost_nanos: u64 = role_usage.iter().map(|r| r.cost_nanos).sum();
+        let total_input: u64 = role_usage.iter().map(|r| r.input_tokens).sum();
+        let total_cache_read: u64 = role_usage.iter().map(|r| r.cache_read_tokens).sum();
+        let total_cache_write: u64 = role_usage.iter().map(|r| r.cache_write_tokens).sum();
+        let total_prompt = total_input
+            .saturating_add(total_cache_read)
+            .saturating_add(total_cache_write);
+        let cache_pct = (total_prompt > 0).then(|| total_cache_read as f64 * 100.0 / total_prompt as f64);
+        let coord_tokens: u64 = role_usage
+            .iter()
+            .filter(|r| matches!(r.role.as_str(), "coordinator" | "conductor"))
+            .map(|r| r.total_tokens)
+            .sum();
+        let swarm_tokens: u64 = role_usage
+            .iter()
+            .filter(|r| r.role != "single")
+            .map(|r| r.total_tokens)
+            .sum();
+        let coord_share = (swarm_tokens > 0).then(|| coord_tokens as f64 * 100.0 / swarm_tokens as f64);
+
+        let window_pill = |id: &'static str, hours: u64, label: &'static str| {
+            let active = usage_hours == hours;
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .px_2()
+                .py(px(2.))
+                .rounded_full()
+                .cursor_pointer()
+                .text_size(crate::ui_scale::px(10.5))
+                .bg(if active { theme.ACCENT_DIM } else { theme.PANEL_BG })
+                .text_color(if active { theme.ACCENT } else { theme.TEXT_DIM })
+                .child(crate::tr(label))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_role_usage_hours(hours, cx);
+                }))
+        };
+
+        let usage_card = div()
+            .debug_selector(|| "orchestration-role-usage-card".into())
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_xl()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(crate::ui_scale::px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme.TEXT)
+                            .child(crate::tr("Role usage & cost")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(window_pill("orchestration-usage-24h", 24, "24h"))
+                            .child(window_pill("orchestration-usage-7d", 24 * 7, "7d")),
+                    ),
+            )
+            .when(role_usage.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(crate::ui_scale::px(10.5))
+                        .text_color(theme.TEXT_DIM)
+                        .child(crate::tr("No role usage recorded in this window yet.")),
+                )
+            })
+            .when(!role_usage.is_empty(), |card| {
+                let summary_line = div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .text_size(crate::ui_scale::px(10.5))
+                    .text_color(theme.TEXT_DIM)
+                    .child(format!(
+                        "{}: {}",
+                        crate::tr("Requests"),
+                        total_requests
+                    ))
+                    .child(format!(
+                        "Tokens: {}",
+                        format_compact_tokens(total_tokens)
+                    ))
+                    .when_some(cache_pct, |row, pct| {
+                        row.child(format!("{}: {pct:.0}%", crate::tr("Cache hit")))
+                    })
+                    .child(format!(
+                        "{}: {}",
+                        crate::tr("Est. cost"),
+                        format_cost_nanos(total_cost_nanos)
+                    ))
+                    .when_some(coord_share, |row, pct| {
+                        let color = if pct <= 30.0 {
+                            theme.OK
+                        } else if pct <= 50.0 {
+                            theme.TEXT_DIM
+                        } else {
+                            theme.WARN
+                        };
+                        row.child(
+                            div()
+                                .text_color(color)
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(format!("{}: {pct:.0}%", crate::tr("Coordinator share"))),
+                        )
+                    });
+                card.child(summary_line).children(role_usage.into_iter().map(|row| {
+                    let frac = if total_tokens > 0 {
+                        (row.total_tokens as f32 / total_tokens as f32).clamp(0.02, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let mapped = role_display_name(&row.role);
+                    let role_label = if mapped.is_empty() {
+                        row.role.clone()
+                    } else {
+                        mapped.to_string()
+                    };
+                    let hit = row
+                        .cache_hit_rate()
+                        .map(|r| format!("{:.0}%", r * 100.0))
+                        .unwrap_or_else(|| "—".into());
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .text_size(crate::ui_scale::px(11.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .text_color(theme.TEXT)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(role_label),
+                                        )
+                                        .when(!row.top_model.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(crate::ui_scale::px(10.))
+                                                    .text_color(theme.TEXT_DIM)
+                                                    .child(row.top_model),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(crate::ui_scale::px(10.))
+                                        .text_color(theme.TEXT_DIM)
+                                        .child(format!(
+                                            "{} · {} · {} · {}",
+                                            row.requests,
+                                            format_compact_tokens(row.total_tokens),
+                                            hit,
+                                            format_cost_nanos(row.cost_nanos)
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.))
+                                .rounded_full()
+                                .bg(theme.PANEL_BG)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(frac))
+                                        .rounded_full()
+                                        .bg(theme.ACCENT),
+                                ),
+                        )
+                }))
+            });
 
         // Block 3: sessions that are actually running or still carry
         // unfinished todos. Finished sessions without todos are history noise
@@ -1743,6 +2075,7 @@ impl Panel {
             .child(current_card)
             .child(roles_card)
             .child(config_card)
+            .child(usage_card)
             .child(monitor);
 
         div()
@@ -4106,6 +4439,7 @@ mod tests {
     fn swarm_config_effort_defaults_and_transitions() {
         let mut config = SwarmConfigState::fixture();
         assert_eq!(config.swarm_root_effort, "high");
+        assert!(config.strict_coordinator);
         assert_eq!(config.swarm_effort, "low");
         assert_eq!(config.review_effort, None);
         assert_eq!(config.judge_effort, None);

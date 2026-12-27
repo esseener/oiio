@@ -694,6 +694,37 @@ impl Panel {
                     .overflow_hidden()
                     .child(meta)
                     .children(self.render_publish_button(cx))
+                    .when(self.checkpoints_available(), |el| {
+                        let open = self.checkpoints.open;
+                        el.child(
+                            div()
+                                .id("composer-checkpoints")
+                                .debug_selector(|| "composer-checkpoints".into())
+                                .flex_none()
+                                .h(px(TAB_HEIGHT))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .rounded_full()
+                                .cursor_pointer()
+                                .text_size(crate::ui_scale::px(11.))
+                                .bg(if open {
+                                    theme.ACCENT_DIM
+                                } else {
+                                    gpui::rgba(0x0000_0000)
+                                })
+                                .text_color(if open { theme.ACCENT } else { theme.TEXT_DIM })
+                                .hover(|s| {
+                                    s.bg(Theme::global().USER_BG)
+                                        .text_color(Theme::global().TEXT)
+                                })
+                                .child(crate::tr("Snapshots"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_checkpoints_popover(cx);
+                                })),
+                        )
+                    })
                     .children(remote_machine.map(|machine| {
                         // Remote sessions name their machine first, so a cloud
                         // chat never reads like a local one.

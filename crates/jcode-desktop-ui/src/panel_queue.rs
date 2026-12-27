@@ -178,6 +178,30 @@ impl Panel {
         images: Vec<(String, String)>,
         cx: &mut Context<Self>,
     ) {
+        // Capture a non-invasive local Git snapshot before each prompt so vibe
+        // coding edits can always be rolled back cleanly without touching HEAD.
+        if !cfg!(test)
+            && !crate::harness::screenshot_mode()
+            && crate::harness::remote_host(&self.session_id).is_none()
+            && let Some(dir) = self.working_dir.clone().filter(|d| !d.trim().is_empty())
+        {
+            let label: String = super::voice::tag::strip(&content)
+                .0
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(48)
+                .collect();
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = jcode_desktop_model::git_snapshot::capture_snapshot(
+                        std::path::Path::new(&dir),
+                        &label,
+                    );
+                })
+                .detach();
+        }
         // An explicit new user boundary supersedes any unconfirmed answer
         // from the previous attachment. It must not land under the new echo.
         self.reconnect_response = None;

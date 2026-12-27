@@ -83,6 +83,114 @@ impl Panel {
                 crate::build_info::version(), crate::build_info::revision(), crate::build_info::age(),
                 std::env::consts::OS, std::env::consts::ARCH
             ))),
+            "/checkpoints" | "/snapshots" => {
+                if crate::harness::remote_host(&self.session_id).is_some() {
+                    self.items.push(Item::Error(
+                        "远程会话暂不支持本地快照查看。".into(),
+                    ));
+                } else if let Some(directory) =
+                    self.working_dir.clone().filter(|dir| !dir.trim().is_empty())
+                {
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                jcode_desktop_model::git_snapshot::list_snapshots(
+                                    std::path::Path::new(&directory),
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |panel, cx| {
+                            panel.items.push(match result {
+                                Ok(items) if items.is_empty() => Item::Assistant(
+                                    "当前仓库暂无快照。发送对话前 OiiO 会自动为本地 Git 仓库保存快照，也可点击输入框右下角「快照」按钮手动保存。".into(),
+                                ),
+                                Ok(items) => {
+                                    let lines: Vec<String> = items
+                                        .iter()
+                                        .take(15)
+                                        .enumerate()
+                                        .map(|(i, s)| {
+                                            let age = jcode_desktop_model::git_snapshot::format_relative_age(
+                                                s.created_at_unix,
+                                            );
+                                            format!("- `#{}` · {age} · `{}` · {}", i + 1, s.id, s.label)
+                                        })
+                                        .collect();
+                                    Item::Assistant(format!(
+                                        "## 自动快照列表\n\n{}\n\n使用 `/rollback` 恢复最新快照，或 `/rollback <序号或ID>` 恢复指定快照（回退前会自动创建安全备份）。",
+                                        lines.join("\n")
+                                    ))
+                                }
+                                Err(err) => Item::Error(format!("读取快照失败：{err}")),
+                            });
+                            panel.transcript_measurements.dirty = true;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.items.push(Item::Error(
+                        "当前会话没有可检查的工作目录。".into(),
+                    ));
+                }
+            }
+            "/rollback" => {
+                if crate::harness::remote_host(&self.session_id).is_some() {
+                    self.items.push(Item::Error(
+                        "远程会话暂不支持本地快照回退。".into(),
+                    ));
+                } else if let Some(directory) =
+                    self.working_dir.clone().filter(|dir| !dir.trim().is_empty())
+                {
+                    let selector = args.to_string();
+                    cx.spawn(async move |this, cx| {
+                        let result = cx
+                            .background_executor()
+                            .spawn(async move {
+                                jcode_desktop_model::git_snapshot::restore_snapshot(
+                                    std::path::Path::new(&directory),
+                                    &selector,
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |panel, cx| {
+                            panel.items.push(match result {
+                                Ok(report) => {
+                                    let backup_note = report
+                                        .backup
+                                        .as_ref()
+                                        .map(|b| {
+                                            format!(
+                                                "\n\n已自动创建回退前安全备份 `{}`，如需撤销本次回退请执行 `/rollback {}`。",
+                                                b.id, b.id
+                                            )
+                                        })
+                                        .unwrap_or_default();
+                                    Item::Notice {
+                                        text: format!(
+                                            "已恢复快照「{}」（`{}`），移除新增未跟踪文件 {} 个。{}",
+                                            report.restored.label,
+                                            report.restored.id,
+                                            report.removed_files,
+                                            backup_note
+                                        ),
+                                        warning: false,
+                                    }
+                                }
+                                Err(err) => Item::Error(format!("恢复快照失败：{err}")),
+                            });
+                            panel.transcript_measurements.dirty = true;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.items.push(Item::Error(
+                        "当前会话没有可回退的工作目录。".into(),
+                    ));
+                }
+            }
             "/git" | "/diff" => {
                 let diff = command == "/diff";
                 let staged = args == "--staged" || args == "--cached";

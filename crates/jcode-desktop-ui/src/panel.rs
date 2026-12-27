@@ -43,6 +43,9 @@ mod runtime_commands;
 #[path = "panel_commands.rs"]
 mod desktop_commands;
 
+#[path = "panel_checkpoints.rs"]
+mod checkpoints;
+
 #[cfg(test)]
 #[path = "panel_command_workflow_tests.rs"]
 mod command_workflow_tests;
@@ -891,6 +894,8 @@ pub struct Panel {
     models_refresh_notice: Option<model_popover::ModelsRefreshNotice>,
     /// Active native `oiio-ask` question card rendered above the composer.
     pub(crate) ask_card: Option<crate::ask_card::AskCardState>,
+    /// Auto-snapshot & one-click rollback popover state for local Git repos.
+    pub(super) checkpoints: checkpoints::CheckpointsState,
     /// Turn activity stopwatch start time (present while `activity_active()` is true).
     pub(super) activity_started_at: Option<Instant>,
     /// Lightweight 1s refresh timer active only while `activity_active()` is true.
@@ -1390,6 +1395,7 @@ impl Panel {
             models_refreshing: false,
             models_refresh_notice: None,
             ask_card: None,
+            checkpoints: checkpoints::CheckpointsState::default(),
             activity_started_at: None,
             activity_timer: None,
             activity_details_expanded: false,
@@ -6844,6 +6850,7 @@ impl Render for Panel {
                                 .children(self.render_prompt_queue(cx))
                                 .children(self.render_voice_pending())
                                 .children(self.render_unified_activity_bar(cx))
+                                .children(self.render_checkpoints_popover(cx))
                                 .children(self.render_ask_card(window, cx))
                                 .child(self.render_composer(window, cx))
                                 .child(startup::input_marker(input_bounds.clone())),
@@ -7044,7 +7051,8 @@ impl Render for Panel {
                                     .children(self.render_prompt_queue(cx))
                                     .children(self.render_voice_pending())
                                     .children(self.render_unified_activity_bar(cx))
-                                    .children(self.render_ask_card(window, cx))
+                                    .children(self.render_checkpoints_popover(cx))
+                                .children(self.render_ask_card(window, cx))
                                     .child(self.render_composer(window, cx))
                                     .child(startup::input_marker(input_bounds.clone())),
                             ),
@@ -7165,6 +7173,7 @@ impl Render for Panel {
                             || this.input_chrome.read(cx).has_context_menu
                             || this.model_popover.is_some()
                             || this.effort_popover_open
+                            || this.checkpoints.open
                             || this.login.is_some()
                             || this.recovery_picker_open
                             || this.diff_review.is_some()
@@ -7193,6 +7202,11 @@ impl Render for Panel {
                             cx.stop_propagation();
                         } else if this.effort_popover_open && event.keystroke.key == "escape" {
                             this.effort_popover_open = false;
+                            this.focus_input(window, cx);
+                            cx.notify();
+                            cx.stop_propagation();
+                        } else if this.checkpoints.open && event.keystroke.key == "escape" {
+                            this.checkpoints.open = false;
                             this.focus_input(window, cx);
                             cx.notify();
                             cx.stop_propagation();

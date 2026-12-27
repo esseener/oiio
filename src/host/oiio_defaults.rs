@@ -359,6 +359,7 @@ fn ensure_config_roles(dir: &Path) -> std::io::Result<()> {
             }
         }
         out.push('\n');
+        out.push_str("[agents.orchestration]\nstrict_coordinator = true\n\n");
         out.push_str(DEFAULT_ROLE_BLOCK);
         std::fs::write(&path, out)?;
         return Ok(());
@@ -408,6 +409,33 @@ fn ensure_config_roles(dir: &Path) -> std::io::Result<()> {
         }
         content.push('\n');
         content.push_str(DEFAULT_ROLE_BLOCK);
+        changed = true;
+    }
+
+    // Seed `strict_coordinator = true` when missing, without overriding an
+    // explicit user setting (`strict_coordinator = false`).
+    let has_strict_key = content.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with("strict_coordinator =") || trimmed.starts_with("strict_coordinator=")
+    });
+    if !has_strict_key {
+        if let Some(orch_idx) = find_table_header(&content, "agents.orchestration") {
+            let line_end = content[orch_idx..]
+                .find('\n')
+                .map(|i| orch_idx + i + 1)
+                .unwrap_or(content.len());
+            content.insert_str(line_end, "strict_coordinator = true\n");
+        } else if let Some(roles_idx) = content.find("[agents.orchestration.roles.") {
+            content.insert_str(
+                roles_idx,
+                "[agents.orchestration]\nstrict_coordinator = true\n\n",
+            );
+        } else {
+            if !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push_str("\n[agents.orchestration]\nstrict_coordinator = true\n");
+        }
         changed = true;
     }
 
@@ -1163,5 +1191,26 @@ mod tests {
             std::fs::read_to_string(&path).unwrap(),
             BUILTIN_PROMPT_OVERLAY
         );
+    }
+
+    #[test]
+    fn ensure_config_roles_seeds_strict_coordinator_and_preserves_explicit_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+
+        // Empty/missing config gets strict_coordinator = true.
+        ensure_config_roles(dir.path()).unwrap();
+        let seeded = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(seeded.contains("[agents.orchestration]"));
+        assert!(seeded.contains("strict_coordinator = true"));
+
+        // Explicit false must never be overwritten.
+        let explicit_false =
+            "[agents]\nswarm_effort = \"high\"\n\n[agents.orchestration]\nstrict_coordinator = false\n\n[agents.orchestration.roles.builder]\naccess = \"edit\"\n";
+        std::fs::write(&cfg_path, explicit_false).unwrap();
+        ensure_config_roles(dir.path()).unwrap();
+        let after = std::fs::read_to_string(&cfg_path).unwrap();
+        assert!(after.contains("strict_coordinator = false"));
+        assert!(!after.contains("strict_coordinator = true"));
     }
 }
